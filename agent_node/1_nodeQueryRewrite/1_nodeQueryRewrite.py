@@ -173,6 +173,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", 4096))
     max_items = int(limits.get("max_list_items", 5))
     max_item_chars = int(limits.get("max_item_chars", 500))
+    max_user_edit_chars = int(limits.get("max_user_edit_chars", 150))
 
     # Bước 3: Gọi model (cho phép thử lại 1 lần nâng max_tokens lên 4096 nếu bị cắt 'length')
     provider, model_name, used_fb = "none", "", False
@@ -226,6 +227,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
             "fallback": used_fb,
             "elapsed_ms": elapsed_ms,
             "max_list_items": max_items,
+            "max_user_edit_chars": max_user_edit_chars,
         },
     }
 
@@ -235,6 +237,7 @@ def ap_dung_chinh_sua_nguoi_dung(
     user_payload: dict[str, Any],
     max_items: int | None = None,
     max_item_chars: int | None = None,
+    max_user_edit_chars: int | None = None,
 ) -> dict[str, Any]:
     """Xử lý chỉnh sửa trực tiếp List, thêm mục, OK hoặc Hủy truy vấn từ UI theo limits trong config YAML."""
     if str(user_payload.get("action") or "confirm").lower() == "cancel":
@@ -246,6 +249,8 @@ def ap_dung_chinh_sua_nguoi_dung(
         max_items = int(limits.get("max_list_items", 5))
     if max_item_chars is None:
         max_item_chars = int(limits.get("max_item_chars", 500))
+    if max_user_edit_chars is None:
+        max_user_edit_chars = int(limits.get("max_user_edit_chars", 150))
 
     # Tạo dict tra cứu nhanh id -> text gốc của AI để đánh dấu dòng user sửa hay tự thêm
     ai_map = {item["id"]: item["text"].strip() for item in ai_items}
@@ -254,11 +259,17 @@ def ap_dung_chinh_sua_nguoi_dung(
 
     for entry in (user_payload.get("items") or ai_items):
         item_id = str(entry.get("id") or f"u{len(updated_items) + 1}").strip()
-        text = str(entry.get("text") or "").strip()[:max_item_chars]  # Cắt tối đa max_item_chars ký tự
-        if not text:
+        raw_text = str(entry.get("text") or "").strip()
+        if not raw_text:
             continue
         # Toán tử if/else rút gọn: xác định dòng do AI giữ nguyên, user sửa hay user tự thêm
-        origin = ("ai" if text == ai_map[item_id] else "user_edited") if item_id in ai_map else "user_added"
+        origin = ("ai" if raw_text == ai_map[item_id] else "user_edited") if item_id in ai_map else "user_added"
+        # Chống chèn prompt dài: chỉ khóa cứng max_user_edit_chars với dòng người dùng tự sửa hoặc thêm mới
+        if origin != "ai" and len(raw_text) > max_user_edit_chars:
+            raise ValueError(
+                f"Mỗi yêu cầu tự sửa hoặc thêm mới tối đa {max_user_edit_chars} ký tự (hiện có {len(raw_text)} ký tự)."
+            )
+        text = raw_text[:max_item_chars]  # Cắt an toàn theo giới hạn câu AI
         updated_items.append({"id": item_id, "text": text, "origin": origin})
         sub_queries.append(text)
         if len(updated_items) >= max_items:

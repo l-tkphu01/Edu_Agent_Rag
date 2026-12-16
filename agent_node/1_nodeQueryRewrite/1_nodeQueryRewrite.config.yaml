@@ -36,5 +36,6 @@ fallback_model:
 limits:
   max_user_query_chars: 4000
   max_list_items: 5                    # Số yêu cầu tối đa được tách & thêm trên UI (chỉnh tại đây để đổi giới hạn)
-  max_item_chars: 500
+  max_item_chars: 500                  # Giới hạn ký tự cho từng câu AI sinh ra
+  max_user_edit_chars: 150             # Giới hạn ký tự khi người dùng sửa hoặc thêm dòng trong List (chống chèn prompt dài)
   max_user_note_chars: 1000

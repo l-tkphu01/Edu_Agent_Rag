@@ -202,6 +202,7 @@ export function LawChatApp() {
             contextAnchor: res.output?.context_anchor || "",
             aiItems,
             maxItems: meta?.max_list_items || 5,
+            maxUserEditChars: meta?.max_user_edit_chars || 150,
           },
         ],
         query.length > 44 ? `${query.slice(0, 44)}…` : query

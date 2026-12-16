@@ -215,7 +215,18 @@ class QueryRewriteNodeTester(BaseNodeTester):
         assert cfg["model"]["max_tokens"] == 2048
         assert cfg["fallback_model"]["model_name"] == "deepseek-chat"
         assert cfg["limits"]["max_list_items"] == 5
+        assert cfg["limits"]["max_user_edit_chars"] == 150
         assert "allowed_tags" not in cfg
+        # Kiểm tra chặn người dùng sửa/thêm vượt quá 150 ký tự
+        node_mod = self.load_target_node()
+        ok_150 = node_mod.ap_dung_chinh_sua_nguoi_dung([], {"action": "confirm", "items": [{"id": "u1", "text": "a" * 150}]})
+        assert len(ok_150["sub_queries"][0]) == 150
+        raised = False
+        try:
+            node_mod.ap_dung_chinh_sua_nguoi_dung([], {"action": "confirm", "items": [{"id": "u1", "text": "a" * 151}]})
+        except ValueError:
+            raised = True
+        assert raised, "Phải chặn yêu cầu người dùng tự nhập dài hơn 150 ký tự"
         return {"status": "PASS", "output": cfg["model"]}
 
     def run_all(self) -> int:

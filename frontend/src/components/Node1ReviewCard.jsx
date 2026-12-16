@@ -1,18 +1,19 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { PlusIcon } from "./Icons";
 
 /**
  * Thẻ danh sách yêu cầu từ Node 1:
  * - Mặc định mọi dòng (và dòng mới thêm) đều mờ, chưa được chọn.
  * - Nhấp ô tròn bên trái để chọn dòng đưa vào tra cứu (không tick = bỏ qua).
- * - Bấm thẳng vào nội dung để sửa, thêm dòng bằng nút +.
- * - Nút Xác nhận & Tra cứu mờ/khóa khi chưa tick ít nhất 1 dòng có nội dung.
+ * - Dòng người dùng tự sửa hoặc thêm mới bị giới hạn theo maxUserEditChars từ config Node 1 (mặc định 100).
+ * - Dòng để trống không được tick và không tính là query.
  */
 export function Node1ReviewCard({
   contextAnchor,
   aiItems,
   initialItems,
   maxItems = 5,
+  maxUserEditChars = 150,
   onConfirm,
   onCancel,
 }) {
@@ -23,6 +24,15 @@ export function Node1ReviewCard({
   const [error, setError] = useState("");
   const focusNextIdRef = useRef(null);
   const inputRefs = useRef({});
+
+  // Lưu text gốc của AI để giữ nguyên câu AI sinh ra (không bị cắt nếu > 100 ký tự) khi người dùng không sửa
+  const aiTextMap = useMemo(() => {
+    const map = {};
+    (aiItems || []).forEach((it) => {
+      map[it.id] = String(it.text || "").trim();
+    });
+    return map;
+  }, [aiItems]);
 
   useEffect(() => {
     const id = focusNextIdRef.current;
@@ -44,7 +54,6 @@ export function Node1ReviewCard({
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id) return it;
-        // Không cho phép tick dòng đang để trống / chỉ toàn khoảng trắng
         if (!it.text.trim()) return { ...it, selected: false };
         return { ...it, selected: !it.selected };
       })
@@ -53,6 +62,10 @@ export function Node1ReviewCard({
 
   const handleChangeText = (id, value, target) => {
     setError("");
+    const orig = aiTextMap[id];
+    const effectiveMax =
+      orig !== undefined && orig.length > maxUserEditChars ? orig.length : maxUserEditChars;
+    const clamped = value.slice(0, effectiveMax);
     if (target) {
       target.style.height = "auto";
       target.style.height = `${target.scrollHeight}px`;
@@ -60,8 +73,7 @@ export function Node1ReviewCard({
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id) return it;
-        // Nếu người dùng xóa hết chữ thì tự bỏ tick luôn
-        return { ...it, text: value, selected: value.trim() ? it.selected : false };
+        return { ...it, text: clamped, selected: clamped.trim() ? it.selected : false };
       })
     );
   };
@@ -85,11 +97,22 @@ export function Node1ReviewCard({
     .filter((it) => it.selected && it.text.trim().length > 0)
     .map((it) => ({ id: it.id, text: it.text.trim() }));
 
-  const canConfirm = selectedItems.length > 0 && !submitting;
+  // Phát hiện dòng người dùng đã sửa (khác bản gốc AI) nhưng vẫn vượt maxUserEditChars
+  const hasOverLimitSelected = selectedItems.some((it) => {
+    const orig = aiTextMap[it.id];
+    const isModifiedByUser = orig === undefined || it.text !== orig;
+    return isModifiedByUser && it.text.length > maxUserEditChars;
+  });
+
+  const canConfirm = selectedItems.length > 0 && !hasOverLimitSelected && !submitting;
 
   const handleSubmit = async () => {
     if (!selectedItems.length) {
       setError("Vui lòng tích chọn ít nhất 1 yêu cầu có nội dung.");
+      return;
+    }
+    if (hasOverLimitSelected) {
+      setError(`Mỗi yêu cầu tự sửa hoặc thêm mới tối đa ${maxUserEditChars} ký tự.`);
       return;
     }
     setSubmitting(true);
@@ -112,18 +135,25 @@ export function Node1ReviewCard({
       <div className="ai-card review-card">
         <div className="review-head">
           <div className="review-title">Chọn các yêu cầu muốn tra cứu</div>
-          {contextAnchor && (
-            <div className="review-anchor">{contextAnchor}</div>
-          )}
+          {contextAnchor && <div className="review-anchor">{contextAnchor}</div>}
         </div>
 
         <div className="review-list">
           {items.map((item, idx) => {
-            const isBlank = item.text.trim().length === 0;
+            const trimmed = item.text.trim();
+            const isBlank = trimmed.length === 0;
+            const orig = aiTextMap[item.id];
+            const isModifiedByUser = orig === undefined || trimmed !== orig;
+            const effectiveMax =
+              orig !== undefined && orig.length > maxUserEditChars
+                ? orig.length
+                : maxUserEditChars;
+            const isOverLimit = isModifiedByUser && trimmed.length > maxUserEditChars;
             const isChecked = item.selected && !isBlank;
+
             return (
               <div
-                className={`review-row ${isChecked ? "is-selected" : "is-muted"}`}
+                className={`review-row ${isChecked ? "is-selected" : "is-muted"} ${isOverLimit ? "is-over" : ""}`}
                 key={item.id}
               >
                 <button
@@ -149,17 +179,27 @@ export function Node1ReviewCard({
                   )}
                 </button>
                 <span className="review-idx">{idx + 1}.</span>
-                <textarea
-                  ref={(el) => {
-                    inputRefs.current[item.id] = el;
-                  }}
-                  rows={1}
-                  className="review-input"
-                  value={item.text}
-                  placeholder="Nhập yêu cầu tra cứu…"
-                  onChange={(e) => handleChangeText(item.id, e.target.value, e.target)}
-                  disabled={submitting}
-                />
+                <div className="review-input-wrap">
+                  <textarea
+                    ref={(el) => {
+                      inputRefs.current[item.id] = el;
+                    }}
+                    rows={1}
+                    maxLength={effectiveMax}
+                    className="review-input"
+                    value={item.text}
+                    placeholder={`Nhập yêu cầu (tối đa ${maxUserEditChars} ký tự)…`}
+                    onChange={(e) => handleChangeText(item.id, e.target.value, e.target)}
+                    disabled={submitting}
+                  />
+                  {(isModifiedByUser || orig === undefined) && (
+                    <span
+                      className={`review-char-count ${isOverLimit ? "over" : trimmed.length >= maxUserEditChars - 10 ? "near" : ""}`}
+                    >
+                      {item.text.length}/{maxUserEditChars}
+                    </span>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -180,6 +220,11 @@ export function Node1ReviewCard({
           </span>
         </button>
 
+        {hasOverLimitSelected && !error && (
+          <div className="review-error">
+            Mỗi yêu cầu tự sửa hoặc thêm mới tối đa {maxUserEditChars} ký tự.
+          </div>
+        )}
         {error && <div className="review-error">{error}</div>}
 
         <div className="review-actions">
