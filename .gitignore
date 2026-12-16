@@ -1,0 +1,117 @@
+# ============================================================
+# 1. Biến môi trường, API Keys & Bí mật (KHÔNG BAO GIỜ PUSH)
+# ============================================================
+.env
+.env.*
+!.env.example
+!.env.template
+
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.jks
+*.keystore
+*.secret
+secrets/
+secrets.*
+credentials.*
+*serviceAccount*.json
+*-credentials.json
+client_secret*.json
+token.json
+local_settings.py
+config.local.*
+settings.local.*
+
+# ============================================================
+# 2. File Markdown (.md)
+# ============================================================
+*.md
+*.mdx
+# Bỏ dấu # ở dòng dưới nếu sau này muốn giữ README.md trên repo:
+# !README.md
+
+# ============================================================
+# 3. Code/File nội bộ, nháp & backup quan trọng
+# ============================================================
+*.local.*
+*.private.*
+private/
+local/
+drafts/
+*.bak
+*.tmp
+*.orig
+*.copy
+
+# ============================================================
+# 4. Cơ sở dữ liệu, Vector DB, Cache & Logs (thường gặp trong RAG)
+# ============================================================
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.duckdb
+*.dump
+*.pkl
+*.pickle
+*.faiss
+*.index
+chroma/
+chroma_db/
+qdrant_storage/
+faiss_index/
+vectorstore/
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Bỏ dấu # nếu không muốn đẩy kho PDF luật gốc dung lượng lớn lên Git:
+# *.pdf
+# data/raw/
+
+# ============================================================
+# 5. Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.ipynb_checkpoints/
+
+# ============================================================
+# 6. Node.js / Frontend Build
+# ============================================================
+node_modules/
+dist/
+build/
+out/
+.next/
+.nuxt/
+.vite/
+.turbo/
+.cache/
+coverage/
+
+# ============================================================
+# 7. IDE, Editor & Hệ điều hành
+# ============================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini

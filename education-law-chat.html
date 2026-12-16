@@ -1,0 +1,2350 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LuậtGD — Chatbot Tra cứu Luật Giáo dục Việt Nam</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Lora:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      /* Academic Legal Publishing House Palette */
+      --side-bg: #12231e;
+      --side-elevated: #193029;
+      --side-hover: #203d34;
+      --side-border: rgba(239, 236, 229, 0.12);
+      --side-ink: #efece5;
+      --side-muted: rgba(239, 236, 229, 0.64);
+      --gold: #c9a24b;
+      --gold-soft: rgba(201, 162, 75, 0.16);
+      --gold-line: rgba(201, 162, 75, 0.45);
+
+      --paper: #f7f4ee;
+      --surface: #ffffff;
+      --surface-warm: #fcfbf8;
+      --ink: #1a2024;
+      --ink-muted: #525d66;
+      --ink-faint: #7b848c;
+      --line: #e2dcd0;
+      --line-strong: #cfc7b6;
+
+      --cite-bg: #f6efe0;
+      --cite-ink: #7a4b0b;
+      --cite-border: #d9bd83;
+      --cite-active-bg: #12231e;
+      --cite-active-ink: #f6e7be;
+
+      --hl-bg: #fef3c7;
+      --hl-border: #b45309;
+      --ok-ink: #0f5f4f;
+      --ok-bg: #e6f4f0;
+      --danger-ink: #991b1b;
+      --danger-bg: #fee2e2;
+
+      --pdf-chrome: #1e2428;
+      --pdf-well: #2c343a;
+
+      --font-sans: "Be Vietnam Pro", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-serif: "Lora", Georgia, "Times New Roman", serif;
+      --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+      --radius: 10px;
+      --radius-sm: 7px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      font-family: var(--font-sans);
+      background: var(--paper);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+    }
+
+    /* ============ 3-COLUMN APP SHELL: 25% / 75%  ↔  25% / 50% / 25% ============ */
+    .app-shell {
+      display: grid;
+      grid-template-columns: 25% 75% 0%;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+      transition: grid-template-columns 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .app-shell.ref-open {
+      grid-template-columns: 25% 50% 25%;
+    }
+
+    .app-shell.ref-open.ref-wide {
+      grid-template-columns: 22% 40% 38%;
+    }
+
+    /* ============ LEFT SIDEBAR (25%) ============ */
+    .sidebar {
+      background: var(--side-bg);
+      color: var(--side-ink);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      height: 100vh;
+      border-right: 1px solid var(--side-border);
+      overflow: hidden;
+    }
+
+    .brand {
+      padding: 18px 18px 14px;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      border-bottom: 1px solid var(--side-border);
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(145deg, #1f3c33, #0e1d18);
+      border: 1px solid var(--gold-line);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .brand-name {
+      font-family: var(--font-serif);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #fff;
+      line-height: 1.1;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--gold);
+      margin-top: 2px;
+      letter-spacing: 0.02em;
+    }
+
+    .side-action {
+      padding: 14px 16px 10px;
+    }
+
+    .btn-new-chat {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--gold-line);
+      background: var(--gold-soft);
+      color: #f6e7be;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.12s ease;
+    }
+
+    .btn-new-chat:hover {
+      background: rgba(201, 162, 75, 0.26);
+    }
+
+    .side-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .side-scroll::-webkit-scrollbar { width: 5px; }
+    .side-scroll::-webkit-scrollbar-thumb { background: rgba(239, 236, 229, 0.18); border-radius: 999px; }
+
+    .side-lbl {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--side-muted);
+      margin: 0 2px 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Context card inside left sidebar */
+    .context-card {
+      background: var(--side-elevated);
+      border: 1px solid var(--side-border);
+      border-radius: var(--radius);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .ctx-topic {
+      font-size: 12.6px;
+      font-weight: 600;
+      color: #fff;
+      line-height: 1.35;
+    }
+
+    .ctx-meta {
+      font-size: 11px;
+      color: var(--side-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ctx-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #4ade80;
+      box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.2);
+      flex-shrink: 0;
+    }
+
+    .ctx-chips {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .ctx-chip {
+      width: 100%;
+      text-align: left;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(201, 162, 75, 0.24);
+      border-radius: 6px;
+      padding: 6px 8px;
+      color: var(--side-ink);
+      font-size: 11.4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .ctx-chip:hover {
+      background: var(--side-hover);
+      border-color: var(--gold-line);
+    }
+
+    .ctx-chip span {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ctx-chip small {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--gold);
+      flex-shrink: 0;
+    }
+
+    /* History list */
+    .history-group {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .hist-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 8px 9px;
+      color: rgba(239, 236, 229, 0.84);
+      font-size: 12.6px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: background 0.14s ease;
+    }
+
+    .hist-item:hover {
+      background: var(--side-hover);
+    }
+
+    .hist-item.active {
+      background: var(--side-elevated);
+      border-color: rgba(201, 162, 75, 0.35);
+      color: #fff;
+    }
+
+    .hist-title {
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .hist-item.active .hist-title { font-weight: 600; }
+
+    .hist-date {
+      font-size: 10.6px;
+      color: var(--side-muted);
+    }
+
+    /* Auth footer */
+    .side-footer {
+      border-top: 1px solid var(--side-border);
+      padding: 12px 14px;
+      background: rgba(0, 0, 0, 0.16);
+    }
+
+    .account-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 999px;
+      background: var(--gold);
+      color: var(--side-bg);
+      font-size: 12.5px;
+      font-weight: 800;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .account-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .account-name {
+      font-size: 12.6px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .account-email {
+      font-size: 10.6px;
+      color: var(--side-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .btn-auth {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--side-border);
+      background: transparent;
+      color: var(--side-ink);
+      font-size: 11.4px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .btn-auth:hover {
+      background: var(--side-hover);
+      border-color: rgba(239, 236, 229, 0.35);
+    }
+
+    .btn-auth.login-cta {
+      width: 100%;
+      padding: 9px 12px;
+      background: var(--gold);
+      color: var(--side-bg);
+      border-color: var(--gold);
+      font-weight: 700;
+    }
+
+    .btn-auth.login-cta:hover { background: #d6b260; }
+
+    /* ============ CENTER CHAT STAGE (75% ↔ 50%) ============ */
+    .chat-stage {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      min-width: 0;
+      background: var(--paper);
+      position: relative;
+    }
+
+    .chat-topbar {
+      height: 58px;
+      flex-shrink: 0;
+      padding: 0 22px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(252, 251, 248, 0.92);
+      backdrop-filter: blur(8px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .btn-mobile-menu {
+      display: none;
+      width: 34px;
+      height: 34px;
+      border-radius: 7px;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      cursor: pointer;
+      font-size: 16px;
+    }
+
+    .chat-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ratio-pill {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      background: #ebe6da;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .btn-ref-toggle {
+      padding: 7px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 12.2px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+
+    .btn-ref-toggle:hover { border-color: var(--side-bg); background: #fff; }
+    .btn-ref-toggle.active {
+      background: var(--side-bg);
+      color: #f6e7be;
+      border-color: var(--side-bg);
+    }
+
+    /* Messages area */
+    .chat-messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 22px 20px;
+    }
+
+    .chat-messages::-webkit-scrollbar { width: 6px; }
+    .chat-messages::-webkit-scrollbar-thumb { background: rgba(26, 32, 36, 0.16); border-radius: 999px; }
+
+    .chat-thread {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    /* Empty / welcome state */
+    .welcome {
+      padding: 40px 14px 12px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .welcome h2 {
+      font-family: var(--font-serif);
+      font-size: clamp(22px, 2.6vw, 28px);
+      font-weight: 700;
+      margin: 0;
+      color: var(--side-bg);
+    }
+
+    .welcome p {
+      margin: 0;
+      max-width: 48ch;
+      font-size: 13.8px;
+      color: var(--ink-muted);
+      line-height: 1.55;
+    }
+
+    .suggestion-grid {
+      margin-top: 10px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      width: 100%;
+      max-width: 620px;
+    }
+
+    .suggestion-btn {
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      font-size: 12.6px;
+      color: var(--ink);
+      cursor: pointer;
+      line-height: 1.4;
+      transition: border-color 0.14s ease, transform 0.12s ease;
+    }
+
+    .suggestion-btn:hover {
+      border-color: var(--gold);
+      transform: translateY(-1px);
+    }
+
+    .suggestion-btn small {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 9.8px;
+      color: var(--cite-ink);
+      margin-top: 5px;
+    }
+
+    /* User message */
+    .msg-user {
+      align-self: flex-end;
+      max-width: 78%;
+      background: var(--side-bg);
+      color: #f8f6f1;
+      padding: 12px 16px;
+      border-radius: 14px 14px 4px 14px;
+      font-size: 14px;
+      line-height: 1.55;
+      box-shadow: 0 2px 6px rgba(18, 35, 30, 0.08);
+    }
+
+    /* AI reply card */
+    .msg-ai {
+      align-self: stretch;
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+
+    .ai-avatar {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--side-bg);
+      border: 1px solid var(--gold-line);
+      color: var(--gold);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+      font-family: var(--font-serif);
+      font-weight: 700;
+      font-size: 13px;
+    }
+
+    .ai-card {
+      flex: 1;
+      min-width: 0;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 4px 14px 14px 14px;
+      padding: 16px 18px 14px;
+      box-shadow: 0 2px 10px rgba(26, 32, 36, 0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .ai-meta-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--ink-faint);
+    }
+
+    .ai-name {
+      font-weight: 700;
+      color: var(--side-bg);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* Subtle collapsible Agentic Rewrite trace */
+    .trace-toggle {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 2px 9px;
+      cursor: pointer;
+    }
+
+    .trace-toggle:hover { border-color: var(--line-strong); color: var(--ink); }
+
+    .trace-drawer {
+      display: none;
+      background: #f9f7f2;
+      border: 1px dashed var(--line-strong);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .trace-drawer.open { display: block; }
+
+    .trace-drawer ol {
+      margin: 5px 0 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .ai-prose {
+      font-size: 14px;
+      line-height: 1.68;
+      color: var(--ink);
+    }
+
+    .ai-prose p { margin: 0 0 10px; }
+    .ai-prose p:last-child { margin-bottom: 0; }
+    .ai-prose ul { margin: 6px 0 10px; padding-left: 20px; display: flex; flex-direction: column; gap: 7px; }
+
+    /* Inline clickable legal citation chip */
+    .law-cite {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      margin: 0 1px;
+      border-radius: 5px;
+      background: var(--cite-bg);
+      color: var(--cite-ink);
+      border: 1px solid var(--cite-border);
+      font-size: 12.2px;
+      font-weight: 600;
+      line-height: 1.4;
+      cursor: pointer;
+      vertical-align: baseline;
+      transition: all 0.14s ease;
+    }
+
+    .law-cite:hover {
+      background: #efe0bd;
+      border-color: var(--hl-border);
+      transform: translateY(-0.5px);
+    }
+
+    .law-cite.active {
+      background: var(--cite-active-bg);
+      color: var(--cite-active-ink);
+      border-color: var(--gold);
+    }
+
+    /* Source strip inside AI reply */
+    .source-strip {
+      border-top: 1px solid var(--line);
+      padding-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .source-strip-lbl {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-faint);
+      margin-right: 2px;
+    }
+
+    .source-card-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: var(--surface-warm);
+      color: var(--ink);
+      font-size: 11.4px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .source-card-btn:hover {
+      border-color: var(--gold);
+      background: var(--cite-bg);
+    }
+
+    .source-card-btn.active {
+      border-color: var(--side-bg);
+      background: var(--side-bg);
+      color: #f6e7be;
+    }
+
+    .source-card-btn small {
+      font-family: var(--font-mono);
+      font-size: 9.8px;
+      font-weight: 500;
+      opacity: 0.72;
+    }
+
+    /* Simple feedback row */
+    .reply-feedback {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 4px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .fb-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .fb-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .fb-btn:hover { background: var(--paper); }
+    .fb-btn.is-done { background: var(--ok-bg); border-color: var(--ok-ink); color: var(--ok-ink); }
+    .fb-btn.is-web:hover { border-color: #9f1239; color: #9f1239; background: #fff1f2; }
+
+    /* Minimal inline edit-list confirmation card (optional demo) */
+    .confirm-card {
+      background: #fffdf7;
+      border: 1.5px solid var(--gold-line);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .confirm-card-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--cite-ink);
+    }
+
+    .confirm-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 6px 9px;
+    }
+
+    .confirm-row input {
+      flex: 1;
+      border: none;
+      outline: none;
+      font-size: 12.8px;
+      color: var(--ink);
+      background: transparent;
+    }
+
+    .confirm-note {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px dashed var(--line-strong);
+      border-radius: 7px;
+      font-size: 12.5px;
+      background: #fff;
+      outline: none;
+    }
+
+    .confirm-note:focus { border-color: var(--side-bg); border-style: solid; }
+
+    .confirm-btns {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .btn-sm {
+      padding: 6px 13px;
+      border-radius: 7px;
+      font-size: 12.2px;
+      font-weight: 600;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      cursor: pointer;
+    }
+
+    .btn-sm.ok { background: var(--side-bg); border-color: var(--side-bg); color: #f6e7be; }
+    .btn-sm.cancel { background: var(--danger-bg); border-color: #fca5a5; color: var(--danger-ink); }
+
+    /* Composer */
+    .composer-wrap {
+      flex-shrink: 0;
+      padding: 10px 22px 16px;
+      background: linear-gradient(180deg, rgba(247, 244, 238, 0), var(--paper) 28%);
+    }
+
+    .composer {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1.5px solid var(--line-strong);
+      border-radius: 14px;
+      padding: 10px 10px 10px 15px;
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      box-shadow: 0 4px 16px rgba(26, 32, 36, 0.06);
+      transition: border-color 0.15s ease;
+    }
+
+    .composer:focus-within { border-color: var(--side-bg); }
+
+    .composer textarea {
+      flex: 1;
+      border: none;
+      outline: none;
+      resize: none;
+      max-height: 120px;
+      min-height: 24px;
+      font-size: 14px;
+      line-height: 1.48;
+      color: var(--ink);
+      background: transparent;
+      padding: 4px 0;
+    }
+
+    .btn-send {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      border: none;
+      background: var(--side-bg);
+      color: #f6e7be;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: transform 0.12s ease, background 0.14s ease;
+    }
+
+    .btn-send:hover { background: #1e3b32; transform: translateY(-1px); }
+
+    .composer-foot {
+      max-width: 780px;
+      margin: 6px auto 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--ink-faint);
+      padding: 0 4px;
+    }
+
+    /* ============ RIGHT REFERENCE & PDF PANEL (0% ↔ 25%) ============ */
+    .ref-panel {
+      background: var(--surface);
+      border-left: 1px solid var(--line-strong);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .app-shell.ref-open .ref-panel {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .ref-head {
+      height: 58px;
+      flex-shrink: 0;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-warm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .ref-head-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--side-bg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .ref-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: #fff;
+      color: var(--ink-muted);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      font-size: 13px;
+    }
+
+    .icon-btn:hover { background: var(--paper); color: var(--ink); border-color: var(--line-strong); }
+
+    /* Location Breadcrumb (Parent -> Điều -> Khoản -> Điểm) */
+    .ref-loc {
+      padding: 12px 14px;
+      background: #f5f1e7;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+
+    .ref-doc-title {
+      font-size: 12.8px;
+      font-weight: 700;
+      color: var(--side-bg);
+      line-height: 1.3;
+    }
+
+    .ref-crumb {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 10.2px;
+      color: var(--ink-muted);
+    }
+
+    .ref-crumb strong {
+      color: var(--cite-ink);
+      background: var(--hl-bg);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid rgba(180, 83, 9, 0.25);
+    }
+
+    .ref-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .ref-badge {
+      font-size: 10.2px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--line-strong);
+      background: #fff;
+      color: var(--ink-muted);
+    }
+
+    .ref-badge.valid {
+      color: var(--ok-ink);
+      background: var(--ok-bg);
+      border-color: rgba(15, 95, 79, 0.28);
+    }
+
+    /* Switch tabs: Parent Chunk / PDF gốc */
+    .ref-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-warm);
+      flex-shrink: 0;
+    }
+
+    .ref-tab {
+      padding: 9px 8px;
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .ref-tab.active {
+      color: var(--side-bg);
+      border-bottom-color: var(--gold);
+      background: #fff;
+    }
+
+    .ref-body {
+      flex: 1;
+      overflow-y: auto;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Parent chunk view */
+    .chunk-view {
+      padding: 15px 15px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .chunk-article-head {
+      font-family: var(--font-serif);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--side-bg);
+      line-height: 1.38;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .chunk-text {
+      font-family: var(--font-serif);
+      font-size: 13.4px;
+      line-height: 1.72;
+      color: var(--ink);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .clause {
+      padding: 4px 8px;
+      border-radius: 6px;
+      border-left: 3px solid transparent;
+      color: #464e54;
+    }
+
+    .clause.matched {
+      background: var(--hl-bg);
+      border-left-color: var(--hl-border);
+      color: #14191f;
+      padding: 9px 10px;
+      box-shadow: 0 1px 4px rgba(180, 83, 9, 0.12);
+    }
+
+    .clause-tag {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 9.2px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--cite-ink);
+      background: rgba(180, 83, 9, 0.14);
+      padding: 1px 6px;
+      border-radius: 4px;
+      margin-bottom: 4px;
+    }
+
+    .chunk-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--line-strong);
+    }
+
+    .btn-chunk-action {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--line-strong);
+      background: var(--surface-warm);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-chunk-action.primary {
+      background: var(--side-bg);
+      color: #f6e7be;
+      border-color: var(--side-bg);
+    }
+
+    .btn-chunk-action:hover { filter: brightness(0.97); }
+
+    /* PDF Facsimile Viewer */
+    .pdf-view {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .pdf-toolbar {
+      background: var(--pdf-chrome);
+      color: #e5e7eb;
+      padding: 7px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+      flex-shrink: 0;
+    }
+
+    .pdf-tool-grp {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .pdf-btn {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 4px;
+      padding: 3px 7px;
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+
+    .pdf-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
+    .pdf-well {
+      flex: 1;
+      background: var(--pdf-well);
+      padding: 14px 12px 20px;
+      overflow: auto;
+    }
+
+    .pdf-page {
+      background: #ffffff;
+      color: #111827;
+      border-radius: 2px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      padding: 18px 16px 22px;
+      font-family: "Times New Roman", Georgia, serif;
+      font-size: 11px;
+      line-height: 1.5;
+      transform-origin: top center;
+      transition: transform 0.15s ease;
+    }
+
+    .pdf-doc-header {
+      text-align: center;
+      border-bottom: 1px solid #d1d5db;
+      padding-bottom: 7px;
+      margin-bottom: 10px;
+      font-size: 9.2px;
+      letter-spacing: 0.03em;
+    }
+
+    .pdf-doc-header strong {
+      display: block;
+      font-size: 10px;
+      margin-bottom: 1px;
+    }
+
+    .pdf-para {
+      text-align: justify;
+      margin: 0 0 6px;
+      color: #4b5563;
+    }
+
+    .pdf-bbox {
+      background: rgba(254, 243, 199, 0.92);
+      outline: 2px solid #d97706;
+      outline-offset: 2px;
+      border-radius: 2px;
+      padding: 5px 6px;
+      margin: 6px 0;
+      color: #111827;
+      text-align: justify;
+      position: relative;
+    }
+
+    .pdf-bbox-flag {
+      position: absolute;
+      top: -9px;
+      right: 4px;
+      background: #d97706;
+      color: #fff;
+      font-family: var(--font-mono);
+      font-size: 8.2px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 3px;
+    }
+
+    .pdf-page-num {
+      text-align: center;
+      margin-top: 12px;
+      font-size: 9.6px;
+      color: #6b7280;
+    }
+
+    .pdf-disclaimer {
+      font-size: 10.6px;
+      color: #cbd5e1;
+      text-align: center;
+      margin-top: 10px;
+      line-height: 1.4;
+      font-family: var(--font-sans);
+    }
+
+    /* ============ TOAST ============ */
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: var(--side-bg);
+      color: #f6e7be;
+      border: 1px solid var(--gold-line);
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.22s ease;
+      z-index: 120;
+    }
+
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* ============ LOGIN MODAL ============ */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(18, 35, 30, 0.56);
+      backdrop-filter: blur(3px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 100;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal-card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.24);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .modal-card h3 {
+      margin: 0;
+      font-family: var(--font-serif);
+      font-size: 20px;
+      color: var(--side-bg);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .field input {
+      padding: 9px 11px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      font-size: 13.5px;
+      outline: none;
+    }
+
+    .field input:focus { border-color: var(--side-bg); }
+
+    /* ============ RESPONSIVE ============ */
+    @media (max-width: 1024px) {
+      .app-shell,
+      .app-shell.ref-open,
+      .app-shell.ref-open.ref-wide {
+        grid-template-columns: 1fr;
+      }
+
+      .sidebar {
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: 280px;
+        max-width: 82vw;
+        transform: translateX(-100%);
+        transition: transform 0.25s ease;
+        z-index: 60;
+      }
+
+      .app-shell.side-mobile-open .sidebar {
+        transform: translateX(0);
+      }
+
+      .ref-panel {
+        position: fixed;
+        inset: 0 0 0 auto;
+        width: 360px;
+        max-width: 92vw;
+        transform: translateX(100%);
+        transition: transform 0.25s ease, opacity 0.2s ease;
+        z-index: 70;
+      }
+
+      .app-shell.ref-open .ref-panel {
+        transform: translateX(0);
+      }
+
+      .btn-mobile-menu { display: grid; place-items: center; }
+      .ratio-pill { display: none; }
+      .suggestion-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- ============ LEFT SIDEBAR (25%) ============ -->
+    <aside class="sidebar" aria-label="Thanh bên ngữ cảnh và phiên chat">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M4 5.5C4 4.67 4.67 4 5.5 4H11c1.1 0 2 .9 2 2v13.5c-.7-.5-1.5-.8-2.4-.8H5.5A1.5 1.5 0 0 1 4 17.2V5.5Z" stroke="#C9A24B" stroke-width="1.6" />
+            <path d="M20 5.5C20 4.67 19.33 4 18.5 4H13c-1.1 0-2 .9-2 2v13.5c.7-.5 1.5-.8 2.4-.8h5.1a1.5 1.5 0 0 0 1.5-1.5V5.5Z" stroke="#C9A24B" stroke-width="1.6" />
+            <path d="M7.5 9h2M14.5 9h2M7.5 12h2M14.5 12h2" stroke="#EFECE5" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">LuậtGD</div>
+          <div class="brand-sub">Trợ lý Luật Giáo dục VN</div>
+        </div>
+      </div>
+
+      <div class="side-action">
+        <button class="btn-new-chat" id="btnNewChat">
+          <span>＋</span> Cuộc trò chuyện mới
+        </button>
+      </div>
+
+      <div class="side-scroll">
+        <!-- Ngữ cảnh chat hiện tại -->
+        <section aria-label="Ngữ cảnh phiên chat hiện tại">
+          <h2 class="side-lbl"><span>Ngữ cảnh phiên hiện tại</span></h2>
+          <div class="context-card">
+            <div class="ctx-topic" id="ctxTopic">Miễn học phí &amp; hỗ trợ sinh viên sư phạm</div>
+            <div class="ctx-meta">
+              <i class="ctx-dot"></i>
+              <span id="ctxCount">Đang nhớ 3 căn cứ pháp lý</span>
+            </div>
+            <div class="ctx-chips" id="ctxChips"></div>
+          </div>
+        </section>
+
+        <!-- Phiên chat cũ -->
+        <section aria-label="Lịch sử phiên chat cũ">
+          <h2 class="side-lbl"><span>Hôm nay</span></h2>
+          <div class="history-group" id="histToday"></div>
+
+          <h2 class="side-lbl" style="margin-top: 14px;"><span>7 ngày qua</span></h2>
+          <div class="history-group" id="histPast"></div>
+        </section>
+      </div>
+
+      <!-- Đăng nhập / Đăng xuất -->
+      <div class="side-footer" id="authFooter"></div>
+    </aside>
+
+    <!-- ============ CENTER CHAT STAGE (75% ↔ 50%) ============ -->
+    <main class="chat-stage" aria-label="Khung hỏi đáp">
+      <header class="chat-topbar">
+        <div class="topbar-left">
+          <button class="btn-mobile-menu" id="btnMobileMenu" aria-label="Mở thanh bên">☰</button>
+          <div class="chat-title" id="chatTitle">Miễn học phí &amp; hỗ trợ sinh viên sư phạm</div>
+          <span class="ratio-pill" id="ratioPill" title="Tỷ lệ bố cục hiện tại">25% / 75%</span>
+        </div>
+        <button class="btn-ref-toggle" id="btnRefToggle" aria-expanded="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+            <path d="M14 2v6h6M9 13h6M9 17h4" />
+          </svg>
+          <span id="refToggleLbl">Văn bản gốc PDF</span>
+        </button>
+      </header>
+
+      <div class="chat-messages" id="chatMessages">
+        <div class="chat-thread" id="chatThread"></div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <textarea id="chatInput" rows="1" placeholder="Hỏi về học phí, sinh viên sư phạm, chuẩn giáo viên, miễn giảm…"></textarea>
+          <button class="btn-send" id="btnSend" aria-label="Gửi câu hỏi">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 2 11 13" />
+              <path d="M22 2 15 22l-4-9-9-4Z" />
+            </svg>
+          </button>
+        </div>
+        <div class="composer-foot">
+          <span>Nhấp trực tiếp vào mã điều luật (VD: <em>Điều 85 · K.4</em>) để mở nguyên văn &amp; PDF gốc.</span>
+          <span id="layoutHint">Bấm Enter để gửi</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- ============ RIGHT REFERENCE & PDF PANEL (0% ↔ 25%) ============ -->
+    <aside class="ref-panel" id="refPanel" aria-label="Khung đối chiếu văn bản gốc và PDF">
+      <div class="ref-head">
+        <div class="ref-head-title">Đối chiếu văn bản gốc</div>
+        <div class="ref-head-actions">
+          <button class="icon-btn" id="btnRefWide" title="Mở rộng / thu gọn khung PDF" aria-label="Mở rộng khung đối chiếu">⇔</button>
+          <button class="icon-btn" id="btnRefClose" title="Đóng khung đối chiếu" aria-label="Đóng khung đối chiếu">✕</button>
+        </div>
+      </div>
+
+      <div class="ref-loc" id="refLoc"></div>
+
+      <div class="ref-tabs" role="tablist">
+        <button class="ref-tab active" id="tabChunk" role="tab" aria-selected="true">Parent Chunk (Nguyên văn)</button>
+        <button class="ref-tab" id="tabPdf" role="tab" aria-selected="false">File gốc PDF</button>
+      </div>
+
+      <div class="ref-body" id="refBody"></div>
+    </aside>
+  </div>
+
+  <!-- LOGIN MODAL -->
+  <div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <div class="modal-card">
+      <div>
+        <h3 id="loginTitle">Đăng nhập LuậtGD</h3>
+        <div style="font-size:12.5px; color:var(--ink-muted); margin-top:4px;">Lưu phiên chat cũ và bộ nhớ ngữ cảnh pháp lý của bạn.</div>
+      </div>
+      <label class="field">
+        Email / Tên đăng nhập
+        <input type="email" id="loginEmail" value="minh.nguyen@hcmue.edu.vn" />
+      </label>
+      <label class="field">
+        Mật khẩu
+        <input type="password" id="loginPass" value="••••••••" />
+      </label>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button class="btn-sm" id="btnLoginCancel">Để sau</button>
+        <button class="btn-sm ok" id="btnLoginSubmit">Đăng nhập</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    /* ============ AUTHENTIC EDUCATION LAW CITATION DATABASE (Parent + Child Chunks + PDF page) ============ */
+    const LAW_DOCS = {
+      "lgd-85-k4": {
+        shortLabel: "Điều 85 · K.4",
+        docName: "Luật Giáo dục 2019",
+        docCode: "43/2019/QH14",
+        issuedBy: "QUỐC HỘI",
+        issuedDate: "14/06/2019",
+        status: "Còn hiệu lực",
+        chapter: "Chương V · Người học",
+        section: "Mục 2 · Chính sách đối với người học",
+        article: "Điều 85. Học bổng, trợ cấp xã hội, miễn, giảm học phí, hỗ trợ tiền đóng học phí và chi phí sinh hoạt",
+        locationTag: "Điều 85 › Khoản 4",
+        page: 37,
+        totalPages: 58,
+        clauses: [
+          {
+            id: "k1",
+            label: "1.",
+            text: "Nhà nước có chính sách cấp học bổng khuyến khích học tập cho học sinh đạt kết quả xuất sắc ở trường chuyên, trường năng khiếu quy định tại Điều 61 và Điều 62 của Luật này và người học có kết quả học tập, rèn luyện từ loại khá trở lên ở cơ sở giáo dục nghề nghiệp, cơ sở giáo dục đại học; cấp học bổng chính sách cho sinh viên hệ cử tuyển, học sinh trường dự bị đại học, trường phổ thông dân tộc nội trú..."
+          },
+          {
+            id: "k2",
+            label: "2.",
+            text: "Nhà nước có chính sách trợ cấp và miễn, giảm học phí cho người học là đối tượng được hưởng chính sách xã hội, người dân tộc thiểu số ở vùng có điều kiện kinh tế - xã hội đặc biệt khó khăn, trẻ mồ côi, trẻ em không nơi nương tựa, người khuyết tật..."
+          },
+          {
+            id: "k4",
+            label: "4.",
+            matched: true,
+            tag: "Đoạn AI trích dẫn · Điều 85 · Khoản 4",
+            text: "Học sinh, sinh viên sư phạm được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học. Người được hưởng chính sách hỗ trợ tiền đóng học phí và chi phí sinh hoạt sau 02 năm kể từ khi tốt nghiệp nếu không công tác trong ngành giáo dục hoặc công tác không đủ thời gian quy định thì phải bồi hoàn khoản kinh phí mà Nhà nước đã hỗ trợ. Thời hạn hoàn trả tối đa bằng thời gian đào tạo."
+          },
+          {
+            id: "k5",
+            label: "5.",
+            text: "Chính phủ quy định chi tiết Điều này."
+          }
+        ]
+      },
+      "lgd-72-k1": {
+        shortLabel: "Điều 72 · K.1",
+        docName: "Luật Giáo dục 2019",
+        docCode: "43/2019/QH14",
+        issuedBy: "QUỐC HỘI",
+        issuedDate: "14/06/2019",
+        status: "Còn hiệu lực",
+        chapter: "Chương IV · Nhà giáo",
+        section: "Mục 2 · Đào tạo và bồi dưỡng nhà giáo",
+        article: "Điều 72. Trình độ chuẩn được đào tạo của nhà giáo",
+        locationTag: "Điều 72 › Khoản 1 › Điểm a, b",
+        page: 32,
+        totalPages: 58,
+        clauses: [
+          {
+            id: "k1a",
+            label: "1. a)",
+            matched: true,
+            tag: "Đoạn AI trích dẫn · Điều 72 · Khoản 1 · Điểm a, b",
+            text: "Có bằng tốt nghiệp cao đẳng sư phạm trở lên đối với giáo viên mầm non; b) Có bằng cử nhân thuộc ngành đào tạo giáo viên trở lên đối với giáo viên tiểu học, trung học cơ sở, trung học phổ thông. Trường hợp môn học chưa đủ giáo viên có bằng cử nhân thuộc ngành đào tạo giáo viên thì phải có bằng cử nhân chuyên ngành phù hợp và có chứng chỉ bồi dưỡng nghiệp vụ sư phạm."
+          },
+          {
+            id: "k1c",
+            label: "1. c)",
+            text: "Có bằng thạc sĩ đối với nhà giáo giảng dạy trình độ đại học; có bằng tiến sĩ đối với nhà giáo giảng dạy, hướng dẫn luận văn thạc sĩ, luận án tiến sĩ."
+          },
+          {
+            id: "k1d",
+            label: "1. d)",
+            text: "Trình độ chuẩn được đào tạo của nhà giáo giảng dạy trong cơ sở giáo dục nghề nghiệp thực hiện theo quy định của Luật Giáo dục nghề nghiệp."
+          },
+          {
+            id: "k2",
+            label: "2.",
+            text: "Chính phủ quy định lộ trình thực hiện nâng trình độ chuẩn được đào tạo của giáo viên mầm non, tiểu học, trung học cơ sở quy định tại điểm a và điểm b khoản 1 Điều này."
+          }
+        ]
+      },
+      "lgd-99-k3": {
+        shortLabel: "Điều 99 · K.3",
+        docName: "Luật Giáo dục 2019",
+        docCode: "43/2019/QH14",
+        issuedBy: "QUỐC HỘI",
+        issuedDate: "14/06/2019",
+        status: "Còn hiệu lực",
+        chapter: "Chương VII · Tài chính trong giáo dục",
+        section: "Mục 1 · Đầu tư cho giáo dục",
+        article: "Điều 99. Học phí, chi phí của dịch vụ giáo dục, đào tạo",
+        locationTag: "Điều 99 › Khoản 3",
+        page: 43,
+        totalPages: 58,
+        clauses: [
+          {
+            id: "k1",
+            label: "1.",
+            text: "Học phí là khoản tiền người học phải nộp để chi trả một phần hoặc toàn bộ chi phí của dịch vụ giáo dục, đào tạo. Mức học phí được xác định theo lộ trình bảo đảm chi phí dịch vụ giáo dục, đào tạo do Chính phủ quy định."
+          },
+          {
+            id: "k3",
+            label: "3.",
+            matched: true,
+            tag: "Đoạn AI trích dẫn · Điều 99 · Khoản 3",
+            text: "Học sinh tiểu học trong cơ sở giáo dục công lập không phải đóng học phí; ở địa bàn không đủ trường công lập, học sinh tiểu học trong cơ sở giáo dục tư thục được Nhà nước hỗ trợ tiền đóng học phí, mức hỗ trợ do Hội đồng nhân dân cấp tỉnh quyết định."
+          },
+          {
+            id: "k4",
+            label: "4.",
+            text: "Trẻ em mầm non 05 tuổi ở thôn, xã đặc biệt khó khăn vùng đồng bào dân tộc thiểu số, vùng sâu, vùng xa, vùng bãi ngang ven biển, hải đảo được miễn học phí."
+          }
+        ]
+      },
+      "nd81-15": {
+        shortLabel: "NĐ 81/2021 · Đ.15",
+        docName: "Nghị định 81/2021/NĐ-CP",
+        docCode: "81/2021/NĐ-CP",
+        issuedBy: "CHÍNH PHỦ",
+        issuedDate: "27/08/2021",
+        status: "Còn hiệu lực (tham chiếu)",
+        chapter: "Chương IV · Chính sách miễn, giảm học phí",
+        section: "Mục 1 · Đối tượng miễn học phí",
+        article: "Điều 15. Đối tượng được miễn học phí",
+        locationTag: "Điều 15 › Khoản 2, 4",
+        page: 12,
+        totalPages: 34,
+        clauses: [
+          {
+            id: "k1",
+            label: "1.",
+            text: "Các đối tượng theo quy định tại Pháp lệnh Ưu đãi người có công với cách mạng nếu đang theo học tại các cơ sở giáo dục thuộc hệ thống giáo dục quốc dân."
+          },
+          {
+            id: "k2",
+            label: "2.",
+            matched: true,
+            tag: "Đoạn AI trích dẫn · Điều 15 · Khoản 2, 4",
+            text: "Trẻ em học mẫu giáo và học sinh, sinh viên khuyết tật. (Khoản 4) Trẻ em học mẫu giáo và học sinh phổ thông, học viên học tại cơ sở giáo dục thường xuyên theo chương trình giáo dục phổ thông có cha hoặc mẹ hoặc cả cha và mẹ hoặc ông bà (trong trường hợp ở với ông bà) thuộc diện hộ nghèo theo quy định của Thủ tướng Chính phủ."
+          },
+          {
+            id: "k5",
+            label: "5.",
+            text: "Trẻ em mầm non 05 tuổi ở thôn/bản đặc biệt khó khăn, xã khu vực III vùng dân tộc và miền núi, xã đặc biệt khó khăn vùng bãi ngang ven biển, hải đảo theo quy định của cơ quan có thẩm quyền."
+          }
+        ]
+      }
+    };
+
+    /* ============ CONVERSATION THREADS ============ */
+    const SESSIONS = [
+      {
+        id: "s1",
+        group: "today",
+        title: "Miễn học phí & hỗ trợ sinh viên sư phạm",
+        date: "Vừa xong",
+        contextDocs: ["lgd-85-k4", "nd81-15", "lgd-99-k3"],
+        messages: [
+          {
+            role: "user",
+            text: "Sinh viên ngành sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào? Ra trường không đi dạy thì có phải bồi hoàn không?"
+          },
+          {
+            role: "ai",
+            trace: [
+              "Sinh viên ngành sư phạm được hưởng chế độ hỗ trợ tiền đóng học phí và chi phí sinh hoạt nào?",
+              "Sinh viên sư phạm đã nhận hỗ trợ nếu ra trường không công tác trong ngành giáo dục thì khi nào phải bồi hoàn?"
+            ],
+            html: `
+              <p>Theo <strong>Luật Giáo dục 2019</strong>, sinh viên sư phạm được hưởng chính sách hỗ trợ tài chính rất rõ ràng từ Nhà nước:</p>
+              <ul>
+                <li><strong>Mức hỗ trợ:</strong> Học sinh, sinh viên sư phạm được <strong>hỗ trợ tiền đóng học phí và chi phí sinh hoạt</strong> trong toàn khóa học {{lgd-85-k4}}.</li>
+                <li><strong>Trường hợp phải bồi hoàn:</strong> Sau <strong>02 năm</strong> kể từ khi tốt nghiệp, nếu không công tác trong ngành giáo dục (hoặc công tác không đủ thời gian theo quy định) thì phải bồi hoàn khoản kinh phí đã nhận; thời hạn hoàn trả tối đa bằng thời gian đào tạo {{lgd-85-k4}}.</li>
+                <li><strong>Đối tượng miễn học phí bổ sung:</strong> Nếu đồng thời thuộc diện hộ nghèo, khuyết tật hoặc học sinh tiểu học công lập, bạn có thể đối chiếu thêm tại {{nd81-15}} và {{lgd-99-k3}}.</li>
+              </ul>
+              <p>Nhấp trực tiếp vào từng thẻ điều luật ở trên hoặc bên dưới để mở <strong>Parent Chunk nguyên văn</strong> và <strong>trang PDF gốc</strong> đối chiếu.</p>
+            `,
+            sources: ["lgd-85-k4", "nd81-15", "lgd-99-k3"]
+          }
+        ]
+      },
+      {
+        id: "s2",
+        group: "today",
+        title: "Trình độ chuẩn giáo viên mầm non & phổ thông",
+        date: "2 giờ trước",
+        contextDocs: ["lgd-72-k1"],
+        messages: [
+          {
+            role: "user",
+            text: "Hiện nay muốn đi dạy mầm non và tiểu học thì cần bằng cấp tối thiểu gì?"
+          },
+          {
+            role: "ai",
+            trace: [
+              "Trình độ chuẩn được đào tạo của giáo viên mầm non theo Luật Giáo dục 2019 là gì?",
+              "Trình độ chuẩn được đào tạo của giáo viên tiểu học, THCS, THPT theo Luật Giáo dục 2019 là gì?"
+            ],
+            html: `
+              <p>Yêu cầu trình độ chuẩn được quy định thống nhất tại {{lgd-72-k1}}:</p>
+              <ul>
+                <li><strong>Giáo viên mầm non:</strong> Có bằng tốt nghiệp <strong>cao đẳng sư phạm</strong> trở lên.</li>
+                <li><strong>Giáo viên tiểu học, THCS, THPT:</strong> Có bằng <strong>cử nhân thuộc ngành đào tạo giáo viên</strong> trở lên.</li>
+                <li><strong>Ngoại lệ môn học thiếu giáo viên:</strong> Cần bằng cử nhân chuyên ngành phù hợp kèm theo <strong>chứng chỉ bồi dưỡng nghiệp vụ sư phạm</strong> {{lgd-72-k1}}.</li>
+              </ul>
+            `,
+            sources: ["lgd-72-k1"]
+          }
+        ]
+      },
+      {
+        id: "s3",
+        group: "past",
+        title: "Học sinh tiểu học công lập có phải đóng học phí?",
+        date: "3 ngày trước",
+        contextDocs: ["lgd-99-k3", "nd81-15"],
+        messages: [
+          {
+            role: "user",
+            text: "Học sinh tiểu học học trường công lập hay tư thục có được miễn, hỗ trợ học phí không?"
+          },
+          {
+            role: "ai",
+            trace: [
+              "Quy định học phí đối với học sinh tiểu học trường công lập và tư thục tại địa bàn thiếu trường công lập?"
+            ],
+            html: `
+              <p>Theo {{lgd-99-k3}}, học sinh tiểu học trong cơ sở giáo dục <strong>công lập không phải đóng học phí</strong>.</p>
+              <p>Ở địa bàn không đủ trường công lập, học sinh tiểu học học trường tư thục sẽ được Nhà nước hỗ trợ tiền đóng học phí (mức cụ thể do HĐND cấp tỉnh quyết định). Ngoài ra, học sinh khuyết tật hoặc hộ nghèo còn thuộc diện miễn học phí theo {{nd81-15}}.</p>
+            `,
+            sources: ["lgd-99-k3", "nd81-15"]
+          }
+        ]
+      },
+      {
+        id: "s4",
+        group: "past",
+        title: "Đối tượng miễn học phí Nghị định 81/2021",
+        date: "5 ngày trước",
+        contextDocs: ["nd81-15"],
+        messages: [
+          {
+            role: "user",
+            text: "Học sinh khuyết tật và diện hộ nghèo được miễn học phí theo điều nào?"
+          },
+          {
+            role: "ai",
+            trace: [
+              "Quy định miễn học phí cho trẻ mầm non, học sinh, sinh viên khuyết tật và hộ nghèo theo Nghị định 81/2021/NĐ-CP?"
+            ],
+            html: `
+              <p>Trẻ em học mẫu giáo và học sinh, sinh viên khuyết tật; cùng học sinh thuộc diện hộ nghèo được quy định miễn học phí trực tiếp tại {{nd81-15}}.</p>
+              <p>Bạn có thể mở khung đối chiếu bên phải để kiểm tra đầy đủ các khoản lân cận trong cùng Parent Chunk của Điều 15.</p>
+            `,
+            sources: ["nd81-15"]
+          }
+        ]
+      }
+    ];
+
+    /* ============ APP STATE ============ */
+    const state = {
+      activeSessionId: "s1",
+      refOpen: false,
+      refWide: false,
+      refTab: "chunk",
+      activeCiteId: "lgd-85-k4",
+      pdfZoom: 1,
+      loggedIn: true,
+      user: { name: "Minh Nguyễn", email: "minh.nguyen@hcmue.edu.vn", initials: "MN" }
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const t = $("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => t.classList.remove("show"), 2200);
+    }
+
+    function escHtml(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function getSession() {
+      return SESSIONS.find((s) => s.id === state.activeSessionId) || null;
+    }
+
+    /* ============ RENDER SIDEBAR ============ */
+    function renderSidebar() {
+      const sess = getSession();
+      $("ctxTopic").textContent = sess ? sess.title : "Chưa bắt đầu cuộc trò chuyện";
+      const docs = sess ? sess.contextDocs : [];
+      $("ctxCount").textContent = docs.length ? `Đang nhớ ${docs.length} căn cứ pháp lý` : "Bộ nhớ phiên đang trống";
+
+      $("ctxChips").innerHTML = docs.length
+        ? docs.map((cid) => {
+            const d = LAW_DOCS[cid];
+            return `<button class="ctx-chip" data-open-cite="${cid}">
+              <span>${escHtml(d.docName)}</span>
+              <small>${escHtml(d.shortLabel)}</small>
+            </button>`;
+          }).join("")
+        : `<div style="font-size:11.2px; color:var(--side-muted);">Hỏi câu đầu tiên để AI tự lưu các điều luật liên quan.</div>`;
+
+      const renderGroup = (list) => list.map((s) => `
+        <button class="hist-item ${s.id === state.activeSessionId ? "active" : ""}" data-sess="${s.id}">
+          <span class="hist-title">${escHtml(s.title)}</span>
+          <span class="hist-date">${escHtml(s.date)}</span>
+        </button>
+      `).join("");
+
+      $("histToday").innerHTML = renderGroup(SESSIONS.filter((s) => s.group === "today"));
+      $("histPast").innerHTML = renderGroup(SESSIONS.filter((s) => s.group === "past"));
+
+      // Bind sidebar clicks
+      document.querySelectorAll("[data-open-cite]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          openCitation(btn.dataset.openCite);
+          $("appShell").classList.remove("side-mobile-open");
+        });
+      });
+
+      document.querySelectorAll("[data-sess]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeSessionId = btn.dataset.sess;
+          renderAll();
+          $("appShell").classList.remove("side-mobile-open");
+        });
+      });
+
+      // Auth footer
+      const auth = $("authFooter");
+      if (state.loggedIn) {
+        auth.innerHTML = `
+          <div class="account-row">
+            <div class="avatar">${escHtml(state.user.initials)}</div>
+            <div class="account-info">
+              <div class="account-name">${escHtml(state.user.name)}</div>
+              <div class="account-email">${escHtml(state.user.email)}</div>
+            </div>
+            <button class="btn-auth" id="btnLogout">Đăng xuất</button>
+          </div>
+        `;
+        $("btnLogout").addEventListener("click", () => {
+          state.loggedIn = false;
+          renderSidebar();
+          showToast("Đã đăng xuất tài khoản");
+        });
+      } else {
+        auth.innerHTML = `
+          <button class="btn-auth login-cta" id="btnOpenLogin">Đăng nhập để lưu phiên chat</button>
+        `;
+        $("btnOpenLogin").addEventListener("click", () => $("loginModal").classList.add("open"));
+      }
+    }
+
+    /* ============ RENDER CHAT THREAD ============ */
+    function hydrateInlineCitations(html) {
+      return html.replace(/\{\{([a-z0-9-]+)\}\}/g, (_, cid) => {
+        const d = LAW_DOCS[cid];
+        if (!d) return "";
+        const isActive = state.refOpen && state.activeCiteId === cid ? "active" : "";
+        return `<button type="button" class="law-cite ${isActive}" data-cite="${cid}" title="Nhấp để xem nguyên văn &amp; PDF gốc">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+          ${escHtml(d.shortLabel)}
+        </button>`;
+      });
+    }
+
+    function renderChat() {
+      const sess = getSession();
+      $("chatTitle").textContent = sess ? sess.title : "Cuộc trò chuyện mới";
+      const thread = $("chatThread");
+
+      if (!sess || !sess.messages.length) {
+        thread.innerHTML = `
+          <div class="welcome">
+            <h2>Bạn cần tra cứu quy định giáo dục nào?</h2>
+            <p>Mọi câu trả lời đều kèm thẻ điều luật để mở ngay <strong>Parent Chunk nguyên văn</strong> và <strong>trang PDF văn bản gốc</strong> đối chiếu.</p>
+            <div class="suggestion-grid">
+              <button class="suggestion-btn" data-quick="Sinh viên ngành sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào? Ra trường không đi dạy thì có phải bồi hoàn không?">
+                Chế độ hỗ trợ &amp; bồi hoàn đối với sinh viên sư phạm?
+                <small>Luật Giáo dục 2019 · Điều 85</small>
+              </button>
+              <button class="suggestion-btn" data-quick="Hiện nay muốn đi dạy mầm non và tiểu học thì cần bằng cấp tối thiểu gì?">
+                Trình độ chuẩn giáo viên mầm non và phổ thông?
+                <small>Luật Giáo dục 2019 · Điều 72</small>
+              </button>
+              <button class="suggestion-btn" data-quick="Học sinh tiểu học công lập có phải đóng học phí không?">
+                Học sinh tiểu học công lập có phải đóng học phí?
+                <small>Luật Giáo dục 2019 · Điều 99</small>
+              </button>
+              <button class="suggestion-btn" data-quick="Đối tượng miễn học phí theo Nghị định 81/2021 gồm những ai?">
+                Đối tượng được miễn học phí theo Nghị định 81/2021?
+                <small>NĐ 81/2021/NĐ-CP · Điều 15</small>
+              </button>
+            </div>
+          </div>
+        `;
+        thread.querySelectorAll("[data-quick]").forEach((btn) => {
+          btn.addEventListener("click", () => sendMessage(btn.dataset.quick));
+        });
+        return;
+      }
+
+      thread.innerHTML = sess.messages.map((m, idx) => {
+        if (m.role === "user") {
+          return `<div class="msg-user">${escHtml(m.text)}</div>`;
+        }
+        if (m.role === "confirm") {
+          return `
+            <div class="msg-ai">
+              <div class="ai-avatar">L</div>
+              <div class="confirm-card" style="flex:1;">
+                <div class="confirm-card-title">Xác nhận nhanh yêu cầu trước khi tra cứu (bấm vào từng dòng để sửa trực tiếp):</div>
+                ${m.items.map((it, ii) => `
+                  <div class="confirm-row">
+                    <span style="font-family:var(--font-mono); font-size:11px; color:var(--cite-ink); padding-top:2px;">${ii + 1}.</span>
+                    <input type="text" data-cmsg="${idx}" data-cidx="${ii}" value="${escHtml(it)}" />
+                  </div>
+                `).join("")}
+                <input class="confirm-note" id="note-${idx}" type="text" placeholder="+ Thêm hoặc viết lại ghi chú (tùy chọn)…" />
+                <div class="confirm-btns">
+                  <button class="btn-sm cancel" data-cancel-msg="${idx}">Hủy truy vấn</button>
+                  <button class="btn-sm ok" data-ok-msg="${idx}">OK · Tra cứu</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }
+        const sourcesHtml = (m.sources || []).map((cid) => {
+          const d = LAW_DOCS[cid];
+          const act = state.refOpen && state.activeCiteId === cid ? "active" : "";
+          return `<button type="button" class="source-card-btn ${act}" data-cite="${cid}">
+            <span>${escHtml(d.shortLabel)}</span>
+            <small>Tr. ${d.page}</small>
+          </button>`;
+        }).join("");
+
+        return `
+          <div class="msg-ai">
+            <div class="ai-avatar">L</div>
+            <div class="ai-card">
+              <div class="ai-meta-line">
+                <span class="ai-name">LuậtGD <small style="font-weight:500; color:var(--ink-faint);">· Đối chiếu văn bản gốc</small></span>
+                ${m.trace && m.trace.length ? `<button type="button" class="trace-toggle" data-trace="${idx}">Đã tra cứu ${m.trace.length} yêu cầu ▾</button>` : ""}
+              </div>
+              ${m.trace && m.trace.length ? `
+                <div class="trace-drawer" id="trace-${idx}">
+                  <strong>Các truy vấn giữ đủ ngữ cảnh gốc đã chạy:</strong>
+                  <ol>${m.trace.map((t) => `<li>${escHtml(t)}</li>`).join("")}</ol>
+                </div>
+              ` : ""}
+              <div class="ai-prose">${hydrateInlineCitations(m.html)}</div>
+              ${sourcesHtml ? `<div class="source-strip"><span class="source-strip-lbl">Nguồn gốc</span>${sourcesHtml}</div>` : ""}
+              <div class="reply-feedback">
+                <span>Thông tin này có đúng với bạn không?</span>
+                <div class="fb-actions">
+                  <button type="button" class="fb-btn" data-fb="ok">✓ Đúng rồi</button>
+                  <button type="button" class="fb-btn" data-fb="edit">✎ Sửa yêu cầu</button>
+                  <button type="button" class="fb-btn is-web" data-fb="web">Tra cứu sâu Internet</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      // Bind inline citation & source buttons
+      thread.querySelectorAll("[data-cite]").forEach((btn) => {
+        btn.addEventListener("click", () => openCitation(btn.dataset.cite));
+      });
+
+      thread.querySelectorAll("[data-trace]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const el = $(`trace-${btn.dataset.trace}`);
+          if (el) el.classList.toggle("open");
+        });
+      });
+
+      thread.querySelectorAll("[data-fb]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const t = btn.dataset.fb;
+          if (t === "ok") {
+            btn.classList.add("is-done");
+            btn.textContent = "✓ Đã ghi nhận";
+            showToast("Cảm ơn phản hồi! Đã lưu kết quả phiên.");
+          } else if (t === "edit") {
+            showToast("Đã mở lại ô sửa yêu cầu — gõ thêm ở khung nhập bên dưới.");
+            $("chatInput").focus();
+          } else {
+            showToast("Đang mô phỏng: Tra cứu sâu Internet bằng List cũ của phiên…");
+          }
+        });
+      });
+
+      // Confirm card events
+      thread.querySelectorAll("[data-cmsg]").forEach((inp) => {
+        inp.addEventListener("input", () => {
+          const mi = Number(inp.dataset.cmsg);
+          const ii = Number(inp.dataset.cidx);
+          sess.messages[mi].items[ii] = inp.value;
+        });
+      });
+
+      thread.querySelectorAll("[data-cancel-msg]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mi = Number(btn.dataset.cancelMsg);
+          const prevUser = sess.messages[mi - 1];
+          sess.messages.splice(mi, 1);
+          if (prevUser) $("chatInput").value = prevUser.text;
+          renderChat();
+          showToast("Đã hủy truy vấn và giữ lại câu hỏi trong ô nhập.");
+        });
+      });
+
+      thread.querySelectorAll("[data-ok-msg]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mi = Number(btn.dataset.okMsg);
+          const items = [...sess.messages[mi].items];
+          const noteEl = $(`note-${mi}`);
+          const note = noteEl ? noteEl.value.trim() : "";
+          if (note) items.push(note);
+          const reply = buildSimulatedReply(items);
+          sess.messages.splice(mi, 1, reply);
+          reply.sources.forEach((cid) => {
+            if (!sess.contextDocs.includes(cid)) sess.contextDocs.push(cid);
+          });
+          renderAll();
+          $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+        });
+      });
+    }
+
+    /* ============ RENDER RIGHT REFERENCE & PDF PANEL ============ */
+    function renderRefPanel() {
+      const shell = $("appShell");
+      shell.classList.toggle("ref-open", state.refOpen);
+      shell.classList.toggle("ref-wide", state.refOpen && state.refWide);
+
+      $("btnRefToggle").classList.toggle("active", state.refOpen);
+      $("btnRefToggle").setAttribute("aria-expanded", String(state.refOpen));
+      $("refToggleLbl").textContent = state.refOpen ? "Ẩn văn bản gốc" : "Văn bản gốc PDF";
+      $("ratioPill").textContent = !state.refOpen ? "25% / 75%" : (state.refWide ? "22% / 40% / 38%" : "25% / 50% / 25%");
+
+      const d = LAW_DOCS[state.activeCiteId] || LAW_DOCS["lgd-85-k4"];
+
+      $("refLoc").innerHTML = `
+        <div class="ref-doc-title">${escHtml(d.docName)} (${escHtml(d.docCode)})</div>
+        <div class="ref-crumb">
+          <span>${escHtml(d.chapter)}</span> › <span>${escHtml(d.section)}</span> › <strong>${escHtml(d.locationTag)}</strong>
+        </div>
+        <div class="ref-badges">
+          <span class="ref-badge valid">${escHtml(d.status)}</span>
+          <span class="ref-badge">Ban hành ${escHtml(d.issuedDate)}</span>
+          <span class="ref-badge">Trang ${d.page}/${d.totalPages}</span>
+        </div>
+      `;
+
+      $("tabChunk").classList.toggle("active", state.refTab === "chunk");
+      $("tabPdf").classList.toggle("active", state.refTab === "pdf");
+
+      const body = $("refBody");
+      if (state.refTab === "chunk") {
+        body.innerHTML = `
+          <div class="chunk-view">
+            <div class="chunk-article-head">${escHtml(d.article)}</div>
+            <div class="chunk-text">
+              ${d.clauses.map((c) => `
+                <div class="clause ${c.matched ? "matched" : ""}" id="${c.matched ? "matchedClause" : ""}">
+                  ${c.matched ? `<div class="clause-tag">${escHtml(c.tag)}</div><br />` : ""}
+                  <strong>${escHtml(c.label)}</strong> ${escHtml(c.text)}
+                </div>
+              `).join("")}
+            </div>
+            <div class="chunk-actions">
+              <button type="button" class="btn-chunk-action primary" id="btnJumpPdf">Xem đúng vị trí trong PDF gốc (Tr. ${d.page}) →</button>
+              <button type="button" class="btn-chunk-action" id="btnCopyCite">Sao chép trích dẫn nguyên văn</button>
+            </div>
+          </div>
+        `;
+        $("btnJumpPdf").addEventListener("click", () => {
+          state.refTab = "pdf";
+          renderRefPanel();
+        });
+        $("btnCopyCite").addEventListener("click", () => {
+          const matched = d.clauses.find((c) => c.matched);
+          const text = `${d.docName} (${d.docCode}) - ${d.locationTag}: "${matched ? matched.text : ""}"`;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).catch(() => {});
+          }
+          showToast("Đã sao chép trích dẫn nguyên văn!");
+        });
+      } else {
+        body.innerHTML = `
+          <div class="pdf-view">
+            <div class="pdf-toolbar">
+              <div class="pdf-tool-grp">
+                <button class="pdf-btn" id="pdfPrev" title="Trang trước">◄</button>
+                <span>Tr. ${d.page} / ${d.totalPages}</span>
+                <button class="pdf-btn" id="pdfNext" title="Trang sau">►</button>
+              </div>
+              <div class="pdf-tool-grp">
+                <button class="pdf-btn" id="pdfZoomOut">−</button>
+                <span>${Math.round(state.pdfZoom * 100)}%</span>
+                <button class="pdf-btn" id="pdfZoomIn">+</button>
+                <button class="pdf-btn" id="pdfDl" title="Tải PDF gốc">Tải</button>
+              </div>
+            </div>
+            <div class="pdf-well">
+              <div class="pdf-page" id="pdfPage" style="transform: scale(${state.pdfZoom});">
+                <div class="pdf-doc-header">
+                  <strong>${escHtml(d.issuedBy)} — VĂN BẢN SỐ ${escHtml(d.docCode)}</strong>
+                  <span>${escHtml(d.docName.toUpperCase())}</span>
+                </div>
+                <p class="pdf-para" style="font-weight:700; color:#111827;">${escHtml(d.article)}</p>
+                ${d.clauses.map((c) => c.matched
+                  ? `<div class="pdf-bbox">
+                       <span class="pdf-bbox-flag">${escHtml(d.shortLabel)}</span>
+                       <strong>${escHtml(c.label)}</strong> ${escHtml(c.text)}
+                     </div>`
+                  : `<p class="pdf-para"><strong>${escHtml(c.label)}</strong> ${escHtml(c.text)}</p>`
+                ).join("")}
+                <div class="pdf-page-num">— ${d.page} —</div>
+              </div>
+              <p class="pdf-disclaimer">
+                Bản dựng mô phỏng vị trí highlight trên PDF gốc.<br />
+                Khi tích hợp backend thật, gắn <code>PDF.js</code> nhảy thẳng tới <code>page=${d.page}</code> + tọa độ <code>bbox</code>.
+              </p>
+            </div>
+          </div>
+        `;
+        $("pdfZoomIn").addEventListener("click", () => {
+          state.pdfZoom = Math.min(1.4, +(state.pdfZoom + 0.1).toFixed(2));
+          renderRefPanel();
+        });
+        $("pdfZoomOut").addEventListener("click", () => {
+          state.pdfZoom = Math.max(0.8, +(state.pdfZoom - 0.1).toFixed(2));
+          renderRefPanel();
+        });
+        $("pdfPrev").addEventListener("click", () => showToast(`Mô phỏng: chuyển về trang ${Math.max(1, d.page - 1)}`));
+        $("pdfNext").addEventListener("click", () => showToast(`Mô phỏng: chuyển sang trang ${Math.min(d.totalPages, d.page + 1)}`));
+        $("pdfDl").addEventListener("click", () => showToast(`Mô phỏng: tải tệp ${d.docCode}.pdf`));
+      }
+    }
+
+    function openCitation(citeId) {
+      state.activeCiteId = citeId;
+      state.refOpen = true;
+      renderChat();
+      renderRefPanel();
+      setTimeout(() => {
+        const el = $("matchedClause");
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 120);
+    }
+
+    /* ============ SIMULATE SENDING A QUESTION ============ */
+    function buildSimulatedReply(traceItems) {
+      const joined = traceItems.join(" ").toLowerCase();
+      if (joined.includes("mầm non") || joined.includes("tiểu học") && joined.includes("bằng") || joined.includes("giáo viên")) {
+        return {
+          role: "ai",
+          trace: traceItems,
+          html: `
+            <p>Dựa trên yêu cầu bạn đã xác nhận, trình độ chuẩn được đào tạo của nhà giáo quy định tại {{lgd-72-k1}}:</p>
+            <ul>
+              <li><strong>Mầm non:</strong> Bằng tốt nghiệp cao đẳng sư phạm trở lên.</li>
+              <li><strong>Tiểu học, THCS, THPT:</strong> Bằng cử nhân thuộc ngành đào tạo giáo viên trở lên (hoặc cử nhân chuyên ngành kèm chứng chỉ bồi dưỡng nghiệp vụ sư phạm).</li>
+            </ul>
+          `,
+          sources: ["lgd-72-k1"]
+        };
+      }
+      if (joined.includes("khuyết tật") || joined.includes("hộ nghèo") || joined.includes("nghị định 81") || joined.includes("miễn học phí")) {
+        return {
+          role: "ai",
+          trace: traceItems,
+          html: `
+            <p>Các trường hợp miễn học phí đối với trẻ mầm non, học sinh khuyết tật, hộ nghèo được quy định tại {{nd81-15}}. Riêng học sinh tiểu học trường công lập không phải đóng học phí theo {{lgd-99-k3}}.</p>
+            <p>Nhấp vào từng thẻ điều luật để mở <strong>Parent Chunk</strong> và kiểm tra <strong>file PDF gốc</strong>.</p>
+          `,
+          sources: ["nd81-15", "lgd-99-k3"]
+        };
+      }
+      return {
+        role: "ai",
+        trace: traceItems,
+        html: `
+          <p>Dưới đây là kết quả đối chiếu từ cơ sở dữ liệu Luật Giáo dục theo đúng yêu cầu của bạn:</p>
+          <ul>
+            <li>Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí toàn khóa, bồi hoàn nếu sau 02 năm tốt nghiệp không công tác trong ngành giáo dục {{lgd-85-k4}}.</li>
+            <li>Đối chiếu thêm chính sách miễn giảm học phí chung tại {{nd81-15}} và quy định học phí tiểu học công lập tại {{lgd-99-k3}}.</li>
+          </ul>
+        `,
+        sources: ["lgd-85-k4", "nd81-15", "lgd-99-k3"]
+      };
+    }
+
+    function sendMessage(raw) {
+      const text = raw.trim();
+      if (!text) return;
+      let sess = getSession();
+      if (!sess) {
+        sess = {
+          id: "s" + Date.now(),
+          group: "today",
+          title: text.length > 42 ? text.slice(0, 42) + "…" : text,
+          date: "Vừa xong",
+          contextDocs: [],
+          messages: []
+        };
+        SESSIONS.unshift(sess);
+        state.activeSessionId = sess.id;
+      }
+      sess.messages.push({ role: "user", text });
+      // Show lightweight editable confirm card keeping full context
+      sess.messages.push({
+        role: "confirm",
+        items: [
+          `Quy định áp dụng trực tiếp cho câu hỏi: ${text}`,
+          `Điều kiện, ngoại lệ hoặc mức hỗ trợ/bồi hoàn liên quan đến: ${text}`
+        ]
+      });
+      $("chatInput").value = "";
+      $("chatInput").style.height = "auto";
+      renderAll();
+      $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+    }
+
+    function renderAll() {
+      renderSidebar();
+      renderChat();
+      renderRefPanel();
+    }
+
+    /* ============ EVENTS ============ */
+    document.addEventListener("DOMContentLoaded", () => {
+      renderAll();
+
+      $("btnNewChat").addEventListener("click", () => {
+        const blank = {
+          id: "new-" + Date.now(),
+          group: "today",
+          title: "Cuộc trò chuyện mới",
+          date: "Vừa xong",
+          contextDocs: [],
+          messages: []
+        };
+        SESSIONS.unshift(blank);
+        state.activeSessionId = blank.id;
+        state.refOpen = false;
+        renderAll();
+        $("appShell").classList.remove("side-mobile-open");
+        $("chatInput").focus();
+      });
+
+      $("btnRefToggle").addEventListener("click", () => {
+        state.refOpen = !state.refOpen;
+        renderChat();
+        renderRefPanel();
+      });
+
+      $("btnRefClose").addEventListener("click", () => {
+        state.refOpen = false;
+        renderChat();
+        renderRefPanel();
+      });
+
+      $("btnRefWide").addEventListener("click", () => {
+        state.refWide = !state.refWide;
+        renderRefPanel();
+      });
+
+      $("tabChunk").addEventListener("click", () => {
+        state.refTab = "chunk";
+        renderRefPanel();
+      });
+
+      $("tabPdf").addEventListener("click", () => {
+        state.refTab = "pdf";
+        renderRefPanel();
+      });
+
+      $("btnMobileMenu").addEventListener("click", () => {
+        $("appShell").classList.toggle("side-mobile-open");
+      });
+
+      $("btnSend").addEventListener("click", () => sendMessage($("chatInput").value));
+      $("chatInput").addEventListener("input", (e) => {
+        e.target.style.height = "auto";
+        e.target.style.height = `${Math.min(120, e.target.scrollHeight)}px`;
+      });
+      $("chatInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendMessage($("chatInput").value);
+        }
+      });
+
+      // Login modal
+      $("btnLoginCancel").addEventListener("click", () => $("loginModal").classList.remove("open"));
+      $("btnLoginSubmit").addEventListener("click", () => {
+        const email = $("loginEmail").value.trim() || "user@edu.vn";
+        const namePart = email.split("@")[0].replace(/[._-]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+        const initials = namePart.split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase() || "LG";
+        state.loggedIn = true;
+        state.user = { name: namePart, email, initials };
+        $("loginModal").classList.remove("open");
+        renderSidebar();
+        showToast(`Xin chào ${namePart}!`);
+      });
+
+      $("loginModal").addEventListener("click", (e) => {
+        if (e.target === $("loginModal")) $("loginModal").classList.remove("open");
+      });
+    });
+  </script>
+</body>
+</html>

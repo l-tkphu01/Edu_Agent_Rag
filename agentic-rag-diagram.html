@@ -1,0 +1,3886 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agentic RAG — Sơ đồ Kiến trúc &amp; Luồng Tương tác</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      /* Architectural Legal-AI Blueprint palette */
+      --paper: #f5f2eb;
+      --paper-soft: #faf8f4;
+      --surface: #ffffff;
+      --grid-line: rgba(20, 25, 31, 0.055);
+      --grid-major: rgba(20, 25, 31, 0.11);
+
+      --ink: #14191f;
+      --ink-muted: #4b5563;
+      --ink-faint: #6b7280;
+      --border: #1e293b;
+      --border-soft: rgba(30, 41, 59, 0.22);
+
+      /* Role colors — high-contrast editorial tones */
+      --role-user: #0c4a6e;
+      --role-user-bg: #e0f2fe;
+      --role-user-line: #0369a1;
+
+      --role-agent: #1e3a8a;
+      --role-agent-bg: #e8eefc;
+      --role-agent-line: #1d4ed8;
+
+      --role-decision: #92400e;
+      --role-decision-bg: #fef3c7;
+      --role-decision-line: #d97706;
+
+      --role-retrieve: #115e59;
+      --role-retrieve-bg: #ccfbf1;
+      --role-retrieve-line: #0f766e;
+
+      --role-internet: #9f1239;
+      --role-internet-bg: #ffe4e6;
+      --role-internet-line: #be123c;
+
+      --role-cancel: #7f1d1d;
+      --role-cancel-bg: #fee2e2;
+      --role-cancel-line: #b91c1c;
+
+      --role-bg: #334155;
+      --role-bg-surface: #eef2f6;
+      --role-bg-line: #475569;
+
+      --accent-ux: #d97706;
+      --accent-ux-bg: #fffbeb;
+
+      --font-sans: "Be Vietnam Pro", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+      --shadow-hard: 3px 3px 0px rgba(20, 25, 31, 0.14);
+      --shadow-hard-lg: 5px 5px 0px rgba(20, 25, 31, 0.16);
+      --radius: 8px;
+      --radius-lg: 12px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background-image:
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(var(--grid-major) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-major) 1px, transparent 1px);
+      background-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px;
+      min-height: 100vh;
+    }
+
+    /* ============ HEADER ============ */
+    .masthead {
+      border-bottom: 2px solid var(--border);
+      background: linear-gradient(180deg, rgba(250, 248, 244, 0.96), rgba(245, 242, 235, 0.94));
+      padding: 24px 28px 20px;
+    }
+
+    .masthead-inner {
+      max-width: 1580px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--role-agent);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .eyebrow::before {
+      content: "";
+      display: inline-block;
+      width: 22px;
+      height: 2px;
+      background: var(--role-agent);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(24px, 3vw, 34px);
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+
+    .subtitle {
+      margin: 6px 0 0;
+      max-width: 68ch;
+      font-size: 14px;
+      color: var(--ink-muted);
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(96px, auto));
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-hard);
+    }
+
+    .metric {
+      padding: 10px 16px;
+      border-right: 1px solid var(--border-soft);
+    }
+
+    .metric:last-child { border-right: none; }
+
+    .metric-val {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--ink);
+      line-height: 1.1;
+    }
+
+    .metric-lbl {
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+      white-space: nowrap;
+    }
+
+    /* ============ TOOLBAR ============ */
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(250, 248, 244, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1.5px solid var(--border);
+      padding: 10px 28px;
+    }
+
+    .toolbar-inner {
+      max-width: 1580px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border: 1.5px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .btn:hover {
+      transform: translate(-1px, -1px);
+      box-shadow: 2px 2px 0 rgba(20, 25, 31, 0.18);
+    }
+
+    .btn:active {
+      transform: translate(0, 0);
+      box-shadow: none;
+    }
+
+    .btn.active {
+      background: var(--ink);
+      color: #fff;
+    }
+
+    .btn-accent {
+      background: var(--role-decision-bg);
+      border-color: var(--role-decision-line);
+      color: var(--role-decision);
+    }
+
+    .btn-accent:hover {
+      background: #fde68a;
+    }
+
+    .btn-primary {
+      background: var(--role-agent);
+      border-color: var(--role-agent);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: #1d4ed8;
+    }
+
+    .zoom-readout {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      min-width: 48px;
+      text-align: center;
+      font-weight: 600;
+    }
+
+    /* ============ MAIN WORKSPACE ============ */
+    .workspace {
+      max-width: 1580px;
+      margin: 0 auto;
+      padding: 20px 28px 36px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 330px;
+      gap: 20px;
+      align-items: start;
+    }
+
+    /* ============ BLUEPRINT CANVAS ============ */
+    .canvas-shell {
+      background: var(--paper-soft);
+      border: 2px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-hard-lg);
+      overflow: hidden;
+    }
+
+    .canvas-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      border-bottom: 1.5px solid var(--border);
+      background: #ece7dc;
+      font-size: 12px;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      border: 1.5px solid currentColor;
+      display: inline-block;
+    }
+
+    .legend-hint {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .canvas-scroll {
+      overflow-x: auto;
+      overflow-y: hidden;
+      padding: 18px;
+      position: relative;
+      background-image:
+        radial-gradient(rgba(20, 25, 31, 0.08) 1px, transparent 1px);
+      background-size: 18px 18px;
+    }
+
+    .canvas-scale {
+      transform-origin: top left;
+      transition: transform 0.18s ease;
+    }
+
+    .canvas-inner {
+      position: relative;
+      width: 1230px;
+      display: grid;
+      grid-template-columns: 880px 250px;
+      gap: 40px;
+      padding: 28px 20px 36px 36px;
+    }
+
+    /* Wire SVG layer */
+    #wires {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 1;
+      overflow: visible;
+    }
+
+    .edge-labels {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .edge-label {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      background: var(--paper-soft);
+      border: 1px solid var(--border-soft);
+      border-radius: 999px;
+      padding: 1.5px 7px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+      line-height: 1.35;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+      transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+    }
+
+    .edge-label.is-cancel { color: var(--role-cancel); border-color: rgba(185, 28, 28, 0.4); background: #fff5f5; }
+    .edge-label.is-internet { color: var(--role-internet); border-color: rgba(190, 18, 60, 0.35); background: #fff5f7; }
+    .edge-label.is-retrieve { color: var(--role-retrieve); border-color: rgba(15, 118, 110, 0.35); background: #f0fdfa; }
+    .edge-label.is-bg { color: var(--role-bg); border-style: dashed; background: #f8fafc; font-size: 9.5px; }
+    .edge-label.dimmed { opacity: 0.16; }
+    .edge-label.highlighted {
+      background: #14191f;
+      color: #ffffff;
+      border-color: #14191f;
+      transform: translate(-50%, -50%) scale(1.06);
+      z-index: 6;
+    }
+
+    /* Flow lanes */
+    .main-lanes {
+      display: flex;
+      flex-direction: column;
+      gap: 48px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .lane {
+      position: relative;
+      border: 1.5px solid var(--border-soft);
+      border-radius: var(--radius-lg);
+      padding: 26px 20px 26px;
+      background: rgba(255, 255, 255, 0.56);
+    }
+
+    .lane-p1 { border-color: rgba(29, 78, 216, 0.32); padding-bottom: 38px; }
+    .lane-p2 { border-color: rgba(15, 118, 110, 0.35); padding-top: 34px; padding-bottom: 38px; }
+    .lane-p3 { border-color: rgba(12, 74, 110, 0.32); padding-top: 34px; }
+    .lane-p4 { border-color: rgba(190, 18, 60, 0.35); background: rgba(255, 241, 242, 0.35); }
+
+    .lane-tag {
+      position: absolute;
+      top: -11px;
+      left: 14px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      padding: 2px 9px;
+      border: 1.5px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .lane-p1 .lane-tag { color: var(--role-agent); border-color: var(--role-agent-line); }
+    .lane-p2 .lane-tag { color: var(--role-retrieve); border-color: var(--role-retrieve-line); }
+    .lane-p3 .lane-tag { color: var(--role-user); border-color: var(--role-user-line); }
+    .lane-p4 .lane-tag { color: var(--role-internet); border-color: var(--role-internet-line); }
+
+    .lane-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 34px;
+    }
+
+    .row-grid {
+      display: grid;
+      align-items: center;
+      gap: 34px;
+    }
+
+    .row-p1-top { grid-template-columns: 150px 1fr 165px; }
+    .row-p1-mid { grid-template-columns: 190px 1fr 160px; align-items: stretch; }
+    .row-p1-bot { grid-template-columns: 205px 1fr 195px; }
+
+    .row-p2 { grid-template-columns: 1fr 1.25fr 0.9fr 1fr 135px; gap: 28px; }
+    .row-p3 { grid-template-columns: 170px 150px 1fr 135px 135px; gap: 26px; }
+    .row-p4 { grid-template-columns: 1fr 1fr 1fr 1fr; gap: 30px; }
+
+    /* Background Rail */
+    .bg-rail {
+      position: relative;
+      z-index: 2;
+      border: 1.5px dashed var(--role-bg-line);
+      border-radius: var(--radius-lg);
+      padding: 26px 14px 16px;
+      background: rgba(238, 242, 246, 0.72);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      transition: opacity 0.25s ease;
+    }
+
+    .bg-rail-tag {
+      position: absolute;
+      top: -11px;
+      left: 12px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 2px 8px;
+      border: 1.5px dashed var(--role-bg-line);
+      border-radius: 4px;
+      background: var(--role-bg-surface);
+      color: var(--role-bg);
+    }
+
+    .bg-rail-intro {
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin: 0;
+      line-height: 1.4;
+    }
+
+    .bg-spacer-sm { height: 115px; }
+    .bg-spacer-md { height: 150px; }
+
+    /* ============ NODES ============ */
+    .node {
+      position: relative;
+      border: 1.75px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: 10px 11px;
+      cursor: pointer;
+      box-shadow: var(--shadow-hard);
+      transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.2s ease, outline 0.14s ease;
+      text-align: left;
+      width: 100%;
+    }
+
+    .node:hover {
+      transform: translate(-1.5px, -1.5px);
+      box-shadow: 4.5px 4.5px 0 rgba(20, 25, 31, 0.2);
+      z-index: 4;
+    }
+
+    .node.selected {
+      outline: 3px solid var(--ink);
+      outline-offset: 2px;
+      z-index: 5;
+    }
+
+    .node.active-sim {
+      outline: 3px solid #ea580c;
+      outline-offset: 3px;
+      box-shadow: 0 0 0 6px rgba(234, 88, 12, 0.18), var(--shadow-hard-lg);
+      z-index: 6;
+    }
+
+    .node.pulse-target {
+      animation: nodePulse 1.1s ease 2;
+    }
+
+    @keyframes nodePulse {
+      0%, 100% { box-shadow: var(--shadow-hard); }
+      50% { box-shadow: 0 0 0 7px rgba(217, 119, 6, 0.35), var(--shadow-hard-lg); }
+    }
+
+    .node.dimmed { opacity: 0.26; }
+
+    .node-kicker {
+      font-family: var(--font-mono);
+      font-size: 9.2px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      opacity: 0.78;
+      margin-bottom: 3px;
+    }
+
+    .node-title {
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.3;
+      color: var(--ink);
+    }
+
+    .node-desc {
+      font-size: 10.6px;
+      color: var(--ink-muted);
+      margin-top: 4px;
+      line-height: 1.35;
+    }
+
+    .node-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+
+    .mini-pill {
+      font-size: 9.4px;
+      font-weight: 600;
+      padding: 1.5px 6px;
+      border-radius: 4px;
+      border: 1px solid currentColor;
+      background: rgba(255, 255, 255, 0.8);
+    }
+
+    /* Role Styles */
+    .node.role-user {
+      background: var(--role-user-bg);
+      border-color: var(--role-user-line);
+      border-radius: 16px;
+    }
+    .node.role-user .node-kicker { color: var(--role-user); }
+
+    .node.role-user-box {
+      background: #f0f9ff;
+      border-color: var(--role-user-line);
+    }
+    .node.role-user-box .node-kicker { color: var(--role-user); }
+
+    .node.role-agent {
+      background: var(--role-agent-bg);
+      border-color: var(--role-agent-line);
+    }
+    .node.role-agent .node-kicker { color: var(--role-agent); }
+
+    .node.role-decision {
+      background: var(--role-decision-bg);
+      border-color: var(--role-decision-line);
+      border-style: solid;
+      border-width: 2px;
+      border-radius: 10px;
+      position: relative;
+    }
+    .node.role-decision .node-kicker { color: var(--role-decision); }
+    .node.role-decision::before {
+      content: "◆";
+      position: absolute;
+      top: 7px;
+      right: 8px;
+      font-size: 11px;
+      color: var(--role-decision-line);
+    }
+
+    .node.role-retrieve {
+      background: var(--role-retrieve-bg);
+      border-color: var(--role-retrieve-line);
+    }
+    .node.role-retrieve .node-kicker { color: var(--role-retrieve); }
+
+    .node.role-internet {
+      background: var(--role-internet-bg);
+      border-color: var(--role-internet-line);
+    }
+    .node.role-internet .node-kicker { color: var(--role-internet); }
+
+    .node.role-cancel {
+      background: var(--role-cancel-bg);
+      border-color: var(--role-cancel-line);
+      border-radius: 14px;
+    }
+    .node.role-cancel .node-kicker,
+    .node.role-cancel .node-title { color: var(--role-cancel); }
+
+    .node.role-bg {
+      background: #ffffff;
+      border-color: var(--role-bg-line);
+      border-style: dashed;
+      box-shadow: 2px 2px 0 rgba(71, 85, 105, 0.14);
+    }
+    .node.role-bg .node-kicker { color: var(--role-bg); }
+
+    .node.is-updated {
+      box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--role-decision-line), var(--shadow-hard);
+    }
+
+    .badge-new {
+      position: absolute;
+      top: -9px;
+      right: 8px;
+      font-family: var(--font-mono);
+      font-size: 8.8px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--role-decision);
+      color: #fff;
+    }
+
+    /* UX Pin badges (shown in UX Audit mode or subtly always) */
+    .ux-pin {
+      position: absolute;
+      top: -11px;
+      left: -9px;
+      width: 22px;
+      height: 22px;
+      border-radius: 999px;
+      background: #14191f;
+      color: #fde047;
+      border: 1.5px solid #fde047;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25);
+      opacity: 0;
+      transform: scale(0.75);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+    }
+
+    body.mode-ux .ux-pin {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    body.mode-ux .node.has-ux {
+      outline: 2px dashed var(--accent-ux);
+      outline-offset: 2px;
+    }
+
+    body.mode-ux .node:not(.has-ux) {
+      opacity: 0.58;
+    }
+
+    body.mode-minimal .bg-rail {
+      opacity: 0.22;
+    }
+    body.mode-minimal .wire-bg,
+    body.mode-minimal .edge-label.is-bg {
+      opacity: 0.12 !important;
+    }
+
+    /* Live mini state inside background cards */
+    .bg-live {
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 1px dashed var(--border-soft);
+      font-size: 10px;
+      font-family: var(--font-mono);
+      color: var(--ink-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .bg-chip {
+      display: inline-block;
+      background: #eef2f6;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 1.5px 5px;
+      font-size: 9.2px;
+      color: #334155;
+    }
+
+    .bg-chip.done {
+      background: #dcfce7;
+      border-color: #86efac;
+      color: #166534;
+    }
+
+    .bg-chip.cancel {
+      background: #fee2e2;
+      border-color: #fca5a5;
+      color: #991b1b;
+    }
+
+    /* ============ INSPECTOR SIDEBAR ============ */
+    .inspector {
+      position: sticky;
+      top: 66px;
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-hard-lg);
+      overflow: hidden;
+    }
+
+    .inspector-head {
+      padding: 12px 16px;
+      background: var(--ink);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .inspector-head-title {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .inspector-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      font-size: 13px;
+    }
+
+    .insp-role {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1.5px solid var(--border);
+      background: var(--paper);
+    }
+
+    .insp-title {
+      margin: 4px 0 0;
+      font-size: 16px;
+      font-weight: 800;
+      line-height: 1.25;
+    }
+
+    .insp-section-lbl {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      color: var(--ink-faint);
+      margin-bottom: 4px;
+    }
+
+    .insp-box {
+      background: var(--paper-soft);
+      border: 1px solid var(--border-soft);
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .insp-ux-box {
+      background: var(--accent-ux-bg);
+      border: 1.5px solid var(--accent-ux);
+      border-radius: 7px;
+      padding: 10px 12px;
+      font-size: 12.2px;
+    }
+
+    .insp-ux-box strong { color: var(--role-decision); }
+
+    .sim-log {
+      border-top: 1.5px solid var(--border-soft);
+      padding: 12px 16px 14px;
+      background: #f8f6f0;
+    }
+
+    .sim-log-list {
+      margin: 6px 0 0;
+      padding: 0;
+      list-style: none;
+      max-height: 190px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+    }
+
+    .sim-log-list li {
+      padding: 4px 7px;
+      background: #fff;
+      border: 1px solid var(--border-soft);
+      border-left: 3px solid var(--role-agent-line);
+      border-radius: 4px;
+      color: var(--ink);
+    }
+
+    .sim-log-list li.is-ok { border-left-color: var(--role-retrieve-line); }
+    .sim-log-list li.is-warn { border-left-color: var(--role-decision-line); }
+    .sim-log-list li.is-cancel { border-left-color: var(--role-cancel-line); }
+    .sim-log-list li.is-net { border-left-color: var(--role-internet-line); }
+
+    /* ============ UX IMPROVEMENT AUDIT SECTION ============ */
+    .audit-section {
+      max-width: 1580px;
+      margin: 0 auto;
+      padding: 8px 28px 56px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      border-top: 2px solid var(--border);
+      padding-top: 24px;
+      margin-bottom: 18px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .section-head p {
+      margin: 4px 0 0;
+      font-size: 13.5px;
+      color: var(--ink-muted);
+      max-width: 72ch;
+    }
+
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .audit-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 14px;
+    }
+
+    .audit-card {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-hard);
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .audit-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .audit-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--ink);
+      color: #fde047;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .priority {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid currentColor;
+    }
+
+    .priority.high { color: #9f1239; background: #ffe4e6; }
+    .priority.med { color: #92400e; background: #fef3c7; }
+    .priority.arch { color: #1e3a8a; background: #e8eefc; }
+
+    .audit-card h3 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+
+    .audit-compare {
+      font-size: 12.4px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      color: var(--ink-muted);
+    }
+
+    .audit-compare .tag-old {
+      color: var(--role-cancel);
+      font-weight: 700;
+    }
+
+    .audit-compare .tag-new {
+      color: var(--role-retrieve);
+      font-weight: 700;
+    }
+
+    .audit-card-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border-soft);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--ink-faint);
+    }
+
+    .locate-btn {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--role-agent);
+      background: transparent;
+      border: 1px solid var(--role-agent-line);
+      border-radius: 5px;
+      padding: 3px 8px;
+      cursor: pointer;
+    }
+    .locate-btn:hover { background: var(--role-agent-bg); }
+
+    /* ============ COMPARE BEFORE/AFTER ============ */
+    .compare-box {
+      margin-top: 22px;
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 16px;
+    }
+
+    .compare-panel {
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      box-shadow: var(--shadow-hard);
+      padding: 16px;
+    }
+
+    .compare-panel h3 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mock-dialog {
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      background: var(--paper-soft);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    .mock-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      background: #fff;
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 7px 10px;
+    }
+
+    .mock-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 6px;
+    }
+
+    /* ============ INTERACTIVE MODAL SIMULATOR ============ */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 25, 31, 0.58);
+      backdrop-filter: blur(3px);
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal-backdrop.open { display: flex; }
+
+    .modal {
+      width: 100%;
+      max-width: 560px;
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 8px 8px 0 rgba(20, 25, 31, 0.28);
+      overflow: hidden;
+    }
+
+    .modal-head {
+      padding: 14px 18px;
+      background: var(--role-decision-bg);
+      border-bottom: 1.5px solid var(--role-decision-line);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .modal-head h3 {
+      margin: 0;
+      font-size: 15px;
+      color: var(--role-decision);
+    }
+
+    .modal-close {
+      background: transparent;
+      border: 1.5px solid var(--role-decision);
+      border-radius: 6px;
+      color: var(--role-decision);
+      font-weight: 700;
+      cursor: pointer;
+      padding: 2px 8px;
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    .sim-radio-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sim-choice {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 8px 10px;
+      border: 1.5px solid var(--border-soft);
+      border-radius: 8px;
+      cursor: pointer;
+      background: var(--paper-soft);
+    }
+
+    .sim-choice:hover { border-color: var(--role-agent-line); }
+
+    .sim-textarea {
+      width: 100%;
+      min-height: 70px;
+      padding: 9px 11px;
+      border: 1.5px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      resize: vertical;
+    }
+
+    .modal-foot {
+      padding: 12px 18px;
+      border-top: 1.5px solid var(--border-soft);
+      background: var(--paper-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn-cancel {
+      background: var(--role-cancel-bg);
+      border-color: var(--role-cancel-line);
+      color: var(--role-cancel);
+    }
+
+    .btn-ok {
+      background: var(--role-retrieve);
+      border-color: var(--role-retrieve);
+      color: #fff;
+    }
+
+    .sim-result-banner {
+      display: none;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      border: 1.5px solid;
+    }
+
+    .sim-result-banner.show { display: block; }
+
+    /* ============ FLOATING NODE TEST CASE POPUP ============ */
+    .tc-window {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      width: 416px;
+      max-width: calc(100vw - 28px);
+      max-height: 76vh;
+      z-index: 80;
+      display: none;
+      flex-direction: column;
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 7px 7px 0 rgba(20, 25, 31, 0.22);
+      overflow: hidden;
+      animation: tcPop 0.18s ease-out;
+    }
+
+    .tc-window.open { display: flex; }
+
+    @keyframes tcPop {
+      from { opacity: 0; transform: translateY(10px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .tc-window.minimized {
+      width: auto;
+      max-width: 340px;
+    }
+
+    .tc-window.minimized .tc-body,
+    .tc-window.minimized .tc-foot {
+      display: none;
+    }
+
+    .tc-head {
+      padding: 10px 12px;
+      background: var(--ink);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: grab;
+      user-select: none;
+    }
+
+    .tc-head:active { cursor: grabbing; }
+
+    .tc-head-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .tc-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: #fde047;
+      color: var(--ink);
+      flex-shrink: 0;
+    }
+
+    .tc-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tc-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .tc-icon-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+
+    .tc-icon-btn:hover { background: rgba(255, 255, 255, 0.22); }
+
+    .tc-body {
+      padding: 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      background: var(--paper-soft);
+      font-size: 12.6px;
+    }
+
+    .tc-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--ink-faint);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .tc-card {
+      background: #fff;
+      border: 1.5px solid var(--border-soft);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tc-card-lbl {
+      font-family: var(--font-mono);
+      font-size: 9.8px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-faint);
+    }
+
+    .tc-bubble {
+      padding: 9px 11px;
+      border-radius: 10px;
+      font-size: 12.6px;
+      line-height: 1.45;
+      border: 1px solid;
+    }
+
+    .tc-bubble.user {
+      background: var(--role-user-bg);
+      border-color: rgba(3, 105, 161, 0.35);
+      color: #0c4a6e;
+    }
+
+    .tc-bubble.ai {
+      background: #f8fafc;
+      border-color: rgba(30, 41, 59, 0.2);
+      color: var(--ink);
+    }
+
+    .tc-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12.4px;
+    }
+
+    .tc-list li.is-added {
+      background: #ecfdf5;
+      border-left: 3px solid #0f766e;
+      padding: 3px 6px;
+      margin-left: -18px;
+      list-style: none;
+      border-radius: 4px;
+      color: #115e59;
+      font-weight: 600;
+    }
+
+    /* Inline editable list rows */
+    .edit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .edit-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      background: #fff;
+      border: 1.5px solid var(--border-soft);
+      border-radius: 7px;
+      padding: 5px 6px 5px 8px;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .edit-row:focus-within {
+      border-color: var(--role-agent-line);
+      box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.12);
+    }
+
+    .edit-num {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--role-agent);
+      padding-top: 4px;
+      min-width: 16px;
+      flex-shrink: 0;
+    }
+
+    .edit-input {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      font-family: var(--font-sans);
+      font-size: 12.2px;
+      line-height: 1.4;
+      color: var(--ink);
+      resize: none;
+      padding: 2px 0;
+      min-height: 22px;
+      overflow-y: hidden;
+    }
+
+    .edit-del {
+      border: none;
+      background: transparent;
+      color: var(--ink-faint);
+      font-size: 14px;
+      line-height: 1;
+      padding: 3px 5px;
+      border-radius: 4px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .edit-del:hover {
+      background: var(--role-cancel-bg);
+      color: var(--role-cancel);
+    }
+
+    .edit-add-btn {
+      align-self: flex-start;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--role-agent);
+      background: transparent;
+      border: 1.5px dashed var(--role-agent-line);
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+
+    .edit-add-btn:hover { background: var(--role-agent-bg); }
+
+    .ctx-anchor-chip {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      line-height: 1.45;
+      color: var(--role-agent);
+      background: var(--role-agent-bg);
+      border: 1px solid rgba(29, 78, 216, 0.25);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+
+    .rule-banner {
+      margin-top: 16px;
+      border: 1.5px solid var(--role-agent-line);
+      border-radius: var(--radius-lg);
+      background: #f4f7ff;
+      box-shadow: var(--shadow-hard);
+      padding: 16px 18px;
+    }
+
+    .rule-banner h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      color: var(--role-agent);
+    }
+
+    .rule-cols {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 10px;
+    }
+
+    .rule-step {
+      background: #fff;
+      border: 1px solid rgba(29, 78, 216, 0.22);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12.2px;
+    }
+
+    .rule-step strong {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--ink);
+    }
+
+    @media (max-width: 900px) {
+      .rule-cols { grid-template-columns: 1fr; }
+    }
+
+    .tc-input {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1.5px solid var(--border);
+      border-radius: 7px;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      background: #fff;
+      color: var(--ink);
+      resize: vertical;
+    }
+
+    .tc-input.dashed { border-style: dashed; border-color: var(--border-soft); }
+
+    .tc-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .tc-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .tc-tab {
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border: 1.5px solid var(--border-soft);
+      border-radius: 999px;
+      background: #fff;
+      color: var(--ink-muted);
+      cursor: pointer;
+    }
+
+    .tc-tab.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #fff;
+    }
+
+    .tc-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1.5px solid var(--border);
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+    }
+
+    .tc-btn:hover { background: var(--paper); }
+    .tc-btn.ok { background: var(--role-retrieve); border-color: var(--role-retrieve); color: #fff; }
+    .tc-btn.ok:hover { background: #0d625b; }
+    .tc-btn.cancel { background: var(--role-cancel-bg); border-color: var(--role-cancel-line); color: var(--role-cancel); }
+    .tc-btn.net { background: var(--role-internet-bg); border-color: var(--role-internet-line); color: var(--role-internet); }
+    .tc-btn.primary { background: var(--role-agent); border-color: var(--role-agent); color: #fff; }
+
+    .tc-score-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 6px 8px;
+      background: var(--paper-soft);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+    }
+
+    .tc-bar {
+      height: 5px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .tc-bar > i {
+      display: block;
+      height: 100%;
+      background: var(--role-retrieve-line);
+      border-radius: 999px;
+    }
+
+    .tc-bar.web > i { background: var(--role-internet-line); }
+
+    .tc-progress {
+      height: 7px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .tc-progress > i {
+      display: block;
+      height: 100%;
+      background: var(--role-retrieve-line);
+      transition: width 0.25s ease;
+    }
+
+    .tc-mono {
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+      color: var(--ink-muted);
+      background: #f1f5f9;
+      padding: 3px 6px;
+      border-radius: 4px;
+      word-break: break-word;
+    }
+
+    .tc-note {
+      font-size: 11.4px;
+      color: var(--ink-muted);
+      margin: 0;
+      line-height: 1.4;
+    }
+
+    .tc-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.2px;
+      font-weight: 700;
+      border: 1.5px solid;
+    }
+
+    .tc-status-pill.ok { color: #115e59; background: #ccfbf1; border-color: #0f766e; }
+    .tc-status-pill.warn { color: #92400e; background: #fef3c7; border-color: #d97706; }
+    .tc-status-pill.cancel { color: #7f1d1d; background: #fee2e2; border-color: #b91c1c; }
+    .tc-status-pill.net { color: #9f1239; background: #ffe4e6; border-color: #be123c; }
+
+    .tc-foot {
+      padding: 9px 12px;
+      border-top: 1.5px solid var(--border-soft);
+      background: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tc-step-info {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-faint);
+    }
+
+    /* ============ FOOTER NOTES ============ */
+    .footnote {
+      max-width: 1580px;
+      margin: 0 auto 30px;
+      padding: 0 28px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .footnote-box {
+      border: 1px dashed var(--border-soft);
+      border-radius: 8px;
+      padding: 12px 16px;
+      background: rgba(255, 255, 255, 0.55);
+    }
+
+    /* ============ RESPONSIVE ============ */
+    @media (max-width: 1180px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+      .inspector {
+        position: static;
+      }
+      .compare-box {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .masthead, .toolbar, .workspace, .audit-section, .footnote {
+        padding-left: 14px;
+        padding-right: 14px;
+      }
+      .metrics {
+        grid-template-columns: repeat(2, 1fr);
+        width: 100%;
+      }
+      .tc-window {
+        right: 12px;
+        bottom: 12px;
+        left: 12px;
+        width: auto;
+        max-height: 70vh;
+      }
+    }
+
+    /* ============ PRINT ============ */
+    @media print {
+      .toolbar, .inspector, .modal-backdrop, .locate-btn, .tc-window { display: none !important; }
+      .workspace { grid-template-columns: 1fr; padding: 0; }
+      .canvas-shell { box-shadow: none; border: 1px solid #000; }
+      .canvas-scroll { overflow: visible; padding: 0; }
+      .canvas-scale { transform: scale(0.84) !important; }
+      body { background: #fff; }
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div>
+        <div class="eyebrow">Bản vẽ kiến trúc &amp; luồng tương tác</div>
+        <h1>Agentic RAG — Pháp lý &amp; Tra cứu sâu</h1>
+        <p class="subtitle">
+          Bám sát thiết kế gốc 4 giai đoạn + 3 Agent chạy ngầm:
+          <strong>Hỏi → AI tách List (mỗi mục luôn giữ đủ ngữ cảnh gốc) → người dùng sửa trực tiếp từng dòng hoặc ghi chú thêm → OK / Hủy truy vấn.</strong>
+        </p>
+      </div>
+      <div class="metrics" aria-label="Thông số kiến trúc">
+        <div class="metric">
+          <div class="metric-val">04</div>
+          <div class="metric-lbl">Giai đoạn chính</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">03</div>
+          <div class="metric-lbl">Agent chạy ngầm</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">1+3</div>
+          <div class="metric-lbl">Query / mỗi mục</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">07</div>
+          <div class="metric-lbl">Điểm tối ưu chính</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="toolbar" aria-label="Điều khiển sơ đồ">
+    <div class="toolbar-inner">
+      <div class="btn-group" role="tablist" aria-label="Chế độ xem">
+        <button class="btn active" id="modeFull" role="tab" aria-selected="true">Bản cập nhật đầy đủ</button>
+        <button class="btn" id="modeUx" role="tab" aria-selected="false">Hiện điểm cải thiện (1–7)</button>
+        <button class="btn" id="modeMinimal" role="tab" aria-selected="false">Tập trung luồng chính</button>
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-accent" id="btnToggleTc">Demo test case: Tắt</button>
+        <button class="btn" id="btnOpenSim">Mô phỏng ô “Chưa chắc chắn”</button>
+        <button class="btn btn-primary" id="btnRunTrace">Chạy trace tự động</button>
+        <button class="btn" id="btnZoomOut" title="Thu nhỏ">−</button>
+        <span class="zoom-readout" id="zoomVal">100%</span>
+        <button class="btn" id="btnZoomIn" title="Phóng to">+</button>
+        <button class="btn" id="btnPrint" title="In hoặc lưu PDF">In / PDF</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="workspace">
+    <!-- BLUEPRINT CANVAS -->
+    <section class="canvas-shell" aria-label="Sơ đồ tương tác Agentic RAG">
+      <div class="canvas-header">
+        <div class="legend">
+          <span class="legend-item" style="color: var(--role-user-line)"><i class="swatch" style="background: var(--role-user-bg)"></i>Người dùng / UI</span>
+          <span class="legend-item" style="color: var(--role-agent-line)"><i class="swatch" style="background: var(--role-agent-bg)"></i>Agent / Model</span>
+          <span class="legend-item" style="color: var(--role-decision-line)"><i class="swatch" style="background: var(--role-decision-bg)"></i>Rẽ nhánh</span>
+          <span class="legend-item" style="color: var(--role-retrieve-line)"><i class="swatch" style="background: var(--role-retrieve-bg)"></i>Retrieve nội bộ</span>
+          <span class="legend-item" style="color: var(--role-internet-line)"><i class="swatch" style="background: var(--role-internet-bg)"></i>Internet Search</span>
+          <span class="legend-item" style="color: var(--role-cancel-line)"><i class="swatch" style="background: var(--role-cancel-bg)"></i>Hủy</span>
+          <span class="legend-item" style="color: var(--role-bg-line)"><i class="swatch" style="background: #fff; border-style: dashed"></i>Chạy ngầm</span>
+        </div>
+        <span class="legend-hint">Nhấp bất kỳ khối nào để xem chi tiết &amp; tô sáng đường nối</span>
+      </div>
+
+      <div class="canvas-scroll" id="canvasScroll">
+        <div class="canvas-scale" id="canvasScale">
+          <div class="canvas-inner" id="canvasInner">
+            <!-- SVG CONNECTOR LAYER -->
+            <svg id="wires" xmlns="http://www.w3.org/2000/svg"></svg>
+            <!-- HTML LABEL LAYER -->
+            <div class="edge-labels" id="edgeLabels"></div>
+
+            <!-- MAIN 4 LANES -->
+            <div class="main-lanes">
+              <!-- STAGE 1 -->
+              <section class="lane lane-p1" aria-label="Giai đoạn 1: Phân tích Query và Xác nhận">
+                <span class="lane-tag">01 · Phân tích Query &amp; Cổng xác nhận</span>
+                <div class="lane-rows">
+                  <div class="row-grid row-p1-top">
+                    <button class="node role-user" id="UQ" data-node="UQ">
+                      <div class="node-kicker">Đầu vào</div>
+                      <div class="node-title">User Query</div>
+                      <div class="node-desc">Câu hỏi / yêu cầu pháp lý từ người dùng</div>
+                    </button>
+                    <button class="node role-agent has-ux" id="AG1" data-node="AG1">
+                      <span class="ux-pin">2</span>
+                      <div class="node-kicker">Agent Node Rewrite</div>
+                      <div class="node-title">Tách Query thành List (giữ đủ ngữ cảnh)</div>
+                      <div class="node-desc">Mỗi mục tự đứng độc lập, luôn giữ dữ kiện của câu hỏi gốc</div>
+                    </button>
+                    <button class="node role-decision" id="D1" data-node="D1">
+                      <div class="node-kicker">Đánh giá độ rõ</div>
+                      <div class="node-title">Đã chắc chắn chưa?</div>
+                      <div class="node-desc">Kiểm tra mức độ đầy đủ của yêu cầu</div>
+                    </button>
+                  </div>
+
+                  <div class="row-grid row-p1-mid">
+                    <button class="node role-cancel has-ux" id="CANCEL" data-node="CANCEL">
+                      <span class="ux-pin">7</span>
+                      <span class="badge-new">Mới</span>
+                      <div class="node-kicker">Dừng an toàn</div>
+                      <div class="node-title">Hủy truy vấn</div>
+                      <div class="node-desc">Dừng ngay, trả lại câu hỏi cũ trong ô chat để sửa lại</div>
+                    </button>
+
+                    <button class="node role-user-box is-updated has-ux" id="UI1" data-node="UI1">
+                      <span class="ux-pin">1</span>
+                      <span class="badge-new">Sửa trực tiếp</span>
+                      <div class="node-kicker">Ô xác nhận tối giản</div>
+                      <div class="node-title">List sửa trực tiếp + Thêm / Ghi chú</div>
+                      <div class="node-desc">Bấm thẳng vào từng dòng List để sửa luôn, hoặc gõ thêm ghi chú ngắn gọn</div>
+                      <div class="node-pills">
+                        <span class="mini-pill" style="color: var(--role-retrieve)">OK</span>
+                        <span class="mini-pill" style="color: var(--role-cancel)">Hủy truy vấn</span>
+                      </div>
+                    </button>
+
+                    <button class="node role-decision" id="D2" data-node="D2">
+                      <div class="node-kicker">Khi bấm OK</div>
+                      <div class="node-title">Có ghi chú mới?</div>
+                      <div class="node-desc">Kiểm tra người dùng có nhập thêm ghi chú không</div>
+                    </button>
+                  </div>
+
+                  <div class="row-grid row-p1-bot">
+                    <div aria-hidden="true"></div>
+                    <button class="node role-agent" id="LIST_READY" data-node="LIST_READY">
+                      <div class="node-kicker">Trạng thái khóa</div>
+                      <div class="node-title">List yêu cầu chính thức</div>
+                      <div class="node-desc">Danh sách chuẩn dùng cho Retrieve nội bộ &amp; tái sử dụng khi Tra cứu sâu Internet</div>
+                    </button>
+                    <button class="node role-agent has-ux" id="AG2" data-node="AG2">
+                      <span class="ux-pin">3</span>
+                      <div class="node-kicker">Agentic Rewrite lần 2</div>
+                      <div class="node-title">Query lại thành List (giữ đủ ngữ cảnh)</div>
+                      <div class="node-desc">Gộp ghi chú mới + giữ nguyên ngữ cảnh gốc rồi tìm luôn</div>
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- STAGE 2 -->
+              <section class="lane lane-p2" aria-label="Giai đoạn 2: Retrieve nội bộ">
+                <span class="lane-tag">02 · Retrieve nội bộ — Duyệt trình tự theo List</span>
+                <div class="row-grid row-p2">
+                  <button class="node role-retrieve has-ux" id="LOOP" data-node="LOOP">
+                    <span class="ux-pin">4</span>
+                    <div class="node-kicker">Bước i / N</div>
+                    <div class="node-title">Lấy tuần tự từng câu hỏi trong List</div>
+                    <div class="node-desc">Duyệt theo đúng thứ tự từ Agent Node Rewrite</div>
+                  </button>
+                  <button class="node role-retrieve" id="EXP" data-node="EXP">
+                    <div class="node-kicker">Mở rộng truy vấn</div>
+                    <div class="node-title">1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)</div>
+                    <div class="node-desc">Cả 3 biến thể đều giữ nguyên dữ kiện gốc</div>
+                  </button>
+                  <button class="node role-retrieve" id="EMB" data-node="EMB">
+                    <div class="node-kicker">Vector hóa</div>
+                    <div class="node-title">Embedding cả 4 Query</div>
+                    <div class="node-desc">Mã hóa thành vector ngữ nghĩa</div>
+                  </button>
+                  <button class="node role-retrieve" id="VEC" data-node="VEC">
+                    <div class="node-kicker">Khớp vector</div>
+                    <div class="node-title">So sánh Embedding Vector</div>
+                    <div class="node-desc">Trích các điều luật / tài liệu phù hợp nhất</div>
+                  </button>
+                  <button class="node role-decision" id="NEXT" data-node="NEXT">
+                    <div class="node-kicker">Kiểm tra vòng</div>
+                    <div class="node-title">Còn mục trong List?</div>
+                    <div class="node-desc">Còn thì duyệt mục kế tiếp</div>
+                  </button>
+                </div>
+              </section>
+
+              <!-- STAGE 3 -->
+              <section class="lane lane-p3" aria-label="Giai đoạn 3: Model chính và Phản hồi">
+                <span class="lane-tag">03 · Model chính &amp; Phản hồi người dùng</span>
+                <div class="row-grid row-p3">
+                  <button class="node role-agent" id="MAIN" data-node="MAIN">
+                    <div class="node-kicker">Main Agent</div>
+                    <div class="node-title">Model chính tổng hợp</div>
+                    <div class="node-desc">Đọc kết quả vector + bộ nhớ luật trong phiên</div>
+                  </button>
+                  <button class="node role-user" id="ANS" data-node="ANS">
+                    <div class="node-kicker">Đầu ra</div>
+                    <div class="node-title">Trả lời người dùng</div>
+                    <div class="node-desc">Câu trả lời hoàn chỉnh cho lượt hỏi</div>
+                  </button>
+                  <button class="node role-user-box has-ux" id="FB" data-node="FB">
+                    <span class="ux-pin">5</span>
+                    <div class="node-kicker">Ô kiểm chứng</div>
+                    <div class="node-title">“Thông tin này có đúng với bạn không?”</div>
+                    <div class="node-desc">Kèm gợi ý dùng chức năng <strong>Tra cứu sâu Internet</strong></div>
+                  </button>
+                  <button class="node role-decision" id="D3" data-node="D3">
+                    <div class="node-kicker">Phản hồi</div>
+                    <div class="node-title">Lựa chọn người dùng</div>
+                    <div class="node-desc">Hài lòng hay tìm sâu thêm?</div>
+                  </button>
+                  <button class="node role-user" id="DONE" data-node="DONE">
+                    <div class="node-kicker">Hoàn tất</div>
+                    <div class="node-title">Kết thúc lượt hỏi</div>
+                    <div class="node-desc">Sẵn sàng cho câu hỏi kế tiếp</div>
+                  </button>
+                </div>
+              </section>
+
+              <!-- STAGE 4 -->
+              <section class="lane lane-p4" aria-label="Giai đoạn 4: Tra cứu sâu Internet">
+                <span class="lane-tag">04 · Chức năng Tra cứu sâu Internet (Agentic Search)</span>
+                <div class="row-grid row-p4">
+                  <button class="node role-internet" id="REUSE" data-node="REUSE">
+                    <div class="node-kicker">Tái sử dụng</div>
+                    <div class="node-title">Query bằng List cũ của Agent tìm</div>
+                    <div class="node-desc">Không cần phân rã lại từ đầu</div>
+                  </button>
+                  <button class="node role-internet" id="ASEARCH" data-node="ASEARCH">
+                    <div class="node-kicker">Internet Retrieve</div>
+                    <div class="node-title">Retrieve bằng Agentic Search</div>
+                    <div class="node-desc">Tìm kiếm nguồn mở trên web</div>
+                  </button>
+                  <button class="node role-internet" id="IEMB" data-node="IEMB">
+                    <div class="node-kicker">Vector hóa web</div>
+                    <div class="node-title">Luồng tìm kiếm Embedding</div>
+                    <div class="node-desc">So khớp độ liên quan ngữ nghĩa</div>
+                  </button>
+                  <button class="node role-internet" id="ICOMP" data-node="ICOMP">
+                    <div class="node-kicker">Tối ưu context</div>
+                    <div class="node-title">Nén / Convert ngữ cảnh</div>
+                    <div class="node-desc">Cô đọng nội dung &amp; đánh dấu đã xong</div>
+                  </button>
+                </div>
+              </section>
+            </div>
+
+            <!-- RIGHT RAIL: BACKGROUND AGENTS -->
+            <aside class="bg-rail" aria-label="Các Agentic chạy ngầm">
+              <span class="bg-rail-tag">Agentic chạy ngầm</span>
+              <p class="bg-rail-intro">Hoạt động song song không chặn luồng chính, giữ ngữ cảnh xuyên suốt phiên chat.</p>
+
+              <button class="node role-bg" id="BG_HIST" data-node="BG_HIST">
+                <div class="node-kicker">Background 01</div>
+                <div class="node-title">Lưu lịch sử chat</div>
+                <div class="node-desc">Ghi nhận câu hỏi, câu trả lời (và trạng thái hủy nháp riêng nếu người dùng hủy).</div>
+                <div class="bg-live" id="liveHist">
+                  <span class="bg-chip">Phiên hiện tại: 0 lượt</span>
+                </div>
+              </button>
+
+              <div class="bg-spacer-sm" aria-hidden="true"></div>
+
+              <button class="node role-bg has-ux" id="BG_CACHE" data-node="BG_CACHE">
+                <span class="ux-pin">6</span>
+                <div class="node-kicker">Background 02</div>
+                <div class="node-title">Cache bộ nhớ luật đã từng sử dụng</div>
+                <div class="node-desc">Lưu tạm các điều luật đã dùng trong phiên chat để Agent luôn nhớ ngữ cảnh.</div>
+                <div class="bg-live" id="liveCache">
+                  <span class="bg-chip">Chưa có luật trong cache</span>
+                </div>
+              </button>
+
+              <div class="bg-spacer-md" aria-hidden="true"></div>
+
+              <button class="node role-bg" id="BG_DONE" data-node="BG_DONE">
+                <div class="node-kicker">Background 03</div>
+                <div class="node-title">List các việc đã thực hiện xong</div>
+                <div class="node-desc">Theo dõi từng mục trong Retrieve nội bộ và nhánh Tra cứu sâu Internet đã hoàn tất.</div>
+                <div class="bg-live" id="liveDone">
+                  <span class="bg-chip">Chờ chạy tác vụ…</span>
+                </div>
+              </button>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSPECTOR SIDEBAR -->
+    <aside class="inspector" aria-label="Bảng thông tin chi tiết nút">
+      <div class="inspector-head">
+        <span class="inspector-head-title">Chi tiết thành phần</span>
+        <span id="inspId" style="font-family: var(--font-mono); font-size: 11px; color: #fde047;">UI1</span>
+      </div>
+      <div class="inspector-body" id="inspectorBody">
+        <!-- Populated by JS -->
+      </div>
+      <div class="sim-log">
+        <div class="insp-section-lbl">Nhật ký mô phỏng luồng</div>
+        <ul class="sim-log-list" id="simLogList">
+          <li>Nhấn <strong>Chạy trace tự động</strong> hoặc <strong>Mô phỏng ô “Chưa chắc chắn”</strong> để kiểm thử tương tác.</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <!-- UX AUDIT SECTION -->
+  <section class="audit-section" aria-label="Gợi ý tối giản trải nghiệm người dùng và giữ ngữ cảnh query">
+    <div class="section-head">
+      <div>
+        <h2>7 điểm tối ưu: đơn giản thao tác &amp; giữ đủ ngữ cảnh query</h2>
+        <p>
+          <strong>Người dùng chỉ cần bấm thẳng vào từng dòng List để sửa</strong> (hoặc gõ thêm ở ô ghi chú).
+          Phía AI bắt buộc <strong>không được tách query cụt mất ngữ cảnh gốc</strong>.
+        </p>
+      </div>
+      <div class="filter-pills">
+        <button class="btn active" data-filter="all">Tất cả (7)</button>
+        <button class="btn" data-filter="high">Ưu tiên cao</button>
+        <button class="btn" data-filter="med">Nên bổ sung</button>
+      </div>
+    </div>
+
+    <div class="audit-grid" id="auditGrid"></div>
+
+    <!-- BEFORE / AFTER: CONTEXT-PRESERVING QUERY DECOMPOSITION -->
+    <div class="compare-box">
+      <div class="compare-panel" style="border-color: var(--role-cancel-line);">
+        <h3><span class="priority high">Sai · Mất ngữ cảnh</span> Query tách cụt (trả lời dễ sai luật)</h3>
+        <div class="mock-dialog" style="background:#fff5f5; border-color: rgba(185, 28, 28, 0.35);">
+          <div style="font-size:12px; color:var(--ink-muted);">Câu gốc: <em>“Hợp đồng lao động 12 tháng, làm 8 tháng nghỉ trước hạn thì báo trước bao lâu, cần thủ tục gì và có bồi thường không?”</em></div>
+          <ol style="margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--role-cancel); display:flex; flex-direction:column; gap:4px;">
+            <li><s>Báo trước bao lâu?</s> <small>(mất HĐ 12 tháng, làm 8 tháng)</small></li>
+            <li><s>Cần thủ tục gì?</s> <small>(không biết thủ tục gì, loại HĐ nào)</small></li>
+            <li><s>Có bồi thường không?</s> <small>(mất hoàn toàn ngữ cảnh nghỉ trước hạn)</small></li>
+          </ol>
+        </div>
+        <p style="font-size: 12px; color: var(--ink-muted); margin: 10px 0 0;">
+          Hậu quả: Khi đem đi embedding/retrieve sẽ kéo nhầm điều luật của hợp đồng không xác định thời hạn, thử việc, sa thải…
+        </p>
+      </div>
+
+      <div class="compare-panel" style="border-color: var(--role-retrieve-line);">
+        <h3><span class="priority" style="color: var(--role-retrieve); background: var(--role-retrieve-bg);">Đúng · Đủ ngữ cảnh</span> List tự đứng độc lập &amp; bấm sửa trực tiếp</h3>
+        <div class="mock-dialog">
+          <ol style="margin: 0; padding-left: 18px; font-size: 12.4px; color: var(--ink); display:flex; flex-direction:column; gap:5px;">
+            <li><strong>Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn</strong> thì phải báo trước bao lâu?</li>
+            <li><strong>Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn</strong> thì cần làm thủ tục gì?</li>
+            <li><strong>Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn</strong> thì có phải bồi thường không?</li>
+          </ol>
+          <input type="text" readonly value="+ Bấm thẳng vào dòng 1, 2, 3 để sửa hoặc nhập thêm ghi chú…" style="padding:7px 10px; border:1.5px dashed var(--border-soft); border-radius:6px; background:#fff; color:#64748b;" />
+          <div class="mock-actions">
+            <span class="btn btn-cancel" style="pointer-events:none; padding:5px 12px;">Hủy truy vấn</span>
+            <span class="btn btn-ok" style="pointer-events:none; padding:5px 16px;">OK</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rule-banner">
+      <h3>Cách ép AI (trong prompt AG1 / AG2 / EXP) không bao giờ đánh rơi ngữ cảnh gốc</h3>
+      <p style="margin:0; font-size:12.6px; color:var(--ink-muted);">
+        Phần này chạy hoàn toàn <strong>ngầm phía sau</strong> — người dùng cuối không cần nhìn thấy hay cấu hình gì cả.
+      </p>
+      <div class="rule-cols">
+        <div class="rule-step">
+          <strong>1. Khóa khung ngữ cảnh chung (Context Anchor)</strong>
+          Trước khi tách List, AI rút ra dữ kiện cố định của câu gốc: <code>[Đối tượng] + [Loại hợp đồng] + [Mốc thời gian] + [Tình huống chính]</code>.
+        </div>
+        <div class="rule-step">
+          <strong>2. Ép mỗi mục tự đứng độc lập (Self-contained)</strong>
+          Mỗi câu trong List 1, List 2, List 3 <em>và cả 3 biến thể ở EXP</em> đều phải gắn lại khung ngữ cảnh chung — cấm viết cụt kiểu “bồi thường không?”.
+        </div>
+        <div class="rule-step">
+          <strong>3. Truyền kèm câu hỏi gốc tới Model chính</strong>
+          Ở bước trả lời cuối (<code>MAIN</code>), luôn gửi kèm <code>User Query</code> gốc cùng các đoạn luật tìm được để đối chiếu tránh lệch ý ban đầu.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footnote">
+    <div class="footnote-box">
+      <strong>Ghi chú tính chính xác 100%:</strong>
+      (1) Bước <em>Nén / Convert ngữ cảnh</em> đặt ở nhánh Tra cứu sâu Internet đúng theo mô tả gốc (có thể bổ sung ngầm tương tự cho nhánh nội bộ nếu cần tránh tràn context — người dùng không cần thấy bước này).
+      (2) Mũi tên nét đứt từ <em>Nén / Convert ngữ cảnh</em> quay về <em>Model chính</em> nối tiếp dấu <code>...</code> cuối mô tả của bạn để khép kín vòng lặp trả lời.
+    </div>
+  </footer>
+
+  <!-- INTERACTIVE MODAL: SIMULATE "CHƯA CHẮC CHẮN" -->
+  <div class="modal-backdrop" id="simModal" role="dialog" aria-modal="true" aria-labelledby="simModalTitle">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h3 id="simModalTitle">AI viết lại yêu cầu (bấm vào từng dòng để sửa)</h3>
+          <div style="font-size: 11.5px; color: var(--ink-muted);">Mỗi mục đều giữ đủ ngữ cảnh gốc · Có thể sửa thẳng hoặc ghi chú thêm</div>
+        </div>
+        <button class="modal-close" id="btnCloseModal" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <div class="insp-section-lbl" style="margin-bottom:6px;">List yêu cầu (sửa trực tiếp hoặc xóa dòng)</div>
+          <div class="edit-list" id="simModalEditList"></div>
+          <button type="button" class="edit-add-btn" id="btnModalAddItem" style="margin-top:7px;">+ Thêm mục mới</button>
+        </div>
+
+        <div>
+          <div class="insp-section-lbl" style="margin-bottom:6px;">+ Thêm / Viết lại ghi chú (để AI tự gộp lại List)</div>
+          <textarea class="sim-textarea" id="simExtraNote" placeholder="VD: Hỏi thêm trường hợp công ty có hỗ trợ chi phí đào tạo…"></textarea>
+        </div>
+
+        <div class="sim-result-banner" id="simBanner"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-cancel" id="btnSimCancel">Hủy truy vấn</button>
+        <button class="btn btn-ok" id="btnSimOk">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING TEST CASE POPUP WINDOW -->
+  <section class="tc-window" id="tcWindow" role="region" aria-label="Cửa sổ demo test case node">
+    <div class="tc-head" id="tcHead" title="Kéo để di chuyển · Nhấn Esc để đóng">
+      <div class="tc-head-left">
+        <span class="tc-badge" id="tcBadge">UQ</span>
+        <span class="tc-title" id="tcTitle">Demo output · User Query</span>
+      </div>
+      <div class="tc-head-actions">
+        <button class="tc-icon-btn" id="btnTcMin" title="Thu gọn / Mở rộng" aria-label="Thu gọn hoặc mở rộng">—</button>
+        <button class="tc-icon-btn" id="btnTcClose" title="Tắt cửa sổ (Esc)" aria-label="Đóng cửa sổ">✕</button>
+      </div>
+    </div>
+    <div class="tc-body" id="tcBody"></div>
+    <div class="tc-foot">
+      <button class="tc-btn" id="btnTcPrev">← Trước</button>
+      <span class="tc-step-info" id="tcStepInfo">1 / 25</span>
+      <button class="tc-btn" id="btnTcNext">Tiếp →</button>
+    </div>
+  </section>
+
+  <script>
+    const NODE_DATA = {
+      UQ: {
+        role: "Đầu vào người dùng",
+        title: "User Query",
+        spec: "Người dùng gửi câu hỏi / truy vấn gốc vào hệ thống. Đồng thời Agentic chạy ngầm ghi nhận câu hỏi vào Lịch sử chat.",
+        io: "Xuất → Agent Node Rewrite (AG1) & Lưu lịch sử chat (BG_HIST).",
+        ux: null
+      },
+      AG1: {
+        role: "Agent Node Rewrite",
+        title: "Tách Query thành List (giữ đủ ngữ cảnh)",
+        spec: "Phân rã câu hỏi gốc thành các mục tự đứng độc lập (giống Agentic Code). Bắt buộc AI giữ lại toàn bộ dữ kiện gốc trong từng mục (VD: HĐLĐ 12 tháng, đã làm 8 tháng, nghỉ trước hạn) — tuyệt đối không viết cụt mất ngữ cảnh.",
+        io: "Nhận ← User Query · Xuất → Đánh giá chắc chắn (D1).",
+        ux: {
+          num: 2,
+          text: "Chạy ngầm: rút khung ngữ cảnh chung trước, rồi gắn lại vào mọi mục trong List (1, 2, 3) để embedding tìm đúng điều luật."
+        }
+      },
+      D1: {
+        role: "Cổng rẽ nhánh",
+        title: "Đã chắc chắn chưa?",
+        spec: "Nếu Agent đã chắc chắn về List yêu cầu → chuyển thẳng sang List chính thức để Retrieve. Nếu chưa chắc chắn → mở ô xác nhận tương tác (UI1).",
+        io: "Chắc chắn → LIST_READY · Chưa chắc chắn → UI1.",
+        ux: null
+      },
+      UI1: {
+        role: "Cổng xác nhận (Sửa trực tiếp)",
+        title: "List sửa trực tiếp + Thêm / Ghi chú",
+        spec: "Hiển thị List các câu hỏi đủ ngữ cảnh để người dùng bấm thẳng vào từng dòng (List 1, 2, 3) sửa luôn ngay tại chỗ, thêm/xóa mục, hoặc gõ thêm ghi chú ngắn gọn. Có 2 nút rõ ràng: OK và Hủy truy vấn.",
+        io: "OK → Kiểm tra có ghi chú mới không (D2) · Hủy truy vấn → Dừng an toàn (CANCEL).",
+        ux: {
+          num: 1,
+          text: "Người dùng bấm thẳng vào từng dòng để nhập sửa ngay lập tức, không cần qua hộp thoại phụ hay tích checkbox."
+        }
+      },
+      CANCEL: {
+        role: "Nhánh thoát mới",
+        title: "Hủy truy vấn",
+        spec: "Khi người dùng bấm Hủy truy vấn, hệ thống dừng ngay, không chạy embedding hay gọi Model chính.",
+        io: "Ghi trạng thái hủy riêng (không đưa vào ngữ cảnh AI) và giữ nguyên câu hỏi cũ trong ô nhập.",
+        ux: {
+          num: 7,
+          text: "Trả lại đúng câu hỏi người dùng vừa gõ trong ô chat để họ sửa nhanh mà không phải gõ lại."
+        }
+      },
+      D2: {
+        role: "Kiểm tra sau khi bấm OK",
+        title: "Có ghi chú mới?",
+        spec: "Sau khi người dùng bấm OK: nếu không nhập ghi chú mới → chạy tìm kiếm với List hiện tại (đã gồm mọi sửa trực tiếp của người dùng). Nếu có ghi chú mới → chuyển Agentic viết lại List.",
+        io: "Không thêm → LIST_READY · Có ghi chú mới → AG2.",
+        ux: null
+      },
+      AG2: {
+        role: "Agentic Rewrite lần 2",
+        title: "Query lại thành List (giữ đủ ngữ cảnh)",
+        spec: "Gộp ghi chú mới vào List người dùng đã sửa và bắt buộc giữ nguyên ngữ cảnh gốc trong mọi mục mới/cập nhật, rồi tiến hành Retrieve luôn.",
+        io: "Nhận ← D2 · Xuất → List yêu cầu chính thức (LIST_READY).",
+        ux: {
+          num: 3,
+          text: "Cập nhật xong (vẫn giữ đủ ngữ cảnh gốc) thì chạy tìm kiếm luôn, không hỏi xác nhận lặp lại nhiều vòng."
+        }
+      },
+      LIST_READY: {
+        role: "Danh sách chính thức",
+        title: "List yêu cầu từ Agent Node Rewrite",
+        spec: "Danh sách dùng chung cho cả 2 luồng tìm kiếm: (1) Retrieve nội bộ duyệt tuần tự và (2) tái sử dụng làm “List cũ của Agent tìm” khi người dùng chọn Tra cứu sâu Internet.",
+        io: "Xuất → Retrieve nội bộ (LOOP) & Tái sử dụng nét đứt → REUSE.",
+        ux: null
+      },
+      LOOP: {
+        role: "Vòng lặp tuần tự",
+        title: "Lấy tuần tự từng câu hỏi trong List",
+        spec: "Việc Retrieve được duyệt trình tự từng mục một theo đúng danh sách mà Agent Node Rewrite tạo ra.",
+        io: "Lặp qua mục i = 1..N → Tạo 1+3 query (EXP).",
+        ux: {
+          num: 4,
+          text: "Chỉ cần hiện 1 dòng tiến độ ngắn gọn kiểu “Đang tìm mục 1/3…” để người dùng yên tâm hệ thống đang chạy."
+        }
+      },
+      EXP: {
+        role: "Query Expansion",
+        title: "1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)",
+        spec: "Với mỗi câu hỏi trong List, giữ 1 Query gốc và sinh thêm 3 Query viết lại gần nghĩa — cả 3 biến thể đều giữ nguyên toàn bộ dữ kiện ngữ cảnh gốc (HĐLĐ 12 tháng, đã làm 8 tháng, nghỉ trước hạn…).",
+        io: "Xuất 4 query → Embedding (EMB).",
+        ux: null
+      },
+      EMB: {
+        role: "Vector hóa",
+        title: "Embedding cả 4 Query",
+        spec: "Mã hóa cả Query gốc lẫn 3 Query viết lại thành vector để tăng độ bao phủ khi tìm điều luật liên quan.",
+        io: "Xuất 4 vector → So sánh Embedding Vector (VEC).",
+        ux: null
+      },
+      VEC: {
+        role: "Retrieval",
+        title: "So sánh Embedding Vector",
+        spec: "Đối chiếu vector với kho tri thức/luật nội bộ để lấy đoạn văn liên quan. Đồng thời cập nhật Cache luật đã dùng và List việc đã xong.",
+        io: "Xuất → NEXT · BG_CACHE (lưu luật) · BG_DONE (đánh dấu mục xong).",
+        ux: null
+      },
+      NEXT: {
+        role: "Kiểm tra kết thúc vòng",
+        title: "Còn mục trong List?",
+        spec: "Nếu còn mục chưa duyệt → quay lại LOOP xử lý mục tiếp theo. Nếu đã duyệt hết → chuyển toàn bộ kết quả cho Model chính.",
+        io: "Còn → LOOP · Hết List → MAIN.",
+        ux: null
+      },
+      MAIN: {
+        role: "Model chính (Main Agent)",
+        title: "Tổng hợp câu trả lời",
+        spec: "Nhận toàn bộ kết quả từ Retrieve nội bộ, kết hợp bộ nhớ luật đã dùng trong phiên (BG_CACHE) — và nhận ngữ cảnh bổ sung nếu chạy Tra cứu sâu Internet.",
+        io: "Xuất → Trả lời người dùng (ANS).",
+        ux: null
+      },
+      ANS: {
+        role: "Đầu ra chính",
+        title: "Trả lời người dùng",
+        spec: "Hiển thị câu trả lời cho người dùng và đồng thời lưu vào Lịch sử chat (BG_HIST).",
+        io: "Xuất → Ô phản hồi (FB) & Lưu lịch sử chat (BG_HIST).",
+        ux: null
+      },
+      FB: {
+        role: "Ô kiểm chứng sau trả lời",
+        title: "“Thông tin này có đúng với bạn không?”",
+        spec: "Sau khi Main Agent trả lời, hiển thị ô hỏi độ chính xác kèm gợi ý sử dụng chức năng Tra cứu sâu Internet.",
+        io: "Xuất → Lựa chọn người dùng (D3).",
+        ux: {
+          num: 5,
+          text: "Gói gọn thành 3 nút bấm 1 chạm: [✓ Đúng rồi] · [✎ Sửa yêu cầu] · [Tra cứu sâu Internet]."
+        }
+      },
+      D3: {
+        role: "Rẽ nhánh hậu kiểm",
+        title: "Lựa chọn người dùng",
+        spec: "Đúng/đủ thông tin → kết thúc lượt hỏi. Chọn Tra cứu sâu Internet → kích hoạt luồng Agentic Search bên dưới.",
+        io: "Đúng → DONE · Tra cứu sâu → REUSE.",
+        ux: null
+      },
+      DONE: {
+        role: "Kết thúc",
+        title: "Kết thúc lượt hỏi",
+        spec: "Hoàn tất lượt truy vấn hiện tại, giữ nguyên bộ nhớ phiên và lịch sử để tiếp nối ở câu hỏi sau.",
+        io: "Sẵn sàng cho User Query mới.",
+        ux: null
+      },
+      REUSE: {
+        role: "Nhánh Internet · Bước 1",
+        title: "Query bằng List cũ của Agent tìm",
+        spec: "Tái sử dụng lại danh sách yêu cầu đã có từ Agent Node Rewrite để không phải phân rã lại câu hỏi.",
+        io: "Nhận ← D3 & LIST_READY (nét đứt) · Xuất → ASEARCH.",
+        ux: null
+      },
+      ASEARCH: {
+        role: "Nhánh Internet · Bước 2",
+        title: "Retrieve bằng Agentic Search",
+        spec: "Thực hiện tìm kiếm sâu trên Internet theo từng mục của List cũ.",
+        io: "Xuất → Luồng tìm kiếm Embedding (IEMB).",
+        ux: null
+      },
+      IEMB: {
+        role: "Nhánh Internet · Bước 3",
+        title: "Luồng tìm kiếm Embedding",
+        spec: "Vector hóa và so khớp ngữ nghĩa trên các nội dung thu thập từ Internet để lọc đúng phần liên quan.",
+        io: "Xuất → Nén / Convert ngữ cảnh (ICOMP).",
+        ux: null
+      },
+      ICOMP: {
+        role: "Nhánh Internet · Bước 4",
+        title: "Nén / Convert ngữ cảnh",
+        spec: "Nén và chuẩn hóa ngữ cảnh thu được, ghi nhận vào List các việc đã thực hiện xong (BG_DONE). Đưa ngữ cảnh bổ sung quay lại Model chính để hoàn thiện câu trả lời.",
+        io: "Xuất nét đứt → BG_DONE & MAIN.",
+        ux: null
+      },
+      BG_HIST: {
+        role: "Agent chạy ngầm 01",
+        title: "Lưu lịch sử chat",
+        spec: "Ghi nhận song song toàn bộ User Query và câu trả lời của Main Agent (cùng metadata trạng thái nếu bị hủy).",
+        io: "Nhận nét đứt ← UQ, ANS, CANCEL.",
+        ux: null
+      },
+      BG_CACHE: {
+        role: "Agent chạy ngầm 02",
+        title: "Cache bộ nhớ luật đã từng sử dụng",
+        spec: "Ghi nhớ các bộ luật/điều luật đã dùng trong suốt phiên chat để Main Agent không quên hoặc mâu thuẫn khi người dùng hỏi tiếp.",
+        io: "Nhận ← VEC · Cung cấp lại → MAIN.",
+        ux: {
+          num: 6,
+          text: "Không cần bắt người dùng quản lý từng điều luật. Chỉ cần 1 nút “Cuộc trò chuyện mới” rõ ràng để làm sạch cache khi đổi chủ đề."
+        }
+      },
+      BG_DONE: {
+        role: "Agent chạy ngầm 03",
+        title: "List các việc đã thực hiện xong",
+        spec: "Theo dõi toàn bộ đầu việc đã hoàn tất ở cả Retrieve nội bộ lẫn luồng Tra cứu sâu Internet.",
+        io: "Nhận nét đứt ← VEC & ICOMP.",
+        ux: null
+      }
+    };
+
+    const UX_ITEMS = [
+      {
+        num: 1, node: "UI1", priority: "high", pLabel: "Ưu tiên cao",
+        title: "Cho sửa trực tiếp từng dòng List (List 1, 2, 3) + OK / Hủy",
+        old: "List chỉ để đọc; muốn sửa 1 ý nhỏ cũng phải gõ lại ghi chú dài dòng hoặc không sửa trực tiếp được.",
+        next: "Bấm thẳng vào từng dòng List để sửa ngay tại chỗ, có nút + Thêm mục / × Xóa dòng, kèm 2 nút OK và Hủy truy vấn."
+      },
+      {
+        num: 2, node: "AG1", priority: "high", pLabel: "Ưu tiên cao",
+        title: "Ép AI giữ đủ ngữ cảnh gốc trong từng mục List",
+        old: "Tách cụt kiểu “bồi thường không?”, “thủ tục gì?” làm mất ngữ cảnh HĐLĐ 12 tháng, đã làm 8 tháng → tìm sai luật.",
+        next: "Khóa khung ngữ cảnh chung ngầm phía sau rồi gắn vào mọi mục List (và cả 3 biến thể ở EXP) để query nào cũng tự đứng độc lập."
+      },
+      {
+        num: 3, node: "AG2", priority: "high", pLabel: "Ưu tiên cao",
+        title: "Gộp ghi chú mới (giữ ngữ cảnh) xong chạy luôn",
+        old: "Nếu mỗi lần ghi chú lại hỏi xác nhận nữa thì thao tác bị lặp dài dòng.",
+        next: "Agent gộp ghi chú mới vào List đã sửa (vẫn giữ ngữ cảnh gốc) rồi tiến hành tìm kiếm luôn."
+      },
+      {
+        num: 4, node: "LOOP", priority: "high", pLabel: "Ưu tiên cao",
+        title: "Báo tiến độ bằng 1 dòng ngắn gọn",
+        old: "Duyệt tuần tự nhiều mục mà im lặng thì tưởng bị treo; hiện chi tiết kỹ thuật lại rối mắt.",
+        next: "Chỉ hiện 1 dòng dễ hiểu như “Đang tìm mục 1/3…”."
+      },
+      {
+        num: 5, node: "FB", priority: "high", pLabel: "Ưu tiên cao",
+        title: "3 nút gọn 1 chạm sau câu trả lời",
+        old: "Hỏi chung chung dễ khó chọn bước tiếp theo.",
+        next: "Hiện 3 nút bấm 1 chạm: [✓ Đúng rồi] · [✎ Sửa yêu cầu] · [Tra cứu sâu Internet]."
+      },
+      {
+        num: 6, node: "BG_CACHE", priority: "med", pLabel: "Nên bổ sung",
+        title: "Đủ sạch chỉ với 1 nút “Cuộc trò chuyện mới”",
+        old: "Bắt người dùng tự xem/xóa từng điều luật trong cache là quá phức tạp.",
+        next: "Để cache chạy ngầm hoàn toàn; người dùng đổi chủ đề chỉ cần bấm “Cuộc trò chuyện mới” là làm sạch."
+      },
+      {
+        num: 7, node: "CANCEL", priority: "med", pLabel: "Nên bổ sung",
+        title: "Bấm Hủy thì giữ lại câu hỏi cũ trong ô chat",
+        old: "Bấm Hủy xong bị xóa mất câu vừa gõ, phải gõ lại từ đầu.",
+        next: "Dừng luồng, không lưu lượt hủy vào ngữ cảnh AI và trả lại text cũ vào ô nhập để sửa ngay."
+      }
+    ];
+
+    /* Wire definitions: exact geometry strategies to avoid collisions */
+    const EDGES = [
+      // Stage 1
+      { from: "UQ", to: "AG1", fromSide: "r", toSide: "l", color: "#1d4ed8", group: "main" },
+      { from: "AG1", to: "D1", fromSide: "r", toSide: "l", color: "#1d4ed8", group: "main" },
+      { from: "D1", to: "UI1", fromSide: "b", toSide: "t", label: "Chưa chắc chắn", color: "#d97706", group: "main", labelT: 0.48 },
+      { from: "D1", to: "LIST_READY", fromSide: "r", toSide: "b", route: "p1-right-bypass", label: "Chắc chắn", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+
+      { from: "UI1", to: "CANCEL", fromSide: "l", toSide: "r", label: "Hủy truy vấn", color: "#b91c1c", group: "main", labelClass: "is-cancel" },
+      { from: "UI1", to: "D2", fromSide: "r", toSide: "l", label: "Bấm OK", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+
+      { from: "D2", to: "LIST_READY", fromSide: "b", toSide: "t", label: "Không thêm", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "elbow-down-left" },
+      { from: "D2", to: "AG2", fromSide: "b", toSide: "t", label: "Có ghi chú mới", color: "#1d4ed8", group: "main", route: "d2-to-ag2" },
+      { from: "AG2", to: "LIST_READY", fromSide: "l", toSide: "r", label: "List sửa đổi", color: "#1d4ed8", group: "main" },
+
+      // Stage 1 -> Stage 2
+      { from: "LIST_READY", to: "LOOP", fromSide: "b", toSide: "t", label: "Tiến hành Retrieve", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "drop-left" },
+
+      // Stage 2
+      { from: "LOOP", to: "EXP", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
+      { from: "EXP", to: "EMB", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
+      { from: "EMB", to: "VEC", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
+      { from: "VEC", to: "NEXT", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
+      { from: "NEXT", to: "LOOP", fromSide: "t", toSide: "t", route: "loop-top", label: "Còn mục → lặp tiếp", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+
+      // Stage 2 -> Stage 3
+      { from: "NEXT", to: "MAIN", fromSide: "b", toSide: "t", route: "stage2-to-3", label: "Hết List", color: "#1d4ed8", group: "main" },
+
+      // Stage 3
+      { from: "MAIN", to: "ANS", fromSide: "r", toSide: "l", color: "#0369a1", group: "main" },
+      { from: "ANS", to: "FB", fromSide: "r", toSide: "l", color: "#0369a1", group: "main" },
+      { from: "FB", to: "D3", fromSide: "r", toSide: "l", color: "#d97706", group: "main" },
+      { from: "D3", to: "DONE", fromSide: "r", toSide: "l", label: "Đúng / Đủ", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+
+      // Stage 3 -> Stage 4
+      { from: "D3", to: "REUSE", fromSide: "b", toSide: "t", route: "stage3-to-4", label: "Tra cứu sâu Internet", color: "#be123c", group: "main", labelClass: "is-internet" },
+
+      // Reuse List old (dashed)
+      { from: "LIST_READY", to: "REUSE", fromSide: "l", toSide: "l", route: "far-left-reuse", dashed: true, label: "Tái sử dụng List cũ", color: "#be123c", group: "reuse", labelClass: "is-internet" },
+
+      // Stage 4
+      { from: "REUSE", to: "ASEARCH", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
+      { from: "ASEARCH", to: "IEMB", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
+      { from: "IEMB", to: "ICOMP", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
+
+      // Stage 4 -> MAIN (dashed closing the prompt's "...")
+      { from: "ICOMP", to: "MAIN", fromSide: "b", toSide: "b", route: "internet-to-main", dashed: true, label: "Đưa ngữ cảnh bổ sung về Model chính", color: "#be123c", group: "main", labelClass: "is-internet" },
+
+      // Background Agent connections (clean right rail)
+      { from: "UQ", to: "BG_HIST", fromSide: "t", toSide: "l", route: "bg-top-hist", dashed: true, label: "Lưu câu hỏi", color: "#475569", group: "bg", labelClass: "is-bg" },
+      { from: "CANCEL", to: "BG_HIST", fromSide: "l", toSide: "l", route: "bg-cancel-hist", dashed: true, color: "#991b1b", group: "bg", noLabel: true },
+      { from: "ANS", to: "BG_HIST", fromSide: "t", toSide: "l", route: "bg-ans-hist", dashed: true, label: "Lưu trả lời", color: "#475569", group: "bg", labelClass: "is-bg" },
+      { from: "VEC", to: "BG_CACHE", fromSide: "b", toSide: "l", route: "bg-vec-cache", dashed: true, label: "Lưu luật đã dùng", color: "#475569", group: "bg", labelClass: "is-bg" },
+      { from: "BG_CACHE", to: "MAIN", fromSide: "l", toSide: "t", route: "bg-cache-main", dashed: true, label: "Nhớ luật phiên", color: "#475569", group: "bg", labelClass: "is-bg" },
+      { from: "VEC", to: "BG_DONE", fromSide: "b", toSide: "l", route: "bg-vec-done", dashed: true, label: "Mục xong", color: "#475569", group: "bg", labelClass: "is-bg" },
+      { from: "ICOMP", to: "BG_DONE", fromSide: "r", toSide: "l", route: "bg-icomp-done", dashed: true, label: "Xong web", color: "#475569", group: "bg", labelClass: "is-bg" }
+    ];
+
+    let selectedNodeId = "UI1";
+    let zoom = 1;
+    let simTimer = null;
+
+    function getAnchor(el, side, containerRect, scale) {
+      const r = el.getBoundingClientRect();
+      const x = (r.left - containerRect.left) / scale;
+      const y = (r.top - containerRect.top) / scale;
+      const w = r.width / scale;
+      const h = r.height / scale;
+      if (side === "r") return { x: x + w, y: y + h / 2 };
+      if (side === "l") return { x: x, y: y + h / 2 };
+      if (side === "t") return { x: x + w / 2, y: y };
+      return { x: x + w / 2, y: y + h };
+    }
+
+    function getBox(el, containerRect, scale) {
+      const r = el.getBoundingClientRect();
+      return {
+        l: (r.left - containerRect.left) / scale,
+        r: (r.right - containerRect.left) / scale,
+        t: (r.top - containerRect.top) / scale,
+        b: (r.bottom - containerRect.top) / scale,
+        w: r.width / scale,
+        h: r.height / scale
+      };
+    }
+
+    function buildPath(edge, p1, p2, innerRect, scale, layout) {
+      const W = innerRect.width / scale;
+      const gap = 18;
+      let d = "";
+      let lx = (p1.x + p2.x) / 2;
+      let ly = (p1.y + p2.y) / 2;
+      const { mainR, railL, p1Box, p2Box, p3Box, p4Box } = layout;
+      const bus0 = mainR + 8;
+      const bus1 = mainR + 15;
+      const bus2 = mainR + 22;
+      const bus3 = mainR + 29;
+      const bus4 = Math.min(railL - 6, mainR + 36);
+
+      switch (edge.route) {
+        case "p1-right-bypass": {
+          const rx = p1Box.r - 8;
+          const botY = p1Box.b - 12;
+          const tx = p2.x + 48;
+          d = `M ${p1.x} ${p1.y} L ${rx} ${p1.y} L ${rx} ${botY} L ${tx} ${botY} L ${tx} ${p2.y}`;
+          lx = rx - 2;
+          ly = (p1.y + botY) / 2;
+          break;
+        }
+        case "elbow-down-left": {
+          const midY = p1.y + 18;
+          d = `M ${p1.x - 18} ${p1.y} L ${p1.x - 18} ${midY} L ${p2.x + 32} ${midY} L ${p2.x + 32} ${p2.y}`;
+          lx = (p1.x - 18 + p2.x + 32) / 2 - 4;
+          ly = midY;
+          break;
+        }
+        case "d2-to-ag2": {
+          const ax = p1.x + 26;
+          d = `M ${ax} ${p1.y} L ${ax} ${p2.y}`;
+          lx = ax + 34;
+          ly = (p1.y + p2.y) / 2 + 6;
+          break;
+        }
+        case "drop-left": {
+          const midY = (p1Box.b + p2Box.t) / 2;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${midY} L ${p2.x} ${midY} L ${p2.x} ${p2.y}`;
+          lx = (p1.x + p2.x) / 2;
+          ly = midY;
+          break;
+        }
+        case "loop-top": {
+          const topY = Math.min(p1.y, p2.y) - 18;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${topY} L ${p2.x} ${topY} L ${p2.x} ${p2.y}`;
+          lx = (p1.x + p2.x) / 2;
+          ly = topY;
+          break;
+        }
+        case "stage2-to-3": {
+          const midY = (p2Box.b + p3Box.t) / 2 - 11;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${midY} L ${p2.x - 16} ${midY} L ${p2.x - 16} ${p2.y}`;
+          lx = p1.x - 90;
+          ly = midY;
+          break;
+        }
+        case "stage3-to-4": {
+          const midY = (p3Box.b + p4Box.t) / 2;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${midY} L ${p2.x} ${midY} L ${p2.x} ${p2.y}`;
+          lx = (p1.x + p2.x) / 2;
+          ly = midY;
+          break;
+        }
+        case "far-left-reuse": {
+          const gx = 16;
+          d = `M ${p1.x} ${p1.y} L ${gx} ${p1.y} L ${gx} ${p2.y} L ${p2.x} ${p2.y}`;
+          lx = gx + 54;
+          ly = p1.y;
+          break;
+        }
+        case "internet-to-main": {
+          const botY = p4Box.b + 16;
+          const leftX = 8;
+          const mainEl = document.getElementById("MAIN");
+          const mainBox = getBox(mainEl, innerRect, scale);
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${botY} L ${leftX} ${botY} L ${leftX} ${mainBox.t + mainBox.h * 0.65} L ${mainBox.l} ${mainBox.t + mainBox.h * 0.65}`;
+          lx = (p1.x + leftX) / 2;
+          ly = botY;
+          break;
+        }
+        case "bg-top-hist": {
+          const topY = 14;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${topY} L ${bus2} ${topY} L ${bus2} ${p2.y - 12} L ${p2.x} ${p2.y - 12}`;
+          lx = (p1.x + bus2) / 2 - 40;
+          ly = topY;
+          break;
+        }
+        case "bg-cancel-hist": {
+          const topY = 4;
+          d = `M ${p1.x} ${p1.y} L 6 ${p1.y} L 6 ${topY} L ${bus3} ${topY} L ${bus3} ${p2.y - 24} L ${p2.x} ${p2.y - 24}`;
+          break;
+        }
+        case "bg-ans-hist": {
+          const topAnsY = p3Box.t + 12;
+          d = `M ${p1.x} ${p1.y} L ${p1.x} ${topAnsY} L ${bus4} ${topAnsY} L ${bus4} ${p2.y + 18} L ${p2.x} ${p2.y + 18}`;
+          lx = (p1.x + bus4) / 2 + 60;
+          ly = topAnsY;
+          break;
+        }
+        case "bg-vec-cache": {
+          const laneMid = p2Box.b - 20;
+          const sx = p1.x - 18;
+          d = `M ${sx} ${p1.y} L ${sx} ${laneMid} L ${bus1} ${laneMid} L ${bus1} ${p2.y - 14} L ${p2.x} ${p2.y - 14}`;
+          lx = (sx + bus1) / 2 + 12;
+          ly = laneMid;
+          break;
+        }
+        case "bg-cache-main": {
+          // Route cleanly in the open corridor between Stage 2 and Stage 3, below stage2-to-3!
+          const corridorY = (p2Box.b + p3Box.t) / 2 + 11;
+          d = `M ${p1.x} ${p1.y + 10} L ${bus0} ${p1.y + 10} L ${bus0} ${corridorY} L ${p2.x + 28} ${corridorY} L ${p2.x + 28} ${p2.y}`;
+          lx = (p2.x + 28 + bus0) / 2 - 40;
+          ly = corridorY;
+          break;
+        }
+        case "bg-vec-done": {
+          const outY = p2Box.b - 7;
+          const sx = p1.x + 18;
+          d = `M ${sx} ${p1.y} L ${sx} ${outY} L ${bus2} ${outY} L ${bus2} ${p2.y - 16} L ${p2.x} ${p2.y - 16}`;
+          lx = bus2;
+          ly = p3Box.t + 64;
+          break;
+        }
+        case "bg-icomp-done": {
+          d = `M ${p1.x} ${p1.y} L ${bus3} ${p1.y} L ${bus3} ${p2.y + 16} L ${p2.x} ${p2.y + 16}`;
+          lx = bus3;
+          ly = (p1.y + p2.y) / 2 + 18;
+          break;
+        }
+        default: {
+          if (Math.abs(p1.y - p2.y) < 10) {
+            d = `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`;
+          } else {
+            const dx = Math.abs(p2.x - p1.x) * 0.45;
+            if (edge.fromSide === "r" && edge.toSide === "l") {
+              d = `M ${p1.x} ${p1.y} C ${p1.x + Math.max(gap, dx)} ${p1.y}, ${p2.x - Math.max(gap, dx)} ${p2.y}, ${p2.x} ${p2.y}`;
+            } else {
+              d = `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`;
+            }
+          }
+          if (edge.labelT !== undefined) {
+            lx = p1.x + (p2.x - p1.x) * edge.labelT;
+            ly = p1.y + (p2.y - p1.y) * edge.labelT;
+          }
+        }
+      }
+
+      if (lx > W - 52) lx = W - 52;
+      if (lx < 48) lx = 48;
+      return { d, lx, ly };
+    }
+
+    function drawWires() {
+      const inner = document.getElementById("canvasInner");
+      const svg = document.getElementById("wires");
+      const labelLayer = document.getElementById("edgeLabels");
+      const rect = inner.getBoundingClientRect();
+      const s = zoom;
+
+      const w = inner.scrollWidth;
+      const h = inner.scrollHeight;
+      svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+      svg.setAttribute("width", w);
+      svg.setAttribute("height", h);
+
+      // Build markers per unique color
+      const colors = [...new Set(EDGES.map((e) => e.color))];
+      const defs = colors
+        .map((c) => {
+          const cid = c.replace("#", "");
+          return `<marker id="arrow-${cid}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 9 5 L 0 9 z" fill="${c}" />
+          </marker>`;
+        })
+        .join("");
+
+      const hiDef = `<marker id="arrow-hi" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+        <path d="M 0 1 L 9 5 L 0 9 z" fill="#14191f" />
+      </marker>`;
+
+      let paths = "";
+      labelLayer.innerHTML = "";
+
+      const mainBox = getBox(document.querySelector(".main-lanes"), rect, s);
+      const railBox = getBox(document.querySelector(".bg-rail"), rect, s);
+      const layout = {
+        mainR: mainBox.r,
+        railL: railBox.l,
+        p1Box: getBox(document.querySelector(".lane-p1"), rect, s),
+        p2Box: getBox(document.querySelector(".lane-p2"), rect, s),
+        p3Box: getBox(document.querySelector(".lane-p3"), rect, s),
+        p4Box: getBox(document.querySelector(".lane-p4"), rect, s)
+      };
+
+      EDGES.forEach((edge, i) => {
+        const fromEl = document.getElementById(edge.from);
+        const toEl = document.getElementById(edge.to);
+        if (!fromEl || !toEl) return;
+
+        const p1 = getAnchor(fromEl, edge.fromSide, rect, s);
+        const p2 = getAnchor(toEl, edge.toSide, rect, s);
+        const { d, lx, ly } = buildPath(edge, p1, p2, rect, s, layout);
+        const cid = edge.color.replace("#", "");
+        const isBg = edge.group === "bg";
+
+        paths += `<path
+          data-idx="${i}"
+          data-from="${edge.from}"
+          data-to="${edge.to}"
+          class="${isBg ? "wire-bg" : ""}"
+          d="${d}"
+          fill="none"
+          stroke="${edge.color}"
+          stroke-width="${isBg ? 1.5 : 2}"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          ${edge.dashed ? 'stroke-dasharray="5 5"' : ""}
+          marker-end="url(#arrow-${cid})"
+          style="transition: opacity 0.2s ease, stroke 0.2s ease, stroke-width 0.2s ease;"
+        />`;
+
+        if (edge.label && !edge.noLabel) {
+          const lbl = document.createElement("div");
+          lbl.className = `edge-label ${edge.labelClass || ""}`;
+          lbl.dataset.from = edge.from;
+          lbl.dataset.to = edge.to;
+          lbl.style.left = `${lx}px`;
+          lbl.style.top = `${ly}px`;
+          lbl.textContent = edge.label;
+          labelLayer.appendChild(lbl);
+        }
+      });
+
+      svg.innerHTML = `<defs>${defs}${hiDef}</defs>${paths}`;
+      if (selectedNodeId) applyHighlight(selectedNodeId);
+    }
+
+    function applyHighlight(nodeId) {
+      const paths = document.querySelectorAll("#wires path[data-from]");
+      const labels = document.querySelectorAll(".edge-label");
+      const connectedNodes = new Set([nodeId]);
+
+      paths.forEach((p) => {
+        const hit = p.dataset.from === nodeId || p.dataset.to === nodeId;
+        if (hit) {
+          connectedNodes.add(p.dataset.from);
+          connectedNodes.add(p.dataset.to);
+          p.style.opacity = "1";
+          p.style.strokeWidth = "2.9";
+        } else {
+          p.style.opacity = "0.22";
+          p.style.strokeWidth = p.classList.contains("wire-bg") ? "1.3" : "1.8";
+        }
+      });
+
+      labels.forEach((l) => {
+        const hit = l.dataset.from === nodeId || l.dataset.to === nodeId;
+        l.classList.toggle("highlighted", hit);
+        l.classList.toggle("dimmed", !hit);
+      });
+
+      document.querySelectorAll(".node").forEach((n) => {
+        n.classList.toggle("selected", n.id === nodeId);
+        n.classList.toggle("dimmed", !connectedNodes.has(n.id));
+      });
+    }
+
+    function clearHighlight() {
+      document.querySelectorAll("#wires path[data-from]").forEach((p) => {
+        p.style.opacity = "1";
+        p.style.strokeWidth = p.classList.contains("wire-bg") ? "1.5" : "2";
+      });
+      document.querySelectorAll(".edge-label").forEach((l) => {
+        l.classList.remove("highlighted", "dimmed");
+      });
+      document.querySelectorAll(".node").forEach((n) => {
+        n.classList.remove("selected", "dimmed");
+      });
+    }
+
+    function renderInspector(nodeId) {
+      const data = NODE_DATA[nodeId];
+      if (!data) return;
+      document.getElementById("inspId").textContent = nodeId;
+      const body = document.getElementById("inspectorBody");
+      body.innerHTML = `
+        <div>
+          <span class="insp-role">${data.role}</span>
+          <h3 class="insp-title">${data.title}</h3>
+        </div>
+        <div>
+          <div class="insp-section-lbl">Mô tả bám sát thiết kế</div>
+          <div class="insp-box">${data.spec}</div>
+        </div>
+        <div>
+          <div class="insp-section-lbl">Luồng kết nối</div>
+          <div class="insp-box" style="font-family: var(--font-mono); font-size: 11.4px;">${data.io}</div>
+        </div>
+        ${data.ux ? `
+          <div class="insp-ux-box">
+            <div class="insp-section-lbl" style="color: var(--role-decision);">Gợi ý tối giản #${data.ux.num}</div>
+            <strong>Đề xuất:</strong> ${data.ux.text}
+          </div>
+        ` : ""}
+        <button class="tc-btn primary" id="btnInspOpenTc" style="width:100%;">Mở cửa sổ demo test case (${nodeId})</button>
+      `;
+      const openBtn = document.getElementById("btnInspOpenTc");
+      if (openBtn) openBtn.addEventListener("click", () => openTestCase(nodeId));
+    }
+
+    function renderAudit(filter = "all") {
+      const grid = document.getElementById("auditGrid");
+      const items = filter === "all" ? UX_ITEMS : UX_ITEMS.filter((i) => i.priority === filter);
+      grid.innerHTML = items.map((item) => `
+        <article class="audit-card">
+          <div class="audit-card-top">
+            <span class="audit-num">${item.num}</span>
+            <span class="priority ${item.priority}">${item.pLabel}</span>
+          </div>
+          <h3>${item.title}</h3>
+          <div class="audit-compare">
+            <div><span class="tag-old">Trước:</span> ${item.old}</div>
+            <div><span class="tag-new">Cải thiện:</span> ${item.next}</div>
+          </div>
+          <div class="audit-card-foot">
+            <span>Gắn tại nút: <code>${item.node}</code></span>
+            <button class="locate-btn" data-locate="${item.node}">Định vị trên sơ đồ →</button>
+          </div>
+        </article>
+      `).join("");
+
+      grid.querySelectorAll("[data-locate]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.locate;
+          selectedNodeId = id;
+          renderInspector(id);
+          applyHighlight(id);
+          const el = document.getElementById(id);
+          if (el) {
+            el.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+            el.classList.remove("pulse-target");
+            void el.offsetWidth;
+            el.classList.add("pulse-target");
+          }
+        });
+      });
+    }
+
+    function addLog(text, cls = "") {
+      const ul = document.getElementById("simLogList");
+      const li = document.createElement("li");
+      if (cls) li.className = cls;
+      li.textContent = text;
+      ul.prepend(li);
+    }
+
+    function setActiveSimNode(id) {
+      document.querySelectorAll(".node").forEach((n) => n.classList.remove("active-sim"));
+      if (id) {
+        const el = document.getElementById(id);
+        if (el) el.classList.add("active-sim");
+      }
+    }
+
+    function updateBgLive({ hist, cache, done }) {
+      if (hist !== undefined) {
+        document.getElementById("liveHist").innerHTML = hist.map((t) => `<span class="bg-chip ${t.cls || ""}">${t.txt}</span>`).join("");
+      }
+      if (cache !== undefined) {
+        document.getElementById("liveCache").innerHTML = cache.map((t) => `<span class="bg-chip">${t}</span>`).join("");
+      }
+      if (done !== undefined) {
+        document.getElementById("liveDone").innerHTML = done.map((t) => `<span class="bg-chip ${t.cls || ""}">${t.txt}</span>`).join("");
+      }
+    }
+
+    function stopTrace() {
+      if (simTimer) {
+        clearInterval(simTimer);
+        simTimer = null;
+      }
+      setActiveSimNode(null);
+      document.getElementById("btnRunTrace").textContent = "Chạy trace tự động";
+    }
+
+    function runAutoTrace() {
+      if (simTimer) {
+        stopTrace();
+        return;
+      }
+      clearHighlight();
+      document.getElementById("simLogList").innerHTML = "";
+      document.getElementById("btnRunTrace").textContent = "Dừng trace";
+      updateBgLive({
+        hist: [{ txt: "Đã lưu: User Query" }],
+        cache: ["Chờ vector match…"],
+        done: [{ txt: "0/2 mục hoàn tất" }]
+      });
+
+      const steps = [
+        { id: "UQ", msg: "1. Nhận User Query → BG lưu lịch sử chat", cls: "" },
+        { id: "AG1", msg: "2. Agent Node Rewrite tách thành List 2 yêu cầu", cls: "" },
+        { id: "D1", msg: "3. Đánh giá: chưa chắc chắn → mở ô xác nhận", cls: "is-warn" },
+        { id: "UI1", msg: "4. Hiện List + ô “+ Thêm / Viết lại ghi chú” + OK / Hủy", cls: "is-warn" },
+        { id: "D2", msg: "5. Người dùng bấm OK kèm ghi chú bổ sung", cls: "is-ok" },
+        { id: "AG2", msg: "6. Agentic query lại thành List sửa đổi (2 mục)", cls: "" },
+        { id: "LIST_READY", msg: "7. Khóa List chính thức (dùng cho cả nội bộ & Internet)", cls: "is-ok" },
+        { id: "LOOP", msg: "8. Duyệt tuần tự mục 1/2", cls: "is-ok" },
+        { id: "EXP", msg: "9. Sinh 1 Query gốc + 3 Query viết lại gần nghĩa", cls: "is-ok" },
+        { id: "EMB", msg: "10. Embedding cả 4 Query", cls: "is-ok" },
+        {
+          id: "VEC",
+          msg: "11. So sánh Embedding Vector → cập nhật Cache & List xong",
+          cls: "is-ok",
+          fx: () => updateBgLive({
+            cache: ["BLLĐ 2019 · Điều 35", "BLLĐ 2019 · Điều 40"],
+            done: [{ txt: "✓ Mục 1/2 xong", cls: "done" }, { txt: "Đang chờ mục 2/2" }]
+          })
+        },
+        {
+          id: "NEXT",
+          msg: "12. Đã duyệt hết List (giả lập xong 2/2) → chuyển Main Agent",
+          cls: "is-ok",
+          fx: () => updateBgLive({
+            done: [{ txt: "✓ Mục 1/2 xong", cls: "done" }, { txt: "✓ Mục 2/2 xong", cls: "done" }]
+          })
+        },
+        { id: "MAIN", msg: "13. Model chính đọc kết quả vector + Cache luật phiên", cls: "" },
+        {
+          id: "ANS",
+          msg: "14. Trả lời người dùng → BG lưu lịch sử chat",
+          cls: "is-ok",
+          fx: () => updateBgLive({
+            hist: [{ txt: "✓ Lượt 1: User Query + Answer", cls: "done" }]
+          })
+        },
+        { id: "FB", msg: "15. Hiện: “Thông tin này có đúng với bạn không?”", cls: "is-warn" },
+        { id: "D3", msg: "16. Người dùng chọn Tra cứu sâu Internet", cls: "is-net" },
+        { id: "REUSE", msg: "17. Tái sử dụng List cũ của Agent tìm", cls: "is-net" },
+        { id: "ASEARCH", msg: "18. Retrieve bằng Agentic Search trên Internet", cls: "is-net" },
+        { id: "IEMB", msg: "19. Luồng tìm kiếm Embedding web", cls: "is-net" },
+        {
+          id: "ICOMP",
+          msg: "20. Nén / Convert ngữ cảnh → cập nhật BG việc đã xong",
+          cls: "is-net",
+          fx: () => updateBgLive({
+            done: [
+              { txt: "✓ Nội bộ 2/2 xong", cls: "done" },
+              { txt: "✓ Tra cứu sâu Internet xong", cls: "done" }
+            ]
+          })
+        },
+        { id: "MAIN", msg: "21. Đưa ngữ cảnh bổ sung quay lại Model chính tổng hợp", cls: "is-net" }
+      ];
+
+      let i = 0;
+      const tick = () => {
+        if (i >= steps.length) {
+          stopTrace();
+          return;
+        }
+        const st = steps[i++];
+        setActiveSimNode(st.id);
+        renderInspector(st.id);
+        addLog(st.msg, st.cls);
+        if (st.fx) st.fx();
+      };
+
+      tick();
+      simTimer = setInterval(tick, 1150);
+    }
+
+    /* Mode toggles */
+    function setMode(mode) {
+      document.body.classList.remove("mode-ux", "mode-minimal");
+      ["modeFull", "modeUx", "modeMinimal"].forEach((id) => {
+        const b = document.getElementById(id);
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
+      if (mode === "ux") {
+        document.body.classList.add("mode-ux");
+        document.getElementById("modeUx").classList.add("active");
+        document.getElementById("modeUx").setAttribute("aria-selected", "true");
+        clearHighlight();
+      } else if (mode === "minimal") {
+        document.body.classList.add("mode-minimal");
+        document.getElementById("modeMinimal").classList.add("active");
+        document.getElementById("modeMinimal").setAttribute("aria-selected", "true");
+        clearHighlight();
+      } else {
+        document.getElementById("modeFull").classList.add("active");
+        document.getElementById("modeFull").setAttribute("aria-selected", "true");
+        if (selectedNodeId) applyHighlight(selectedNodeId);
+      }
+    }
+
+    /* ============ INTERACTIVE NODE TEST CASE DEMO ENGINE ============ */
+    const NODE_ORDER = [
+      "UQ", "AG1", "D1", "UI1", "CANCEL", "D2", "AG2", "LIST_READY",
+      "LOOP", "EXP", "EMB", "VEC", "NEXT",
+      "MAIN", "ANS", "FB", "D3", "DONE",
+      "REUSE", "ASEARCH", "IEMB", "ICOMP",
+      "BG_HIST", "BG_CACHE", "BG_DONE"
+    ];
+
+    const CONTEXT_ANCHOR = "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn";
+
+    const DEFAULT_LIST = [
+      "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì phải báo trước bao lâu?",
+      "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì cần làm thủ tục gì?",
+      "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì có phải bồi thường không?"
+    ];
+
+    const BAD_LIST_NO_CONTEXT = [
+      "Báo trước bao lâu?",
+      "Cần thủ tục gì?",
+      "Có bồi thường không?"
+    ];
+
+    const tcState = {
+      open: false,
+      minimized: false,
+      nodeId: "UQ",
+      userQuery: "Hợp đồng lao động 12 tháng, làm 8 tháng muốn nghỉ trước hạn thì báo trước bao lâu, cần thủ tục gì và có phải bồi thường không?",
+      listItems: [...DEFAULT_LIST],
+      isCustomQuery: false,
+      ag1View: "good",
+      extraNote: "",
+      cancelled: false,
+      d1Branch: "uncertain",
+      d2Branch: "with_note",
+      loopIdx: 0,
+      nextBranch: "loop",
+      d3Branch: "internet",
+      cacheCleared: false
+    };
+
+    const EXP_SAMPLES = [
+      {
+        orig: "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì phải báo trước bao lâu?",
+        rewrites: [
+          "Tìm luật liên quan đến thời hạn báo trước khi nghỉ trước hạn đối với hợp đồng lao động 12 tháng đã làm 8 tháng",
+          "Quy định số ngày báo trước của người lao động ký hợp đồng xác định thời hạn 12 tháng muốn nghỉ sau 8 tháng",
+          "Đơn phương chấm dứt hợp đồng lao động 12 tháng khi mới làm 8 tháng phải báo trước bao nhiêu ngày"
+        ]
+      },
+      {
+        orig: "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì cần làm thủ tục gì?",
+        rewrites: [
+          "Tìm luật liên quan đến thủ tục nghỉ việc trước hạn đối với hợp đồng lao động 12 tháng đã làm 8 tháng",
+          "Quy trình nộp đơn và bàn giao khi đơn phương chấm dứt hợp đồng lao động 12 tháng sau 8 tháng làm việc",
+          "Hồ sơ và giấy tờ cần thiết khi người lao động nghỉ việc trước hạn hợp đồng xác định thời hạn 12 tháng"
+        ]
+      },
+      {
+        orig: "Hợp đồng lao động 12 tháng, đã làm 8 tháng và nghỉ trước hạn thì có phải bồi thường không?",
+        rewrites: [
+          "Tìm luật liên quan đến bồi thường khi nghỉ trước hạn hợp đồng lao động 12 tháng đã làm 8 tháng",
+          "Nghĩa vụ bồi thường khi người lao động đơn phương chấm dứt hợp đồng xác định thời hạn 12 tháng còn 4 tháng",
+          "Bồi thường vi phạm thời hạn báo trước đối với hợp đồng lao động 12 tháng nghỉ việc sau 8 tháng"
+        ]
+      }
+    ];
+
+    function escHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function autoSizeTextarea(el) {
+      el.style.height = "auto";
+      el.style.height = `${Math.max(22, el.scrollHeight)}px`;
+    }
+
+    function renderEditableList(container, onSync) {
+      if (!container) return;
+      container.innerHTML = tcState.listItems.map((item, idx) => `
+        <div class="edit-row">
+          <span class="edit-num">${idx + 1}.</span>
+          <textarea class="edit-input" rows="1" data-edit-idx="${idx}" placeholder="Nhập yêu cầu (giữ đủ ngữ cảnh)…">${escHtml(item)}</textarea>
+          ${tcState.listItems.length > 1
+            ? `<button type="button" class="edit-del" data-del-idx="${idx}" title="Xóa dòng này" aria-label="Xóa mục ${idx + 1}">×</button>`
+            : ""
+          }
+        </div>
+      `).join("");
+
+      container.querySelectorAll(".edit-input").forEach((ta) => {
+        autoSizeTextarea(ta);
+        ta.addEventListener("input", () => {
+          const i = Number(ta.dataset.editIdx);
+          tcState.listItems[i] = ta.value;
+          autoSizeTextarea(ta);
+          if (onSync) onSync();
+        });
+      });
+
+      container.querySelectorAll(".edit-del").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = Number(btn.dataset.delIdx);
+          tcState.listItems.splice(i, 1);
+          renderEditableList(container, onSync);
+          if (onSync) onSync();
+        });
+      });
+    }
+
+    function formatWithContext(note) {
+      const clean = note.trim();
+      if (!clean) return "";
+      const anchor = tcState.isCustomQuery ? tcState.userQuery.trim() : CONTEXT_ANCHOR;
+      const lower = clean.toLowerCase();
+      if (lower.includes("hợp đồng") || lower.includes("hđlđ") || tcState.isCustomQuery && lower.includes(anchor.slice(0, 12).toLowerCase())) {
+        return clean;
+      }
+      return `${anchor} — ${clean}`;
+    }
+
+    function getActiveList(includeMergedNote = false) {
+      const cleanItems = tcState.listItems.map((s) => s.trim()).filter(Boolean);
+      const list = cleanItems.length ? [...cleanItems] : [...DEFAULT_LIST];
+      if (includeMergedNote) {
+        const note = tcState.extraNote.trim() || "Hỏi thêm trường hợp công ty có hỗ trợ chi phí đào tạo";
+        const merged = formatWithContext(note);
+        if (!list.includes(merged)) list.push(merged);
+      } else if (tcState.extraNote.trim() && tcState.d2Branch === "with_note") {
+        const merged = formatWithContext(tcState.extraNote);
+        if (!list.includes(merged)) list.push(merged);
+      }
+      return list;
+    }
+
+    function syncTcToggleBtn() {
+      const btn = document.getElementById("btnToggleTc");
+      if (!btn) return;
+      if (tcState.open && !tcState.minimized) {
+        btn.textContent = "Demo test case: Đang mở";
+        btn.classList.add("active");
+      } else if (tcState.open && tcState.minimized) {
+        btn.textContent = "Demo test case: Đang thu gọn";
+        btn.classList.remove("active");
+      } else {
+        btn.textContent = "Demo test case: Tắt";
+        btn.classList.remove("active");
+      }
+    }
+
+    function renderTestCaseBody(id) {
+      const q = escHtml(tcState.userQuery);
+      const list = getActiveList();
+      const noteText = tcState.extraNote.trim() || "Hỏi thêm trường hợp công ty có hỗ trợ chi phí đào tạo";
+      const safeIdx = Math.min(tcState.loopIdx, EXP_SAMPLES.length - 1);
+      const expItem = EXP_SAMPLES[safeIdx];
+
+      switch (id) {
+        case "UQ":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Giao diện mẫu · Người dùng gửi câu hỏi</div>
+              <div class="tc-bubble user">${q}</div>
+              <textarea class="tc-input" id="tcUqInput" rows="2" placeholder="Nhập thử câu hỏi của bạn…">${q}</textarea>
+              <div class="tc-row">
+                <span class="tc-note">Gõ thử để cập nhật sang các node tiếp theo</span>
+                <button class="tc-btn primary" data-tc-action="send-query">Gửi thử → AG1</button>
+              </div>
+            </div>
+            <p class="tc-note">Đầu ra: câu hỏi gốc được gửi vào <strong>AG1</strong> và đồng thời lưu ngầm vào <strong>Lịch sử chat</strong>.</p>
+          `;
+
+        case "AG1": {
+          const anchorTxt = tcState.isCustomQuery ? tcState.userQuery : CONTEXT_ANCHOR;
+          const itemsNow = tcState.listItems.map((s) => s.trim()).filter(Boolean);
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu vào từ User Query</div>
+              <div class="tc-bubble user" style="font-size:11.6px;">${q}</div>
+              <div class="ctx-anchor-chip"><strong>Ngữ cảnh khóa ngầm:</strong> ${escHtml(anchorTxt)}</div>
+              <div class="tc-tabs" style="margin-top:2px;">
+                <button class="tc-tab ${tcState.ag1View === "good" ? "active" : ""}" data-tc-ag1="good">✓ Đúng (đủ ngữ cảnh)</button>
+                <button class="tc-tab ${tcState.ag1View === "bad" ? "active" : ""}" data-tc-ag1="bad">✕ Lỗi mất ngữ cảnh (tránh)</button>
+              </div>
+              ${tcState.ag1View === "good"
+                ? `<ol class="tc-list">${itemsNow.map((it) => `<li>${escHtml(it)}</li>`).join("")}</ol>`
+                : `<ol class="tc-list" style="color:var(--role-cancel);">${BAD_LIST_NO_CONTEXT.map((it) => `<li><s>${escHtml(it)}</s></li>`).join("")}</ol>
+                   <p class="tc-note" style="color:var(--role-cancel);">Viết cụt kiểu này sẽ mất dữ kiện HĐLĐ 12 tháng, đã làm 8 tháng → embedding tìm sai luật.</p>`
+              }
+            </div>
+            <p class="tc-note">Mỗi mục List 1, 2, 3 phải <strong>tự đứng độc lập</strong> và giữ nguyên ngữ cảnh của câu hỏi gốc.</p>
+          `;
+        }
+
+        case "D1":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Chọn nhanh tình huống kiểm thử</div>
+              <div class="tc-tabs">
+                <button class="tc-tab ${tcState.d1Branch === "uncertain" ? "active" : ""}" data-tc-d1="uncertain">Chưa chắc chắn</button>
+                <button class="tc-tab ${tcState.d1Branch === "certain" ? "active" : ""}" data-tc-d1="certain">Chắc chắn</button>
+              </div>
+              ${tcState.d1Branch === "uncertain"
+                ? `<div class="tc-status-pill warn">→ Mở ô xác nhận tối giản (UI1)</div>
+                   <p class="tc-note">Câu hỏi có thể còn thiếu tình huống (VD: có cam kết đào tạo không?) nên hỏi lại nhanh người dùng.</p>
+                   <div><button class="tc-btn" data-tc-go="UI1">Xem thử UI1 →</button></div>`
+                : `<div class="tc-status-pill ok">→ Bỏ qua hỏi lại, sang LIST_READY</div>
+                   <p class="tc-note">Câu hỏi đã đủ rõ ý → chạy tìm kiếm luôn cho nhanh.</p>
+                   <div><button class="tc-btn ok" data-tc-go="LIST_READY">Xem thử LIST_READY →</button></div>`
+              }
+            </div>
+          `;
+
+        case "UI1":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Bấm thẳng vào từng dòng List để sửa luôn</div>
+              <div class="edit-list" id="tcUi1EditList"></div>
+              <button type="button" class="edit-add-btn" data-tc-action="ui1-add">+ Thêm dòng mới</button>
+              <textarea class="tc-input dashed" id="tcNoteInput" rows="2" placeholder="+ Thêm / viết lại ghi chú để AI tự gộp (giữ đủ ngữ cảnh)…">${escHtml(tcState.extraNote)}</textarea>
+              <div class="tc-row" style="justify-content:flex-end;">
+                <button class="tc-btn cancel" data-tc-action="ui1-cancel">Hủy truy vấn</button>
+                <button class="tc-btn ok" data-tc-action="ui1-ok">OK</button>
+              </div>
+            </div>
+            <p class="tc-note">Sửa xong bấm <strong>OK</strong> — mọi thay đổi ở đây sẽ cập nhật sang <code>LIST_READY</code>, <code>LOOP</code>, <code>REUSE</code> và <code>BG_DONE</code>.</p>
+          `;
+
+        case "CANCEL":
+          return `
+            <div class="tc-card">
+              <div class="tc-status-pill cancel">✕ Đã hủy truy vấn</div>
+              <p class="tc-note">Không gọi tìm kiếm, không đưa vào ngữ cảnh AI. Câu hỏi cũ được giữ lại trong ô chat để sửa ngay:</p>
+              <input class="tc-input" type="text" readonly value="${q}" />
+              <div><button class="tc-btn" data-tc-go="UQ">Quay lại ô hỏi (UQ)</button></div>
+            </div>
+          `;
+
+        case "D2":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Kiểm tra khi người dùng bấm OK</div>
+              <div class="tc-tabs">
+                <button class="tc-tab ${tcState.d2Branch === "no_note" ? "active" : ""}" data-tc-d2="no_note">Không thêm ghi chú</button>
+                <button class="tc-tab ${tcState.d2Branch === "with_note" ? "active" : ""}" data-tc-d2="with_note">Có ghi chú mới</button>
+              </div>
+              ${tcState.d2Branch === "no_note"
+                ? `<div class="tc-status-pill ok">→ Giữ nguyên List · Chạy LIST_READY</div>
+                   <div><button class="tc-btn ok" data-tc-go="LIST_READY">Xem LIST_READY →</button></div>`
+                : `<div class="tc-mono">+ Ghi chú: "${escHtml(noteText)}"</div>
+                   <div class="tc-status-pill warn">→ Đưa AI viết lại List (AG2)</div>
+                   <div><button class="tc-btn primary" data-tc-go="AG2">Xem AG2 →</button></div>`
+              }
+            </div>
+          `;
+
+        case "AG2": {
+          const editedNow = tcState.listItems.map((s) => s.trim()).filter(Boolean);
+          const mergedItem = formatWithContext(noteText);
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">List sau khi gộp ghi chú mới (giữ đủ ngữ cảnh)</div>
+              <ol class="tc-list">
+                ${editedNow.map((it) => `<li>${escHtml(it)}</li>`).join("")}
+                <li class="is-added">+ ${escHtml(mergedItem)}</li>
+              </ol>
+            </div>
+            <p class="tc-note">Cập nhật xong (gắn lại ngữ cảnh gốc) sẽ <strong>chạy tìm kiếm luôn</strong>, không hỏi lặp lại.</p>
+          `;
+        }
+
+        case "LIST_READY":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu ra · List chính thức (${list.length} mục)</div>
+              <ol class="tc-list">
+                ${list.map((it) => `<li>${escHtml(it)}</li>`).join("")}
+              </ol>
+            </div>
+            <p class="tc-note">List này được dùng để duyệt tìm nội bộ và cũng là <strong>List cũ</strong> khi bấm Tra cứu sâu Internet.</p>
+          `;
+
+        case "LOOP": {
+          const total = list.length;
+          const cur = Math.min(tcState.loopIdx, total - 1);
+          const pct = Math.round(((cur + 1) / total) * 100);
+          return `
+            <div class="tc-card">
+              <div class="tc-row">
+                <div class="tc-card-lbl">Tiến độ hiển thị gọn cho người dùng</div>
+                <div class="tc-tabs">
+                  ${list.map((_, i) => `<button class="tc-tab ${i === cur ? "active" : ""}" data-tc-loop="${i}">Mục ${i + 1}</button>`).join("")}
+                </div>
+              </div>
+              <div style="font-weight:700; font-size:12.5px;">Đang tìm mục ${cur + 1}/${total}…</div>
+              <div class="tc-progress"><i style="width:${pct}%"></i></div>
+              <div class="tc-mono">${escHtml(list[cur])}</div>
+            </div>
+            <p class="tc-note">Duyệt tuần tự từng mục từ trên xuống dưới theo đúng List của Agent Node Rewrite.</p>
+          `;
+        }
+
+        case "EXP": {
+          const curItem = list[Math.min(tcState.loopIdx, list.length - 1)] || expItem.orig;
+          const useCustom = tcState.isCustomQuery || curItem !== expItem.orig;
+          const rewrites = useCustom
+            ? [
+                `Tìm luật liên quan đến: ${curItem}`,
+                `Quy định pháp luật hiện hành áp dụng cho trường hợp: ${curItem}`,
+                `Các điều khoản và ngoại lệ cần lưu ý khi giải quyết: ${curItem}`
+              ]
+            : expItem.rewrites;
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Mục đang xử lý · 1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)</div>
+              <div class="tc-bubble user" style="font-size:11.6px;"><strong>Gốc:</strong> ${escHtml(curItem)}</div>
+              <ol class="tc-list">
+                ${rewrites.map((r) => `<li>${escHtml(r)}</li>`).join("")}
+              </ol>
+            </div>
+            <p class="tc-note">Cả 3 biến thể viết lại đều giữ nguyên dữ kiện gốc nên tìm đúng điều luật hơn.</p>
+          `;
+        }
+
+        case "EMB":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu ra · 4 Vector ngữ nghĩa (minh họa rút gọn)</div>
+              <div class="tc-mono">Q0 (Gốc) → [0.041, -0.118, 0.291, …]</div>
+              <div class="tc-mono">Q1 (Viết lại 1) → [0.039, -0.104, 0.285, …]</div>
+              <div class="tc-mono">Q2 (Viết lại 2) → [0.047, -0.122, 0.268, …]</div>
+              <div class="tc-mono">Q3 (Viết lại 3) → [0.035, -0.098, 0.279, …]</div>
+            </div>
+            <p class="tc-note">Bước chạy ngầm bên trong, người dùng cuối không cần nhìn dãy số này.</p>
+          `;
+
+        case "VEC":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu ra · Kết quả khớp nhất trong kho luật nội bộ</div>
+              <div class="tc-score-row">
+                <div class="tc-row"><strong>Điều 35 · BLLĐ 2019</strong><span class="tc-mono">91%</span></div>
+                <span class="tc-note">Thời hạn báo trước 30 ngày với HĐLĐ xác định thời hạn 12–36 tháng.</span>
+                <div class="tc-bar"><i style="width:91%"></i></div>
+              </div>
+              <div class="tc-score-row">
+                <div class="tc-row"><strong>Điều 40 · BLLĐ 2019</strong><span class="tc-mono">87%</span></div>
+                <span class="tc-note">Nghĩa vụ khi đơn phương chấm dứt hợp đồng trái pháp luật.</span>
+                <div class="tc-bar"><i style="width:87%"></i></div>
+              </div>
+              <div class="tc-score-row">
+                <div class="tc-row"><strong>Điều 62 · BLLĐ 2019</strong><span class="tc-mono">82%</span></div>
+                <span class="tc-note">Hợp đồng đào tạo nghề và hoàn trả chi phí đào tạo.</span>
+                <div class="tc-bar"><i style="width:82%"></i></div>
+              </div>
+            </div>
+          `;
+
+        case "NEXT":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Kiểm tra vòng lặp</div>
+              <div class="tc-tabs">
+                <button class="tc-tab ${tcState.nextBranch === "loop" ? "active" : ""}" data-tc-next="loop">Còn mục (1/${list.length})</button>
+                <button class="tc-tab ${tcState.nextBranch === "done" ? "active" : ""}" data-tc-next="done">Hết List (${list.length}/${list.length})</button>
+              </div>
+              ${tcState.nextBranch === "loop"
+                ? `<div class="tc-status-pill ok">→ Quay lại LOOP lấy mục tiếp theo</div>
+                   <div><button class="tc-btn" data-tc-go="LOOP">Xem LOOP →</button></div>`
+                : `<div class="tc-status-pill ok">→ Chuyển kết quả sang Model chính</div>
+                   <div><button class="tc-btn primary" data-tc-go="MAIN">Xem MAIN →</button></div>`
+              }
+            </div>
+          `;
+
+        case "MAIN":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu vào Model chính tổng hợp</div>
+              <div class="tc-mono">1. User Query gốc (đối chiếu tránh lệch ý)</div>
+              <div class="tc-mono">2. Kết quả Vector: Điều 35, Điều 40, Điều 62 (BLLĐ 2019)</div>
+              <div class="tc-mono">3. Cache bộ nhớ phiên: ${tcState.cacheCleared ? "Trống (phiên mới)" : "BLLĐ 2019"}</div>
+              <div class="tc-card-lbl" style="margin-top:4px;">Trạng thái đầu ra</div>
+              <div class="tc-status-pill ok">✓ Đã soạn xong câu trả lời hoàn chỉnh → ANS</div>
+            </div>
+          `;
+
+        case "ANS":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Giao diện mẫu · Câu trả lời hiển thị cho người dùng</div>
+              <div class="tc-bubble ai">
+                <strong>Tóm tắt nhanh:</strong><br />
+                • Với hợp đồng 12 tháng, khi nghỉ đúng luật bạn cần <strong>báo trước ít nhất 30 ngày</strong> (Điều 35 BLLĐ 2019).<br />
+                • Nếu nghỉ trước hạn <strong>không báo trước</strong>, có thể phải bồi thường tiền lương những ngày vi phạm (Điều 40).<br />
+                • Nếu có cam kết <strong>chi phí đào tạo</strong>, cần xem lại hợp đồng đào tạo nghề (Điều 62).
+              </div>
+            </div>
+            <p class="tc-note">Đồng thời lưu cặp Hỏi – Đáp vào <strong>Lịch sử chat</strong>.</p>
+          `;
+
+        case "FB":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Giao diện mẫu · Hiện ngay dưới câu trả lời</div>
+              <div style="font-weight:700; font-size:12.6px;">Thông tin này có đúng với bạn không?</div>
+              <div class="tc-note">Nếu chưa đủ, bạn có thể thử tra cứu sâu trên Internet.</div>
+              <div class="tc-row">
+                <button class="tc-btn ok" data-tc-go="DONE">✓ Đúng rồi</button>
+                <button class="tc-btn" data-tc-go="UI1">✎ Sửa yêu cầu</button>
+                <button class="tc-btn net" data-tc-go="REUSE">Tra cứu sâu Internet</button>
+              </div>
+            </div>
+          `;
+
+        case "D3":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Rẽ nhánh sau phản hồi</div>
+              <div class="tc-tabs">
+                <button class="tc-tab ${tcState.d3Branch === "ok" ? "active" : ""}" data-tc-d3="ok">Đúng / Đủ thông tin</button>
+                <button class="tc-tab ${tcState.d3Branch === "internet" ? "active" : ""}" data-tc-d3="internet">Tra cứu sâu Internet</button>
+              </div>
+              ${tcState.d3Branch === "ok"
+                ? `<div class="tc-status-pill ok">→ Kết thúc lượt hỏi (DONE)</div>
+                   <div><button class="tc-btn ok" data-tc-go="DONE">Xem DONE →</button></div>`
+                : `<div class="tc-status-pill net">→ Chạy Agentic Search (REUSE)</div>
+                   <div><button class="tc-btn net" data-tc-go="REUSE">Xem REUSE →</button></div>`
+              }
+            </div>
+          `;
+
+        case "DONE":
+          return `
+            <div class="tc-card">
+              <div class="tc-status-pill ok">✓ Hoàn tất lượt hỏi</div>
+              <p class="tc-note">Lịch sử và bộ nhớ luật vẫn giữ nguyên trong phiên này để trả lời mượt hơn cho câu hỏi kế tiếp.</p>
+              <div><button class="tc-btn" data-tc-go="UQ">Thử câu hỏi mới →</button></div>
+            </div>
+          `;
+
+        case "REUSE":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Tái sử dụng List cũ (không tách lại từ đầu)</div>
+              <ol class="tc-list">
+                ${list.map((it) => `<li>${escHtml(it)}</li>`).join("")}
+              </ol>
+            </div>
+            <p class="tc-note">Lấy thẳng từ <strong>LIST_READY</strong> gửi sang Agentic Search để tiết kiệm thời gian.</p>
+          `;
+
+        case "ASEARCH":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu ra · Kết quả thô từ Internet</div>
+              <div class="tc-score-row">
+                <strong>Nghị định hướng dẫn Điều 35 &amp; 40 BLLĐ 2019</strong>
+                <span class="tc-mono">chinhphu.vn</span>
+              </div>
+              <div class="tc-score-row">
+                <strong>Cách tính bồi thường khi nghỉ việc trước hạn hợp đồng 12 tháng</strong>
+                <span class="tc-mono">thuvienphapluat.vn</span>
+              </div>
+              <div class="tc-score-row">
+                <strong>Tranh chấp chi phí đào tạo khi nhân viên nghỉ sớm</strong>
+                <span class="tc-mono">luatvietnam.vn</span>
+              </div>
+            </div>
+          `;
+
+        case "IEMB":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Đầu ra · Lọc đoạn văn web liên quan nhất</div>
+              <div class="tc-score-row">
+                <div class="tc-row"><span>Hướng dẫn bồi thường chi phí đào tạo</span><span class="tc-mono">88%</span></div>
+                <div class="tc-bar web"><i style="width:88%"></i></div>
+              </div>
+              <div class="tc-score-row">
+                <div class="tc-row"><span>Án lệ thực tế về vi phạm báo trước</span><span class="tc-mono">81%</span></div>
+                <div class="tc-bar web"><i style="width:81%"></i></div>
+              </div>
+              <div class="tc-score-row">
+                <div class="tc-row"><span>Lưu ý bàn giao khi chấm dứt HĐLĐ</span><span class="tc-mono">74%</span></div>
+                <div class="tc-bar web"><i style="width:74%"></i></div>
+              </div>
+            </div>
+          `;
+
+        case "ICOMP":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Nén / Convert ngữ cảnh web</div>
+              <div class="tc-row">
+                <span class="tc-mono">2.400 chữ thô</span>
+                <strong>→</strong>
+                <span class="tc-status-pill net">320 chữ súc tích</span>
+              </div>
+              <div class="tc-bubble ai" style="font-size:12px;">
+                Đã gộp 3 nguồn web thành 3 gạch đầu dòng ngắn, bỏ phần quảng cáo và lặp ý → gửi về <strong>Model chính</strong> &amp; đánh dấu đã xong.
+              </div>
+            </div>
+          `;
+
+        case "BG_HIST": {
+          const shortQ = tcState.userQuery.length > 56 ? tcState.userQuery.slice(0, 56) + "…" : tcState.userQuery;
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Agent ngầm · Nhật ký lưu lịch sử chat</div>
+              <div class="tc-mono">Lượt 1 · Hỏi: "${escHtml(shortQ)}"</div>
+              <div class="tc-mono">Lượt 1 · Trả lời: Đã lưu tóm tắt Điều 35, 40, 62</div>
+              ${tcState.cancelled ? `<div class="tc-status-pill cancel">Nháp bị hủy: tách riêng, không đưa vào RAG</div>` : ""}
+            </div>
+          `;
+        }
+
+        case "BG_CACHE":
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Agent ngầm · Bộ nhớ luật đang giữ trong phiên</div>
+              ${tcState.cacheCleared
+                ? `<div class="tc-note">Bộ nhớ đang trống. Khi tra cứu câu hỏi mới sẽ tự động lưu lại.</div>`
+                : `<ul class="tc-list">
+                     <li>Bộ luật Lao động 2019 · Điều 35</li>
+                     <li>Bộ luật Lao động 2019 · Điều 40</li>
+                     <li>Bộ luật Lao động 2019 · Điều 62</li>
+                   </ul>`
+              }
+              <div class="tc-row">
+                <span class="tc-note">Chạy ngầm, tự làm mới khi đổi phiên</span>
+                <button class="tc-btn" data-tc-action="reset-cache">${tcState.cacheCleared ? "Khôi phục mẫu" : "Cuộc trò chuyện mới"}</button>
+              </div>
+            </div>
+          `;
+
+        case "BG_DONE": {
+          const doneList = getActiveList();
+          return `
+            <div class="tc-card">
+              <div class="tc-card-lbl">Agent ngầm · List các việc đã thực hiện xong</div>
+              <ul class="tc-list" style="list-style:none; padding-left:4px;">
+                ${doneList.map((it, i) => `<li>✓ Mục ${i + 1}: ${escHtml(it.length > 52 ? it.slice(0, 52) + "…" : it)}</li>`).join("")}
+                <li>✓ Đã cập nhật bộ nhớ luật trong phiên</li>
+                <li>✓ Đã chạy Tra cứu sâu Internet &amp; nén ngữ cảnh</li>
+              </ul>
+            </div>
+          `;
+        }
+
+        default:
+          return `<div class="tc-card"><p class="tc-note">Chưa có mẫu demo cho node này.</p></div>`;
+      }
+    }
+
+    function bindTcBodyEvents(container) {
+      container.querySelectorAll("[data-tc-go]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const target = btn.dataset.tcGo;
+          openTestCase(target);
+        });
+      });
+      container.querySelectorAll("[data-tc-d1]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.d1Branch = btn.dataset.tcD1;
+          renderTestCase();
+        });
+      });
+      container.querySelectorAll("[data-tc-d2]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.d2Branch = btn.dataset.tcD2;
+          renderTestCase();
+        });
+      });
+      container.querySelectorAll("[data-tc-d3]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.d3Branch = btn.dataset.tcD3;
+          renderTestCase();
+        });
+      });
+      container.querySelectorAll("[data-tc-next]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.nextBranch = btn.dataset.tcNext;
+          renderTestCase();
+        });
+      });
+      container.querySelectorAll("[data-tc-loop]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.loopIdx = Number(btn.dataset.tcLoop);
+          renderTestCase();
+        });
+      });
+
+      container.querySelectorAll("[data-tc-ag1]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tcState.ag1View = btn.dataset.tcAg1;
+          renderTestCase();
+        });
+      });
+
+      const ui1ListEl = container.querySelector("#tcUi1EditList");
+      if (ui1ListEl) {
+        renderEditableList(ui1ListEl);
+      }
+
+      const ui1AddBtn = container.querySelector('[data-tc-action="ui1-add"]');
+      if (ui1AddBtn) {
+        ui1AddBtn.addEventListener("click", () => {
+          const anchor = tcState.isCustomQuery ? tcState.userQuery.trim() : CONTEXT_ANCHOR;
+          tcState.listItems.push(`${anchor} — `);
+          renderEditableList(container.querySelector("#tcUi1EditList"));
+          const inputs = container.querySelectorAll("#tcUi1EditList .edit-input");
+          if (inputs.length) {
+            const last = inputs[inputs.length - 1];
+            last.focus();
+            last.setSelectionRange(last.value.length, last.value.length);
+          }
+        });
+      }
+
+      const sendBtn = container.querySelector('[data-tc-action="send-query"]');
+      if (sendBtn) {
+        sendBtn.addEventListener("click", () => {
+          const val = document.getElementById("tcUqInput").value.trim();
+          if (val && val !== tcState.userQuery) {
+            tcState.userQuery = val;
+            tcState.isCustomQuery = true;
+            tcState.listItems = [
+              `Xác định quy định áp dụng cho tình huống: ${val}`,
+              `Điều kiện, thủ tục hoặc nghĩa vụ liên quan đến: ${val}`
+            ];
+            tcState.loopIdx = 0;
+          }
+          openTestCase("AG1");
+        });
+      }
+
+      const ui1Cancel = container.querySelector('[data-tc-action="ui1-cancel"]');
+      if (ui1Cancel) {
+        ui1Cancel.addEventListener("click", () => {
+          tcState.cancelled = true;
+          updateBgLive({ hist: [{ txt: "Draft hủy (không đưa vào RAG)", cls: "cancel" }] });
+          openTestCase("CANCEL");
+        });
+      }
+
+      const ui1Ok = container.querySelector('[data-tc-action="ui1-ok"]');
+      if (ui1Ok) {
+        ui1Ok.addEventListener("click", () => {
+          const noteEl = document.getElementById("tcNoteInput");
+          const val = noteEl ? noteEl.value.trim() : "";
+          tcState.listItems = tcState.listItems.map((s) => s.trim()).filter(Boolean);
+          if (!tcState.listItems.length) tcState.listItems = [...DEFAULT_LIST];
+          tcState.extraNote = val;
+          tcState.cancelled = false;
+          if (val) {
+            tcState.d2Branch = "with_note";
+            openTestCase("AG2");
+          } else {
+            tcState.d2Branch = "no_note";
+            openTestCase("LIST_READY");
+          }
+        });
+      }
+
+      const resetCacheBtn = container.querySelector('[data-tc-action="reset-cache"]');
+      if (resetCacheBtn) {
+        resetCacheBtn.addEventListener("click", () => {
+          tcState.cacheCleared = !tcState.cacheCleared;
+          renderTestCase();
+        });
+      }
+    }
+
+    function renderTestCase() {
+      const id = tcState.nodeId;
+      const meta = NODE_DATA[id];
+      const idx = NODE_ORDER.indexOf(id);
+      document.getElementById("tcBadge").textContent = id;
+      document.getElementById("tcTitle").textContent = `Test case · ${meta ? meta.title : id}`;
+      document.getElementById("tcStepInfo").textContent = `${idx >= 0 ? idx + 1 : 1} / ${NODE_ORDER.length}`;
+
+      const body = document.getElementById("tcBody");
+      body.innerHTML = `
+        <div class="tc-meta">
+          <span>${escHtml(meta ? meta.role : "")}</span>
+          <span>${tcState.minimized ? "" : "Bấm ← / → chuyển node"}</span>
+        </div>
+        ${renderTestCaseBody(id)}
+      `;
+      bindTcBodyEvents(body);
+
+      const win = document.getElementById("tcWindow");
+      win.classList.toggle("open", tcState.open);
+      win.classList.toggle("minimized", tcState.minimized);
+      document.getElementById("btnTcMin").textContent = tcState.minimized ? "▲" : "—";
+      syncTcToggleBtn();
+    }
+
+    function openTestCase(nodeId) {
+      tcState.nodeId = nodeId;
+      tcState.open = true;
+      tcState.minimized = false;
+      selectedNodeId = nodeId;
+      renderInspector(nodeId);
+      applyHighlight(nodeId);
+      renderTestCase();
+    }
+
+    function closeTestCase() {
+      tcState.open = false;
+      tcState.minimized = false;
+      renderTestCase();
+    }
+
+    function setupTcDrag() {
+      const win = document.getElementById("tcWindow");
+      const head = document.getElementById("tcHead");
+      let dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+
+      head.addEventListener("pointerdown", (e) => {
+        if (e.target.closest("button")) return;
+        dragging = true;
+        const r = win.getBoundingClientRect();
+        win.style.left = `${r.left}px`;
+        win.style.top = `${r.top}px`;
+        win.style.right = "auto";
+        win.style.bottom = "auto";
+        startX = e.clientX;
+        startY = e.clientY;
+        origLeft = r.left;
+        origTop = r.top;
+        head.setPointerCapture(e.pointerId);
+      });
+
+      head.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const maxL = Math.max(8, window.innerWidth - win.offsetWidth - 8);
+        const maxT = Math.max(8, window.innerHeight - win.offsetHeight - 8);
+        const nx = Math.min(maxL, Math.max(8, origLeft + (e.clientX - startX)));
+        const ny = Math.min(maxT, Math.max(8, origTop + (e.clientY - startY)));
+        win.style.left = `${nx}px`;
+        win.style.top = `${ny}px`;
+      });
+
+      head.addEventListener("pointerup", () => { dragging = false; });
+      head.addEventListener("pointercancel", () => { dragging = false; });
+    }
+
+    /* Modal simulation logic */
+    const modal = document.getElementById("simModal");
+
+    function openSimModal() {
+      document.getElementById("simBanner").className = "sim-result-banner";
+      document.getElementById("simBanner").textContent = "";
+      document.getElementById("simExtraNote").value = tcState.extraNote;
+      renderEditableList(document.getElementById("simModalEditList"));
+      modal.classList.add("open");
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      renderInspector(selectedNodeId);
+      renderAudit("all");
+      drawWires();
+
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(drawWires);
+      }
+
+      document.querySelectorAll(".node").forEach((n) => {
+        n.addEventListener("click", () => {
+          stopTrace();
+          selectedNodeId = n.id;
+          renderInspector(n.id);
+          applyHighlight(n.id);
+          openTestCase(n.id);
+        });
+      });
+
+      // Floating Test Case window controls
+      setupTcDrag();
+      document.getElementById("btnToggleTc").addEventListener("click", () => {
+        if (!tcState.open) {
+          openTestCase(selectedNodeId || "UQ");
+        } else if (tcState.minimized) {
+          tcState.minimized = false;
+          renderTestCase();
+        } else {
+          closeTestCase();
+        }
+      });
+      document.getElementById("btnTcMin").addEventListener("click", () => {
+        tcState.minimized = !tcState.minimized;
+        renderTestCase();
+      });
+      document.getElementById("btnTcClose").addEventListener("click", closeTestCase);
+      document.getElementById("btnTcPrev").addEventListener("click", () => {
+        const i = NODE_ORDER.indexOf(tcState.nodeId);
+        openTestCase(NODE_ORDER[(i - 1 + NODE_ORDER.length) % NODE_ORDER.length]);
+      });
+      document.getElementById("btnTcNext").addEventListener("click", () => {
+        const i = NODE_ORDER.indexOf(tcState.nodeId);
+        openTestCase(NODE_ORDER[(i + 1) % NODE_ORDER.length]);
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.target.matches("input, textarea")) return;
+        if (e.key === "Escape" && tcState.open) {
+          closeTestCase();
+        } else if (tcState.open && !tcState.minimized && e.key === "ArrowRight") {
+          const i = NODE_ORDER.indexOf(tcState.nodeId);
+          openTestCase(NODE_ORDER[(i + 1) % NODE_ORDER.length]);
+        } else if (tcState.open && !tcState.minimized && e.key === "ArrowLeft") {
+          const i = NODE_ORDER.indexOf(tcState.nodeId);
+          openTestCase(NODE_ORDER[(i - 1 + NODE_ORDER.length) % NODE_ORDER.length]);
+        }
+      });
+
+      document.getElementById("modeFull").addEventListener("click", () => setMode("full"));
+      document.getElementById("modeUx").addEventListener("click", () => setMode("ux"));
+      document.getElementById("modeMinimal").addEventListener("click", () => setMode("minimal"));
+      document.getElementById("btnRunTrace").addEventListener("click", runAutoTrace);
+      document.getElementById("btnPrint").addEventListener("click", () => window.print());
+
+      document.getElementById("btnZoomIn").addEventListener("click", () => {
+        zoom = Math.min(1.25, +(zoom + 0.1).toFixed(2));
+        document.getElementById("canvasScale").style.transform = `scale(${zoom})`;
+        document.getElementById("zoomVal").textContent = `${Math.round(zoom * 100)}%`;
+        requestAnimationFrame(drawWires);
+      });
+      document.getElementById("btnZoomOut").addEventListener("click", () => {
+        zoom = Math.max(0.65, +(zoom - 0.1).toFixed(2));
+        document.getElementById("canvasScale").style.transform = `scale(${zoom})`;
+        document.getElementById("zoomVal").textContent = `${Math.round(zoom * 100)}%`;
+        requestAnimationFrame(drawWires);
+      });
+
+      // Audit filters
+      document.querySelectorAll("[data-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-filter]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          renderAudit(btn.dataset.filter);
+        });
+      });
+
+      // Modal events
+      document.getElementById("btnOpenSim").addEventListener("click", openSimModal);
+      document.getElementById("btnModalAddItem").addEventListener("click", () => {
+        const anchor = tcState.isCustomQuery ? tcState.userQuery.trim() : CONTEXT_ANCHOR;
+        tcState.listItems.push(`${anchor} — `);
+        renderEditableList(document.getElementById("simModalEditList"));
+        const inputs = document.querySelectorAll("#simModalEditList .edit-input");
+        if (inputs.length) {
+          const last = inputs[inputs.length - 1];
+          last.focus();
+          last.setSelectionRange(last.value.length, last.value.length);
+        }
+      });
+      document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.remove("open"));
+      modal.addEventListener("click", (e) => {
+        if (e.target === modal) modal.classList.remove("open");
+      });
+
+      document.getElementById("btnSimCancel").addEventListener("click", () => {
+        const banner = document.getElementById("simBanner");
+        banner.className = "sim-result-banner show";
+        banner.style.background = "#fee2e2";
+        banner.style.borderColor = "#b91c1c";
+        banner.style.color = "#7f1d1d";
+        banner.innerHTML = "<strong>Đã bấm Hủy truy vấn → CANCEL.</strong> Dừng ngay, không đưa vào ngữ cảnh AI và trả lại câu hỏi cũ trong ô chat để sửa lại.";
+        selectedNodeId = "CANCEL";
+        renderInspector("CANCEL");
+        applyHighlight("CANCEL");
+        addLog("Mô phỏng: Hủy truy vấn tại UI1 → dừng an toàn", "is-cancel");
+        updateBgLive({ hist: [{ txt: "Draft hủy (không đưa vào RAG)", cls: "cancel" }] });
+      });
+
+      document.getElementById("btnSimOk").addEventListener("click", () => {
+        tcState.listItems = tcState.listItems.map((s) => s.trim()).filter(Boolean);
+        if (!tcState.listItems.length) tcState.listItems = [...DEFAULT_LIST];
+        const note = document.getElementById("simExtraNote").value.trim();
+        tcState.extraNote = note;
+        const banner = document.getElementById("simBanner");
+        if (note) {
+          tcState.d2Branch = "with_note";
+          banner.className = "sim-result-banner show";
+          banner.style.background = "#e8eefc";
+          banner.style.borderColor = "#1d4ed8";
+          banner.style.color = "#1e3a8a";
+          banner.innerHTML = `<strong>Đã bấm OK (có ghi chú mới) → AG2.</strong> Đã giữ ${tcState.listItems.length} mục bạn sửa trực tiếp + gộp ghi chú (vẫn giữ đủ ngữ cảnh gốc) rồi chạy tìm kiếm luôn.`;
+          selectedNodeId = "AG2";
+          renderInspector("AG2");
+          applyHighlight("AG2");
+          addLog(`Mô phỏng: OK (${tcState.listItems.length} mục sửa + ghi chú) → AG2`, "");
+        } else {
+          tcState.d2Branch = "no_note";
+          banner.className = "sim-result-banner show";
+          banner.style.background = "#ccfbf1";
+          banner.style.borderColor = "#0f766e";
+          banner.style.color = "#115e59";
+          banner.innerHTML = `<strong>Đã bấm OK (không thêm ghi chú) → LIST_READY.</strong> Chốt ${tcState.listItems.length} mục bạn vừa sửa trực tiếp và chạy tìm kiếm luôn.`;
+          selectedNodeId = "LIST_READY";
+          renderInspector("LIST_READY");
+          applyHighlight("LIST_READY");
+          addLog(`Mô phỏng: OK (${tcState.listItems.length} mục sửa trực tiếp) → Retrieve nội bộ`, "is-ok");
+        }
+        if (tcState.open) renderTestCase();
+      });
+
+      window.addEventListener("resize", () => requestAnimationFrame(drawWires));
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(() => requestAnimationFrame(drawWires)).observe(document.getElementById("canvasInner"));
+      }
+    });
+  </script>
+</body>
+</html>
