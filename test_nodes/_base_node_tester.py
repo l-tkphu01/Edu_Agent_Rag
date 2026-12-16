@@ -53,21 +53,16 @@ class BaseNodeTester:
         self,
         node_module,
         llm_runner: Callable[..., Any] | None = None,
-        config_override: dict[str, Any] | None = None,
     ):
         """Bọc đúng hàm run_node thật vào StateGraph của LangGraph (START -> node -> END)."""
         from langgraph.graph import StateGraph, START, END
 
         workflow = StateGraph(dict)
 
-        # Hàm bọc truyền llm_runner / config_override khi test giả lập (không sửa code node thật)
+        # Hàm bọc truyền llm_runner khi test giả lập (không sửa code node thật)
         def wrapped_node(state: dict[str, Any]) -> dict[str, Any]:
-            if llm_runner is not None or config_override is not None:
-                return node_module.run_node(
-                    state,
-                    llm_runner=llm_runner,
-                    config_override=config_override,
-                )
+            if llm_runner is not None:
+                return node_module.run_node(state, llm_runner=llm_runner)
             return node_module.run_node(state)
 
         workflow.add_node(self.node_folder, wrapped_node)
@@ -91,7 +86,6 @@ class BaseNodeTester:
         self,
         custom_input: dict[str, Any] | None = None,
         llm_runner: Callable[..., Any] | None = None,
-        config_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Chạy 1 lượt kiểm thử node thật qua LangGraph và trả về báo cáo chuẩn."""
         # Nếu có dữ liệu truyền trực tiếp (VD: từ form HTML) thì dùng; ngược lại đọc mock_input.json
@@ -101,11 +95,7 @@ class BaseNodeTester:
             input_state = self.load_mock_input()
 
         node_module = self.load_target_node()
-        graph = self.build_single_node_graph(
-            node_module,
-            llm_runner=llm_runner,
-            config_override=config_override,
-        )
+        graph = self.build_single_node_graph(node_module, llm_runner=llm_runner)
 
         start_time = time.perf_counter()
         output_state = graph.invoke(input_state)

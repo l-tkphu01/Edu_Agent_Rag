@@ -1,0 +1,12 @@
+services:
+  edu-agent-rag:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: edu-agent-rag/backend:latest
+    container_name: edu-agent-rag
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8010:8010"
+    restart: unless-stopped
