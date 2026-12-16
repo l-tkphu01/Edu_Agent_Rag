@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Test Node 1 — 1_nodeQueryRewrite</title>
+</head>
+<body>
+  <h2>Test Node 1: 1_nodeQueryRewrite (gọi qua LangGraph StateGraph)</h2>
+  <p>Form basic để test độc lập. Dữ liệu đã nhập sẵn — có thể sửa trực tiếp.</p>
+
+  <form id="testForm">
+    <label for="mockInput"><strong>Mock Input JSON (từ UI người dùng):</strong></label><br />
+    <textarea id="mockInput" rows="5" cols="85">{
+  "user_query": "Sinh viên sư phạm hệ đại học công lập được hỗ trợ học phí và sinh hoạt phí thế nào, ra trường không đi dạy thì có phải bồi hoàn không và cần làm thủ tục gì?"
+}</textarea><br /><br />
+    <label>
+      <input type="checkbox" id="useMock" />
+      Chạy bằng mock giả lập (chỉ để test UI khi không có API key — mặc định tắt để gọi AI thật)
+    </label><br /><br />
+    <button type="submit">Chạy thử Node 1</button>
+  </form>
+
+  <hr />
+
+  <h3>Kiểm tra nhanh UI chỉnh sửa List (sau khi chạy Node 1)</h3>
+  <div id="reviewArea" style="display:none;">
+    <div id="itemsContainer"></div>
+    <button type="button" id="btnAddItem">+ Thêm câu hỏi</button><br /><br />
+    <label for="userNote">Ghi chú thêm cho AI (tùy chọn):</label><br />
+    <input type="text" id="userNote" size="80" placeholder="VD: Hỏi thêm trường hợp học liên thông" /><br /><br />
+    <button type="button" id="btnCancel">Hủy truy vấn</button>
+    <button type="button" id="btnOk">OK</button>
+  </div>
+
+  <h3>Kết quả Output:</h3>
+  <pre id="result">Chưa chạy...</pre>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8010";
+    let lastAiItems = [];
+    let lastUserQuery = "";
+
+    function renderEditableRows(items) {
+      const box = document.getElementById("itemsContainer");
+      box.innerHTML = "";
+      items.forEach((item, idx) => {
+        const row = document.createElement("div");
+        row.style.marginBottom = "6px";
+
+        const label = document.createElement("span");
+        label.textContent = (idx + 1) + ". ";
+
+        const input = document.createElement("input");
+        input.type = "text";
+        input.size = 76;
+        input.value = item.text || "";
+        input.dataset.id = item.id || ("u" + (idx + 1));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "×";
+        delBtn.onclick = () => {
+          const cur = readRows();
+          if (cur.length > 1) {
+            cur.splice(idx, 1);
+            renderEditableRows(cur);
+          }
+        };
+
+        row.appendChild(label);
+        row.appendChild(input);
+        row.appendChild(document.createTextNode(" "));
+        row.appendChild(delBtn);
+        box.appendChild(row);
+      });
+    }
+
+    function readRows() {
+      const inputs = document.querySelectorAll("#itemsContainer input[type='text']");
+      return Array.from(inputs).map((el, i) => ({
+        id: el.dataset.id || ("u" + (i + 1)),
+        text: el.value
+      }));
+    }
+
+    document.getElementById("btnAddItem").addEventListener("click", () => {
+      const cur = readRows();
+      cur.push({ id: "u" + (cur.length + 1), text: "" });
+      renderEditableRows(cur);
+    });
+
+    document.getElementById("testForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = document.getElementById("result");
+      box.textContent = "Đang chạy Node 1 qua test_server.py...";
+      try {
+        const payload = JSON.parse(document.getElementById("mockInput").value);
+        payload._use_mock = document.getElementById("useMock").checked;
+        lastUserQuery = payload.user_query || "";
+        const res = await fetch(API_BASE + "/test/1_nodeQueryRewrite", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        box.textContent = JSON.stringify(data, null, 2);
+
+        const out = data.output || {};
+        if (out.query_items && out.query_items.length) {
+          lastAiItems = out.query_items;
+          renderEditableRows(lastAiItems);
+          document.getElementById("reviewArea").style.display = "block";
+        }
+      } catch (err) {
+        box.textContent = "Lỗi: " + err.message;
+      }
+    });
+
+    async function sendReview(action) {
+      const box = document.getElementById("result");
+      const body = {
+        action,
+        ai_items: lastAiItems,
+        items: readRows(),
+        user_note: document.getElementById("userNote").value
+      };
+      const res = await fetch(API_BASE + "/test/1_nodeQueryRewrite/review", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      box.textContent = JSON.stringify(data, null, 2);
+      if (action === "cancel") {
+        document.getElementById("reviewArea").style.display = "none";
+        document.getElementById("mockInput").value = JSON.stringify({ user_query: lastUserQuery }, null, 2);
+      }
+    }
+
+    document.getElementById("btnOk").addEventListener("click", () => sendReview("confirm"));
+    document.getElementById("btnCancel").addEventListener("click", () => sendReview("cancel"));
+  </script>
+</body>
+</html>

@@ -2,14 +2,39 @@ node_name: 1_nodeQueryRewrite
 node_type: llm
 enabled: true
 
+# Model chính: OpenRouter (deepseek/deepseek-v4.1-flash-1214)
 model:
-  model_name: gpt-4o-mini
-  api_address: https://api.openai.com/v1
-  api_key_env: OPENAI_API_KEY          # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
-  temperature: 0.1
-  max_tokens: 1024
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0                     # 0.0 để trích xuất đầy đủ, xác định, không lệch dữ kiện gốc
+  max_tokens: 2048                     # Đủ biên cho ~12-15 câu hỏi tiếng Việt đầy đủ ngữ cảnh
+  max_tokens_retry_cap: 4096           # Tự nâng tối đa 4096 nếu finish_reason == "length"
+  top_p: 1.0
+  timeout_sec: 15                      # Tối đa 15 giây chưa phản hồi sẽ kích hoạt fallback
+  max_retries: 0                       # Bắt buộc 0 để timeout không bị cộng dồn vượt quá 15 giây
+  response_format: json_mode
+
+# Model dự phòng: DeepSeek Platform (chuẩn hóa từ "deepseak-chat" -> "deepseek-chat")
+fallback_model:
+  enabled: true
+  trigger_on: timeout_only             # CHỈ fallback khi primary quá timeout_sec chưa phản hồi
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 2048
+  max_tokens_retry_cap: 4096
   top_p: 1.0
   timeout_sec: 30
-  max_retries: 2
+  max_retries: 1
+  response_format: json_mode
 
-response_format: json
+# Giới hạn bảo vệ đầu vào / đầu ra theo đặc tả Node 1
+limits:
+  max_user_query_chars: 4000
+  max_list_items: 15
+  max_item_chars: 500
+  max_user_note_chars: 1000
