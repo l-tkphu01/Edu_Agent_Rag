@@ -87,9 +87,10 @@ class QueryRewriteNodeTester(BaseNodeTester):
             }
 
         res = self.run_test(custom_input={"user_query": "Tình huống dài 8 ý."}, llm_runner=mock_runner)
+        max_items = int(self.load_target_node().load_config()["limits"]["max_list_items"])
         assert seen == [2048, 4096]
         assert res["output"]["node1_meta"]["status"] == "ok"
-        assert len(res["output"]["query_items"]) == 8
+        assert len(res["output"]["query_items"]) == min(8, max_items)
         return res
 
     def run_tc04_timeout_fallback(self) -> dict[str, Any]:
@@ -213,6 +214,7 @@ class QueryRewriteNodeTester(BaseNodeTester):
         assert cfg["model"]["temperature"] == 0.0
         assert cfg["model"]["max_tokens"] == 2048
         assert cfg["fallback_model"]["model_name"] == "deepseek-chat"
+        assert cfg["limits"]["max_list_items"] == 5
         assert "allowed_tags" not in cfg
         return {"status": "PASS", "output": cfg["model"]}
 

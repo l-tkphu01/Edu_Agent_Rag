@@ -1706,8 +1706,8 @@
         <div class="eyebrow">Bản vẽ kiến trúc &amp; luồng tương tác</div>
         <h1>Agentic RAG — Pháp lý &amp; Tra cứu sâu</h1>
         <p class="subtitle">
-          Bám sát thiết kế gốc 4 giai đoạn + 3 Agent chạy ngầm:
-          <strong>Hỏi → AI tách List (mỗi mục luôn giữ đủ ngữ cảnh gốc) → người dùng sửa trực tiếp từng dòng hoặc ghi chú thêm → OK / Hủy truy vấn.</strong>
+          Bám sát kiến trúc mới 4 giai đoạn + 3 Agent chạy ngầm:
+          <strong>Hỏi → AI tách List (đủ ngữ cảnh) → sửa/thêm/xóa trực tiếp → mỗi câu Qi chạy 1 flow độc lập tới Main LLM (cùng mẫu prompt) → ghép [Answer_1..N] → xem bằng Back / Next, đánh giá &amp; Tra cứu sâu Internet riêng từng câu.</strong>
         </p>
       </div>
       <div class="metrics" aria-label="Thông số kiến trúc">
@@ -1810,20 +1810,20 @@
 
                     <button class="node role-user-box is-updated has-ux" id="UI1" data-node="UI1">
                       <span class="ux-pin">1</span>
-                      <span class="badge-new">Sửa trực tiếp</span>
+                      <span class="badge-new">Tick chọn</span>
                       <div class="node-kicker">Ô xác nhận tối giản</div>
-                      <div class="node-title">List sửa trực tiếp + Thêm / Ghi chú</div>
-                      <div class="node-desc">Bấm thẳng vào từng dòng List để sửa luôn, hoặc gõ thêm ghi chú ngắn gọn</div>
+                      <div class="node-title">List mờ + tick tròn (tối đa 5)</div>
+                      <div class="node-desc">Tick để chọn (bỏ tick = xóa), sửa thẳng từng dòng hoặc bấm + Thêm yêu cầu</div>
                       <div class="node-pills">
-                        <span class="mini-pill" style="color: var(--role-retrieve)">OK</span>
+                        <span class="mini-pill" style="color: var(--role-retrieve)">Xác nhận &amp; Tra cứu</span>
                         <span class="mini-pill" style="color: var(--role-cancel)">Hủy truy vấn</span>
                       </div>
                     </button>
 
                     <button class="node role-decision" id="D2" data-node="D2">
-                      <div class="node-kicker">Khi bấm OK</div>
-                      <div class="node-title">Có ghi chú mới?</div>
-                      <div class="node-desc">Kiểm tra người dùng có nhập thêm ghi chú không</div>
+                      <div class="node-kicker">Lọc Python (0 LLM)</div>
+                      <div class="node-title">Lọc dòng đã tick &amp; khác rỗng</div>
+                      <div class="node-desc">Bỏ dòng trống, giữ tối đa max_list_items (5) rồi đi thẳng tới Retrieve</div>
                     </button>
                   </div>
 
@@ -1831,108 +1831,108 @@
                     <div aria-hidden="true"></div>
                     <button class="node role-agent" id="LIST_READY" data-node="LIST_READY">
                       <div class="node-kicker">Trạng thái khóa</div>
-                      <div class="node-title">List yêu cầu chính thức</div>
-                      <div class="node-desc">Danh sách chuẩn dùng cho Retrieve nội bộ &amp; tái sử dụng khi Tra cứu sâu Internet</div>
+                      <div class="node-title">List nhiệm vụ chính thức [Q1..Q5]</div>
+                      <div class="node-desc">Mỗi Qi mở 1 flow riêng (Send fan-out) → Main LLM riêng &amp; tìm sâu riêng khi cần</div>
                     </button>
-                    <button class="node role-agent has-ux" id="AG2" data-node="AG2">
+                    <button class="node role-agent has-ux" id="AG2" data-node="AG2" style="opacity:0.45; border-style:dashed;">
                       <span class="ux-pin">3</span>
-                      <div class="node-kicker">Agentic Rewrite lần 2</div>
-                      <div class="node-title">Query lại thành List (giữ đủ ngữ cảnh)</div>
-                      <div class="node-desc">Gộp ghi chú mới + giữ nguyên ngữ cảnh gốc rồi tìm luôn</div>
+                      <div class="node-kicker">Đã bỏ (không chạy)</div>
+                      <div class="node-title">Không viết lại ở Node 1 lần 2</div>
+                      <div class="node-desc">Yêu cầu người dùng thêm đi thẳng tới Retrieve (1 → 3 intent tại bước EXP)</div>
                     </button>
                   </div>
                 </div>
               </section>
 
               <!-- STAGE 2 -->
-              <section class="lane lane-p2" aria-label="Giai đoạn 2: Retrieve nội bộ">
-                <span class="lane-tag">02 · Retrieve nội bộ — Duyệt trình tự theo List</span>
+              <section class="lane lane-p2" aria-label="Giai đoạn 2: Flow độc lập theo từng câu hỏi Qi">
+                <span class="lane-tag">02 · Flow độc lập theo từng câu hỏi Qi (cùng mẫu prompt · không gộp chung)</span>
                 <div class="row-grid row-p2">
                   <button class="node role-retrieve has-ux" id="LOOP" data-node="LOOP">
                     <span class="ux-pin">4</span>
-                    <div class="node-kicker">Bước i / N</div>
-                    <div class="node-title">Lấy tuần tự từng câu hỏi trong List</div>
-                    <div class="node-desc">Duyệt theo đúng thứ tự từ Agent Node Rewrite</div>
+                    <div class="node-kicker">Fan-out Qi (i / N)</div>
+                    <div class="node-title">Mỗi câu Qi chạy 1 nhánh độc lập</div>
+                    <div class="node-desc">Tách riêng luồng xử lý cho từng mục trong Task List (Send fan-out)</div>
                   </button>
                   <button class="node role-retrieve" id="EXP" data-node="EXP">
-                    <div class="node-kicker">Mở rộng truy vấn</div>
-                    <div class="node-title">1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)</div>
-                    <div class="node-desc">Cả 3 biến thể đều giữ nguyên dữ kiện gốc</div>
+                    <div class="node-kicker">Mở rộng tại Retrieve</div>
+                    <div class="node-title">1 Query gốc + 3 intent khác (riêng Qi)</div>
+                    <div class="node-desc">Chỉ tại bước này mới viết lại thành 3 intent khác gần nghĩa</div>
                   </button>
                   <button class="node role-retrieve" id="EMB" data-node="EMB">
-                    <div class="node-kicker">Vector hóa</div>
-                    <div class="node-title">Embedding cả 4 Query</div>
-                    <div class="node-desc">Mã hóa thành vector ngữ nghĩa</div>
+                    <div class="node-kicker">Vector hóa riêng Qi</div>
+                    <div class="node-title">Embedding 4 Query của Qi</div>
+                    <div class="node-desc">Mã hóa thành vector ngữ nghĩa cho riêng nhánh Qi</div>
                   </button>
                   <button class="node role-retrieve" id="VEC" data-node="VEC">
-                    <div class="node-kicker">Khớp vector</div>
-                    <div class="node-title">So sánh Embedding Vector</div>
-                    <div class="node-desc">Trích các điều luật / tài liệu phù hợp nhất</div>
+                    <div class="node-kicker">Hybrid Search riêng Qi</div>
+                    <div class="node-title">Cosine Similarity + BM25 (riêng Qi)</div>
+                    <div class="node-desc">Trích đúng điều luật phù hợp cho riêng câu Qi</div>
                   </button>
                   <button class="node role-decision" id="NEXT" data-node="NEXT">
-                    <div class="node-kicker">Kiểm tra vòng</div>
-                    <div class="node-title">Còn mục trong List?</div>
-                    <div class="node-desc">Còn thì duyệt mục kế tiếp</div>
+                    <div class="node-kicker">Đồng bộ nhánh</div>
+                    <div class="node-title">Đủ kết quả mọi Qi?</div>
+                    <div class="node-desc">Còn Qi → chạy tiếp · Đủ N nhánh → chuyển ghép</div>
                   </button>
                 </div>
               </section>
 
               <!-- STAGE 3 -->
-              <section class="lane lane-p3" aria-label="Giai đoạn 3: Model chính và Phản hồi">
-                <span class="lane-tag">03 · Model chính &amp; Phản hồi người dùng</span>
+              <section class="lane lane-p3" aria-label="Giai đoạn 3: Main LLM riêng, Ghép kết quả và Back/Next">
+                <span class="lane-tag">03 · Main LLM riêng từng Qi · Ghép [Answer_1..N] · UI Back / Next</span>
                 <div class="row-grid row-p3">
                   <button class="node role-agent" id="MAIN" data-node="MAIN">
-                    <div class="node-kicker">Main Agent</div>
-                    <div class="node-title">Model chính tổng hợp</div>
-                    <div class="node-desc">Đọc kết quả vector + bộ nhớ luật trong phiên</div>
+                    <div class="node-kicker">Main LLM / Qi</div>
+                    <div class="node-title">LLM riêng từng Qi → Ghép kết quả</div>
+                    <div class="node-desc">Chạy Main LLM riêng cho từng Qi (cùng mẫu prompt), rồi ghép mảng [Answer_1..N]</div>
                   </button>
                   <button class="node role-user" id="ANS" data-node="ANS">
-                    <div class="node-kicker">Đầu ra</div>
-                    <div class="node-title">Trả lời người dùng</div>
-                    <div class="node-desc">Câu trả lời hoàn chỉnh cho lượt hỏi</div>
+                    <div class="node-kicker">Parse ra UI</div>
+                    <div class="node-title">Carousel Back / Next từng câu Qi</div>
+                    <div class="node-desc">Xem riêng từng cặp Qi → Answer_i kèm trích dẫn nguồn_i</div>
                   </button>
                   <button class="node role-user-box has-ux" id="FB" data-node="FB">
                     <span class="ux-pin">5</span>
-                    <div class="node-kicker">Ô kiểm chứng</div>
-                    <div class="node-title">“Thông tin này có đúng với bạn không?”</div>
-                    <div class="node-desc">Kèm gợi ý dùng chức năng <strong>Tra cứu sâu Internet</strong></div>
+                    <div class="node-kicker">Đánh giá riêng Qi</div>
+                    <div class="node-title">“Thông tin câu Qi có đúng với bạn?”</div>
+                    <div class="node-desc">Nút đánh giá &amp; <strong>Tra cứu sâu Internet</strong> tách biệt cho từng câu Qi</div>
                   </button>
                   <button class="node role-decision" id="D3" data-node="D3">
-                    <div class="node-kicker">Phản hồi</div>
-                    <div class="node-title">Lựa chọn người dùng</div>
-                    <div class="node-desc">Hài lòng hay tìm sâu thêm?</div>
+                    <div class="node-kicker">Lựa chọn câu Qi</div>
+                    <div class="node-title">Xử lý riêng cho Qi</div>
+                    <div class="node-desc">Đạt → chốt Qi · Chưa biết → tìm sâu riêng Qi</div>
                   </button>
                   <button class="node role-user" id="DONE" data-node="DONE">
                     <div class="node-kicker">Hoàn tất</div>
-                    <div class="node-title">Kết thúc lượt hỏi</div>
-                    <div class="node-desc">Sẵn sàng cho câu hỏi kế tiếp</div>
+                    <div class="node-title">Hoàn tất câu Qi</div>
+                    <div class="node-desc">Không làm ảnh hưởng kết quả các câu Q khác</div>
                   </button>
                 </div>
               </section>
 
               <!-- STAGE 4 -->
-              <section class="lane lane-p4" aria-label="Giai đoạn 4: Tra cứu sâu Internet">
-                <span class="lane-tag">04 · Chức năng Tra cứu sâu Internet (Agentic Search)</span>
+              <section class="lane lane-p4" aria-label="Giai đoạn 4: Tra cứu sâu Internet riêng từng câu Qi">
+                <span class="lane-tag">04 · Tra cứu sâu Internet RIÊNG cho từng câu Qi (Agentic Search)</span>
                 <div class="row-grid row-p4">
                   <button class="node role-internet" id="REUSE" data-node="REUSE">
-                    <div class="node-kicker">Tái sử dụng</div>
-                    <div class="node-title">Query bằng List cũ của Agent tìm</div>
-                    <div class="node-desc">Không cần phân rã lại từ đầu</div>
+                    <div class="node-kicker">Chọn riêng Qi</div>
+                    <div class="node-title">Chỉ lấy riêng câu Qi cần tìm sâu</div>
+                    <div class="node-desc">Giữ nguyên các câu Q khác đã trả lời đạt</div>
                   </button>
                   <button class="node role-internet" id="ASEARCH" data-node="ASEARCH">
                     <div class="node-kicker">Internet Retrieve</div>
-                    <div class="node-title">Retrieve bằng Agentic Search</div>
-                    <div class="node-desc">Tìm kiếm nguồn mở trên web</div>
+                    <div class="node-title">Agentic Search (riêng Qi)</div>
+                    <div class="node-desc">Tìm nguồn web mở riêng cho câu Qi đó</div>
                   </button>
                   <button class="node role-internet" id="IEMB" data-node="IEMB">
                     <div class="node-kicker">Vector hóa web</div>
-                    <div class="node-title">Luồng tìm kiếm Embedding</div>
-                    <div class="node-desc">So khớp độ liên quan ngữ nghĩa</div>
+                    <div class="node-title">Embedding &amp; khớp nghĩa (riêng Qi)</div>
+                    <div class="node-desc">Lọc đoạn liên quan nhất với riêng Qi</div>
                   </button>
                   <button class="node role-internet" id="ICOMP" data-node="ICOMP">
                     <div class="node-kicker">Tối ưu context</div>
-                    <div class="node-title">Nén / Convert ngữ cảnh</div>
-                    <div class="node-desc">Cô đọng nội dung &amp; đánh dấu đã xong</div>
+                    <div class="node-title">Nén ngữ cảnh → cập nhật Answer_i</div>
+                    <div class="node-desc">Đưa về đúng nhánh Main LLM của câu Qi</div>
                   </button>
                 </div>
               </section>
@@ -2066,8 +2066,8 @@
           Mỗi câu trong List 1, List 2, List 3 <em>và cả 3 biến thể ở EXP</em> đều phải gắn lại khung ngữ cảnh chung — cấm viết cụt kiểu “bồi thường không?”.
         </div>
         <div class="rule-step">
-          <strong>3. Truyền kèm câu hỏi gốc tới Model chính</strong>
-          Ở bước trả lời cuối (<code>MAIN</code>), luôn gửi kèm <code>User Query</code> gốc cùng các đoạn luật tìm được để đối chiếu tránh lệch ý ban đầu.
+          <strong>3. Cô lập từng nhiệm vụ Qi tới Main LLM</strong>
+          Thay vì gom tất cả câu hỏi vào 1 lần gọi <code>MAIN</code>, mỗi <code>Qi</code> chạy <strong>1 flow độc lập với cùng mẫu prompt</strong> rồi mới ghép mảng <code>[Answer_1..N]</code> — tránh trộn lẫn ngữ cảnh và cho phép đánh giá / tìm sâu riêng từng câu.
         </div>
       </div>
     </div>
@@ -2075,9 +2075,9 @@
 
   <footer class="footnote">
     <div class="footnote-box">
-      <strong>Ghi chú tính chính xác 100%:</strong>
-      (1) Bước <em>Nén / Convert ngữ cảnh</em> đặt ở nhánh Tra cứu sâu Internet đúng theo mô tả gốc (có thể bổ sung ngầm tương tự cho nhánh nội bộ nếu cần tránh tràn context — người dùng không cần thấy bước này).
-      (2) Mũi tên nét đứt từ <em>Nén / Convert ngữ cảnh</em> quay về <em>Model chính</em> nối tiếp dấu <code>...</code> cuối mô tả của bạn để khép kín vòng lặp trả lời.
+      <strong>Ghi chú kiến trúc mới (Per-Task Fan-Out):</strong>
+      (1) Trong LangGraph, bước sau Node 1 dùng <code>Send()</code> fan-out mỗi câu hỏi <code>Qi</code> vào 1 subgraph độc lập (cùng mẫu prompt) rồi dùng reducer gom <code>[Answer_1, ..., Answer_n]</code> theo đúng thứ tự.
+      (2) Trên giao diện React, người dùng dùng nút <strong>Back / Next</strong> để duyệt từng cặp <code>Qi → Answer_i</code>, bấm <em>✓ Đúng rồi</em> hoặc <em>Tra cứu sâu Internet</em> riêng cho từng câu mà không làm chạy lại các câu khác.
     </div>
   </footer>
 
@@ -2159,13 +2159,13 @@
         ux: null
       },
       UI1: {
-        role: "Cổng xác nhận (Sửa trực tiếp)",
-        title: "List sửa trực tiếp + Thêm / Ghi chú",
-        spec: "Hiển thị List các câu hỏi đủ ngữ cảnh để người dùng bấm thẳng vào từng dòng (List 1, 2, 3) sửa luôn ngay tại chỗ, thêm/xóa mục, hoặc gõ thêm ghi chú ngắn gọn. Có 2 nút rõ ràng: OK và Hủy truy vấn.",
-        io: "OK → Kiểm tra có ghi chú mới không (D2) · Hủy truy vấn → Dừng an toàn (CANCEL).",
+        role: "Cổng xác nhận (Tick chọn)",
+        title: "List mờ + tick tròn (tối đa 5)",
+        spec: "Mặc định mọi dòng (và dòng + Thêm yêu cầu) đều mờ chưa chọn. Tick tròn để đưa vào tra cứu (bỏ tick = xóa), không cho tick dòng trống, không còn hàng ghi chú phụ. Nút Xác nhận & Tra cứu mờ/khóa khi chưa tick dòng nào.",
+        io: "Xác nhận → Lọc Python (D2) → đi thẳng LIST_READY · Hủy truy vấn → CANCEL.",
         ux: {
           num: 1,
-          text: "Người dùng bấm thẳng vào từng dòng để nhập sửa ngay lập tức, không cần qua hộp thoại phụ hay tích checkbox."
+          text: "Tick = tìm, bỏ tick = bỏ qua; dòng để trống không được tính là query và không bao giờ gửi xuống Retrieve."
         }
       },
       CANCEL: {
@@ -2179,130 +2179,130 @@
         }
       },
       D2: {
-        role: "Kiểm tra sau khi bấm OK",
-        title: "Có ghi chú mới?",
-        spec: "Sau khi người dùng bấm OK: nếu không nhập ghi chú mới → chạy tìm kiếm với List hiện tại (đã gồm mọi sửa trực tiếp của người dùng). Nếu có ghi chú mới → chuyển Agentic viết lại List.",
-        io: "Không thêm → LIST_READY · Có ghi chú mới → AG2.",
+        role: "Lọc Python (0 LLM call)",
+        title: "Lọc dòng đã tick & khác rỗng",
+        spec: "Sau khi người dùng bấm Xác nhận & Tra cứu: chỉ lọc các dòng đã tick, có nội dung khác rỗng và cắt theo limits.max_list_items (mặc định 5) rồi chạy thẳng tới Retrieve — KHÔNG gọi lại Node 1.",
+        io: "Đi thẳng → LIST_READY (Fan-out Retrieve).",
         ux: null
       },
       AG2: {
-        role: "Agentic Rewrite lần 2",
-        title: "Query lại thành List (giữ đủ ngữ cảnh)",
-        spec: "Gộp ghi chú mới vào List người dùng đã sửa và bắt buộc giữ nguyên ngữ cảnh gốc trong mọi mục mới/cập nhật, rồi tiến hành Retrieve luôn.",
-        io: "Nhận ← D2 · Xuất → List yêu cầu chính thức (LIST_READY).",
+        role: "Đã bỏ (không chạy)",
+        title: "Không viết lại ở Node 1 lần 2",
+        spec: "Đã loại bỏ bước Agentic Rewrite lần 2 để giảm độ trễ và chi phí token. Các yêu cầu người dùng tự thêm đi thẳng tới Retrieve, nơi bước EXP mới mở rộng 1 câu → 3 intent khác.",
+        io: "Không sử dụng trong luồng chạy thật.",
         ux: {
           num: 3,
-          text: "Cập nhật xong (vẫn giữ đủ ngữ cảnh gốc) thì chạy tìm kiếm luôn, không hỏi xác nhận lặp lại nhiều vòng."
+          text: "Không gọi lại Node 1 lần 2: thêm xong → Xác nhận là chạy thẳng sang Retrieve."
         }
       },
       LIST_READY: {
         role: "Danh sách chính thức",
-        title: "List yêu cầu từ Agent Node Rewrite",
-        spec: "Danh sách dùng chung cho cả 2 luồng tìm kiếm: (1) Retrieve nội bộ duyệt tuần tự và (2) tái sử dụng làm “List cũ của Agent tìm” khi người dùng chọn Tra cứu sâu Internet.",
-        io: "Xuất → Retrieve nội bộ (LOOP) & Tái sử dụng nét đứt → REUSE.",
+        title: "List nhiệm vụ chính thức [Q1..Qn]",
+        spec: "Danh sách dùng để fan-out độc lập: mỗi mục Qi mở 1 flow riêng (cùng mẫu prompt) chạy tới Main LLM riêng, đồng thời lưu riêng để nếu câu Qi nào chưa đạt thì chỉ chạy lại Tra cứu sâu Internet cho đúng câu đó.",
+        io: "Xuất → Fan-out nhánh Qi (LOOP) & Tái sử dụng nét đứt riêng Qi → REUSE.",
         ux: null
       },
       LOOP: {
-        role: "Vòng lặp tuần tự",
-        title: "Lấy tuần tự từng câu hỏi trong List",
-        spec: "Việc Retrieve được duyệt trình tự từng mục một theo đúng danh sách mà Agent Node Rewrite tạo ra.",
-        io: "Lặp qua mục i = 1..N → Tạo 1+3 query (EXP).",
+        role: "Fan-out theo từng câu Qi",
+        title: "Mỗi câu Qi chạy 1 nhánh độc lập",
+        spec: "Thay vì duyệt gom chung rồi mới gọi 1 Main Agent, mỗi mục Qi trong Task List mở 1 subgraph riêng biệt (chuẩn LangGraph Send() fan-out) với cùng mẫu prompt để tăng độ chính xác.",
+        io: "Mỗi nhánh Qi = 1..N → Mở rộng riêng Qi (EXP).",
         ux: {
           num: 4,
-          text: "Chỉ cần hiện 1 dòng tiến độ ngắn gọn kiểu “Đang tìm mục 1/3…” để người dùng yên tâm hệ thống đang chạy."
+          text: "Hiện tiến độ gọn theo từng câu như “Đang xử lý câu 1/3…” (kèm nút Tạm dừng ngắt ngay)."
         }
       },
       EXP: {
-        role: "Query Expansion",
-        title: "1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)",
-        spec: "Với mỗi câu hỏi trong List, giữ 1 Query gốc và sinh thêm 3 Query viết lại gần nghĩa — cả 3 biến thể đều giữ nguyên toàn bộ dữ kiện ngữ cảnh gốc (HĐLĐ 12 tháng, đã làm 8 tháng, nghỉ trước hạn…).",
-        io: "Xuất 4 query → Embedding (EMB).",
+        role: "Query Expansion (riêng Qi)",
+        title: "1 Query gốc + 3 Query gần nghĩa (riêng Qi)",
+        spec: "Chỉ phục vụ riêng nhiệm vụ Qi: giữ 1 Query gốc và sinh 3 biến thể gần nghĩa cùng đầy đủ dữ kiện của Qi.",
+        io: "Xuất 4 query của Qi → Embedding riêng Qi (EMB).",
         ux: null
       },
       EMB: {
-        role: "Vector hóa",
-        title: "Embedding cả 4 Query",
-        spec: "Mã hóa cả Query gốc lẫn 3 Query viết lại thành vector để tăng độ bao phủ khi tìm điều luật liên quan.",
-        io: "Xuất 4 vector → So sánh Embedding Vector (VEC).",
+        role: "Vector hóa (riêng Qi)",
+        title: "Embedding 4 Query của Qi",
+        spec: "Mã hóa cả Query gốc lẫn 3 biến thể thành vector để tăng độ bao phủ tìm điều luật cho riêng câu Qi.",
+        io: "Xuất 4 vector của Qi → Cosine + BM25 (VEC).",
         ux: null
       },
       VEC: {
-        role: "Retrieval",
-        title: "So sánh Embedding Vector",
-        spec: "Đối chiếu vector với kho tri thức/luật nội bộ để lấy đoạn văn liên quan. Đồng thời cập nhật Cache luật đã dùng và List việc đã xong.",
-        io: "Xuất → NEXT · BG_CACHE (lưu luật) · BG_DONE (đánh dấu mục xong).",
+        role: "Hybrid Retrieval (riêng Qi)",
+        title: "Cosine Similarity + BM25 (riêng Qi)",
+        spec: "Đối chiếu song song ngữ nghĩa (Cosine) và từ khóa (BM25) — không dùng tag/router — để lấy đúng điều luật cho riêng câu Qi.",
+        io: "Xuất → NEXT · BG_CACHE (lưu luật) · BG_DONE (đánh dấu Qi xong).",
         ux: null
       },
       NEXT: {
-        role: "Kiểm tra kết thúc vòng",
-        title: "Còn mục trong List?",
-        spec: "Nếu còn mục chưa duyệt → quay lại LOOP xử lý mục tiếp theo. Nếu đã duyệt hết → chuyển toàn bộ kết quả cho Model chính.",
-        io: "Còn → LOOP · Hết List → MAIN.",
+        role: "Đồng bộ các nhánh Qi",
+        title: "Đủ kết quả mọi Qi?",
+        spec: "Chờ đủ các nhánh độc lập hoàn tất. Khi đủ N kết quả → ghép thành mảng [Answer_1, ..., Answer_n] theo đúng thứ tự List để hiển thị.",
+        io: "Còn nhánh → LOOP · Đủ N nhánh → MAIN.",
         ux: null
       },
       MAIN: {
-        role: "Model chính (Main Agent)",
-        title: "Tổng hợp câu trả lời",
-        spec: "Nhận toàn bộ kết quả từ Retrieve nội bộ, kết hợp bộ nhớ luật đã dùng trong phiên (BG_CACHE) — và nhận ngữ cảnh bổ sung nếu chạy Tra cứu sâu Internet.",
-        io: "Xuất → Trả lời người dùng (ANS).",
+        role: "Main LLM riêng từng Qi + Ghép kết quả",
+        title: "LLM riêng từng Qi → Ghép [Answer_1..N]",
+        spec: "Mỗi nhiệm vụ Qi gọi Main LLM độc lập với cùng mẫu prompt và chỉ đọc tài liệu của riêng Qi (không trộn ngữ cảnh giữa các câu). Cuối cùng gom [Answer_1..N] kèm nguồn_i.",
+        io: "Xuất → Carousel Back / Next (ANS).",
         ux: null
       },
       ANS: {
-        role: "Đầu ra chính",
-        title: "Trả lời người dùng",
-        spec: "Hiển thị câu trả lời cho người dùng và đồng thời lưu vào Lịch sử chat (BG_HIST).",
-        io: "Xuất → Ô phản hồi (FB) & Lưu lịch sử chat (BG_HIST).",
+        role: "Đầu ra chính (React UI)",
+        title: "Carousel Back / Next từng câu Qi",
+        spec: "Parse từng cặp Qi → Answer_i ra giao diện kèm nút Back (<) / Next (>), dấu chấm tiến độ, icon Notebook SVG và khung Trích dẫn đoạn gốc luật kéo giãn tối đa 50%.",
+        io: "Xuất → Đánh giá riêng Qi (FB) & Lưu lịch sử chat (BG_HIST).",
         ux: null
       },
       FB: {
-        role: "Ô kiểm chứng sau trả lời",
-        title: "“Thông tin này có đúng với bạn không?”",
-        spec: "Sau khi Main Agent trả lời, hiển thị ô hỏi độ chính xác kèm gợi ý sử dụng chức năng Tra cứu sâu Internet.",
-        io: "Xuất → Lựa chọn người dùng (D3).",
+        role: "Ô kiểm chứng riêng từng Qi",
+        title: "“Thông tin câu Qi có đúng với bạn?”",
+        spec: "Đánh giá và kích hoạt Tra cứu sâu Internet hoàn toàn độc lập cho từng câu Qi — không ảnh hưởng tới các câu khác.",
+        io: "Xuất → Lựa chọn cho câu Qi (D3).",
         ux: {
           num: 5,
-          text: "Gói gọn thành 3 nút bấm 1 chạm: [✓ Đúng rồi] · [✎ Sửa yêu cầu] · [Tra cứu sâu Internet]."
+          text: "Gói gọn 2 nút riêng trên từng câu Qi: [✓ Đúng rồi] · [Tra cứu sâu Internet] (đã bỏ nút ✎ Sửa yêu cầu thừa)."
         }
       },
       D3: {
-        role: "Rẽ nhánh hậu kiểm",
-        title: "Lựa chọn người dùng",
-        spec: "Đúng/đủ thông tin → kết thúc lượt hỏi. Chọn Tra cứu sâu Internet → kích hoạt luồng Agentic Search bên dưới.",
-        io: "Đúng → DONE · Tra cứu sâu → REUSE.",
+        role: "Rẽ nhánh hậu kiểm riêng Qi",
+        title: "Lựa chọn cho câu Qi",
+        spec: "Đúng/đủ thông tin → hoàn tất riêng câu Qi. Chưa biết/chưa đủ → kích hoạt Tra cứu sâu Internet chỉ riêng câu Qi đó.",
+        io: "Đúng → DONE · Tìm sâu riêng Qi → REUSE.",
         ux: null
       },
       DONE: {
-        role: "Kết thúc",
-        title: "Kết thúc lượt hỏi",
-        spec: "Hoàn tất lượt truy vấn hiện tại, giữ nguyên bộ nhớ phiên và lịch sử để tiếp nối ở câu hỏi sau.",
-        io: "Sẵn sàng cho User Query mới.",
+        role: "Kết thúc riêng Qi",
+        title: "Hoàn tất câu Qi",
+        spec: "Chốt trạng thái đạt cho câu Qi (dấu chấm chuyển xanh), giữ nguyên các câu Q khác để người dùng duyệt bằng Back / Next.",
+        io: "Sẵn sàng chuyển câu kế tiếp hoặc User Query mới.",
         ux: null
       },
       REUSE: {
-        role: "Nhánh Internet · Bước 1",
-        title: "Query bằng List cũ của Agent tìm",
-        spec: "Tái sử dụng lại danh sách yêu cầu đã có từ Agent Node Rewrite để không phải phân rã lại câu hỏi.",
+        role: "Nhánh Internet · Chỉ lấy Qi",
+        title: "Chỉ lấy riêng câu Qi cần tìm sâu",
+        spec: "Tái sử dụng đúng câu Qi đã khóa từ Agent Node Rewrite — không chạy lại các câu Q khác đã đạt.",
         io: "Nhận ← D3 & LIST_READY (nét đứt) · Xuất → ASEARCH.",
         ux: null
       },
       ASEARCH: {
         role: "Nhánh Internet · Bước 2",
-        title: "Retrieve bằng Agentic Search",
-        spec: "Thực hiện tìm kiếm sâu trên Internet theo từng mục của List cũ.",
-        io: "Xuất → Luồng tìm kiếm Embedding (IEMB).",
+        title: "Agentic Search (riêng Qi)",
+        spec: "Tìm kiếm sâu trên Internet chỉ dành cho câu Qi được người dùng bấm Tra cứu sâu.",
+        io: "Xuất → Embedding & khớp nghĩa (IEMB).",
         ux: null
       },
       IEMB: {
         role: "Nhánh Internet · Bước 3",
-        title: "Luồng tìm kiếm Embedding",
-        spec: "Vector hóa và so khớp ngữ nghĩa trên các nội dung thu thập từ Internet để lọc đúng phần liên quan.",
-        io: "Xuất → Nén / Convert ngữ cảnh (ICOMP).",
+        title: "Embedding & khớp nghĩa (riêng Qi)",
+        spec: "Vector hóa và lọc các đoạn liên quan nhất với riêng câu Qi từ kết quả web.",
+        io: "Xuất → Nén ngữ cảnh (ICOMP).",
         ux: null
       },
       ICOMP: {
         role: "Nhánh Internet · Bước 4",
-        title: "Nén / Convert ngữ cảnh",
-        spec: "Nén và chuẩn hóa ngữ cảnh thu được, ghi nhận vào List các việc đã thực hiện xong (BG_DONE). Đưa ngữ cảnh bổ sung quay lại Model chính để hoàn thiện câu trả lời.",
+        title: "Nén ngữ cảnh → cập nhật Answer_i",
+        spec: "Cô đọng ngữ cảnh web, đánh dấu hoàn tất (BG_DONE), rồi đưa riêng về nhánh Main LLM của Qi để cập nhật đúng Answer_i.",
         io: "Xuất nét đứt → BG_DONE & MAIN.",
         ux: null
       },
@@ -2335,33 +2335,33 @@
     const UX_ITEMS = [
       {
         num: 1, node: "UI1", priority: "high", pLabel: "Ưu tiên cao",
-        title: "Cho sửa trực tiếp từng dòng List (List 1, 2, 3) + OK / Hủy",
-        old: "List chỉ để đọc; muốn sửa 1 ý nhỏ cũng phải gõ lại ghi chú dài dòng hoặc không sửa trực tiếp được.",
-        next: "Bấm thẳng vào từng dòng List để sửa ngay tại chỗ, có nút + Thêm mục / × Xóa dòng, kèm 2 nút OK và Hủy truy vấn."
+        title: "List mờ + tick tròn chọn (tối đa 5, bỏ tick = xóa)",
+        old: "List có cả nút xóa riêng và ô ghi chú bổ sung trùng với nút + Thêm yêu cầu.",
+        next: "Mọi dòng mặc định mờ chưa tick; tick để chọn (dòng trống không được tick), tối đa max_list_items = 5, bỏ nút xóa và ô ghi chú."
       },
       {
         num: 2, node: "AG1", priority: "high", pLabel: "Ưu tiên cao",
         title: "Ép AI giữ đủ ngữ cảnh gốc trong từng mục List",
-        old: "Tách cụt kiểu “bồi thường không?”, “thủ tục gì?” làm mất ngữ cảnh HĐLĐ 12 tháng, đã làm 8 tháng → tìm sai luật.",
-        next: "Khóa khung ngữ cảnh chung ngầm phía sau rồi gắn vào mọi mục List (và cả 3 biến thể ở EXP) để query nào cũng tự đứng độc lập."
+        old: "Tách cụt kiểu “bồi thường không?”, “thủ tục gì?” làm mất ngữ cảnh gốc → tìm sai luật.",
+        next: "Khóa khung ngữ cảnh chung ngầm phía sau rồi gắn lại đúng dữ kiện liên quan vào từng câu trong List."
       },
       {
-        num: 3, node: "AG2", priority: "high", pLabel: "Ưu tiên cao",
-        title: "Gộp ghi chú mới (giữ ngữ cảnh) xong chạy luôn",
-        old: "Nếu mỗi lần ghi chú lại hỏi xác nhận nữa thì thao tác bị lặp dài dòng.",
-        next: "Agent gộp ghi chú mới vào List đã sửa (vẫn giữ ngữ cảnh gốc) rồi tiến hành tìm kiếm luôn."
+        num: 3, node: "AG2", priority: "high", pLabel: "Đã đơn giản hóa",
+        title: "Bỏ viết lại lần 2 ở Node 1 → chạy thẳng Retrieve",
+        old: "Người dùng thêm yêu cầu phải gọi lại Node 1 thêm 1 vòng tốn thời gian và token.",
+        next: "Chạy thẳng tới Retrieve; tại bước EXP (4_nodeQueryExpand) mới mở rộng 1 câu → 3 intent khác gần nghĩa."
       },
       {
         num: 4, node: "LOOP", priority: "high", pLabel: "Ưu tiên cao",
-        title: "Báo tiến độ bằng 1 dòng ngắn gọn",
-        old: "Duyệt tuần tự nhiều mục mà im lặng thì tưởng bị treo; hiện chi tiết kỹ thuật lại rối mắt.",
-        next: "Chỉ hiện 1 dòng dễ hiểu như “Đang tìm mục 1/3…”."
+        title: "Tách flow riêng từng câu Qi + nút Tạm dừng",
+        old: "Duyệt gom chung mọi câu rồi gọi 1 Main Agent dễ lẫn ngữ cảnh và khó tìm sâu lại đúng 1 câu.",
+        next: "Mỗi câu Qi chạy 1 nhánh độc lập (cùng mẫu prompt) tới Main LLM riêng; hiện tiến độ gọn và có nút Tạm dừng ngắt ngay."
       },
       {
         num: 5, node: "FB", priority: "high", pLabel: "Ưu tiên cao",
-        title: "3 nút gọn 1 chạm sau câu trả lời",
-        old: "Hỏi chung chung dễ khó chọn bước tiếp theo.",
-        next: "Hiện 3 nút bấm 1 chạm: [✓ Đúng rồi] · [✎ Sửa yêu cầu] · [Tra cứu sâu Internet]."
+        title: "2 nút đánh giá riêng theo từng câu Qi (Back / Next)",
+        old: "Đánh giá chung cả lượt hỏi; nếu chỉ 1 câu sai thì phải tìm lại toàn bộ.",
+        next: "Duyệt từng cặp Qi → Answer_i bằng Back / Next, bấm [✓ Đúng rồi] hoặc [Tra cứu sâu Internet] riêng cho từng câu."
       },
       {
         num: 6, node: "BG_CACHE", priority: "med", pLabel: "Nên bổ sung",
@@ -2386,44 +2386,42 @@
       { from: "D1", to: "LIST_READY", fromSide: "r", toSide: "b", route: "p1-right-bypass", label: "Chắc chắn", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
 
       { from: "UI1", to: "CANCEL", fromSide: "l", toSide: "r", label: "Hủy truy vấn", color: "#b91c1c", group: "main", labelClass: "is-cancel" },
-      { from: "UI1", to: "D2", fromSide: "r", toSide: "l", label: "Bấm OK", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+      { from: "UI1", to: "D2", fromSide: "r", toSide: "l", label: "Xác nhận", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
 
-      { from: "D2", to: "LIST_READY", fromSide: "b", toSide: "t", label: "Không thêm", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "elbow-down-left" },
-      { from: "D2", to: "AG2", fromSide: "b", toSide: "t", label: "Có ghi chú mới", color: "#1d4ed8", group: "main", route: "d2-to-ag2" },
-      { from: "AG2", to: "LIST_READY", fromSide: "l", toSide: "r", label: "List sửa đổi", color: "#1d4ed8", group: "main" },
+      { from: "D2", to: "LIST_READY", fromSide: "b", toSide: "t", label: "Đi thẳng Retrieve", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "elbow-down-left" },
 
       // Stage 1 -> Stage 2
-      { from: "LIST_READY", to: "LOOP", fromSide: "b", toSide: "t", label: "Tiến hành Retrieve", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "drop-left" },
+      { from: "LIST_READY", to: "LOOP", fromSide: "b", toSide: "t", label: "Fan-out Qi", color: "#0f766e", group: "main", labelClass: "is-retrieve", route: "drop-left" },
 
       // Stage 2
       { from: "LOOP", to: "EXP", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
       { from: "EXP", to: "EMB", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
       { from: "EMB", to: "VEC", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
       { from: "VEC", to: "NEXT", fromSide: "r", toSide: "l", color: "#0f766e", group: "main" },
-      { from: "NEXT", to: "LOOP", fromSide: "t", toSide: "t", route: "loop-top", label: "Còn mục → lặp tiếp", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+      { from: "NEXT", to: "LOOP", fromSide: "t", toSide: "t", route: "loop-top", label: "Còn Qi → chạy riêng", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
 
       // Stage 2 -> Stage 3
-      { from: "NEXT", to: "MAIN", fromSide: "b", toSide: "t", route: "stage2-to-3", label: "Hết List", color: "#1d4ed8", group: "main" },
+      { from: "NEXT", to: "MAIN", fromSide: "b", toSide: "t", route: "stage2-to-3", label: "Gom [Answer_1..N]", color: "#1d4ed8", group: "main" },
 
       // Stage 3
       { from: "MAIN", to: "ANS", fromSide: "r", toSide: "l", color: "#0369a1", group: "main" },
       { from: "ANS", to: "FB", fromSide: "r", toSide: "l", color: "#0369a1", group: "main" },
       { from: "FB", to: "D3", fromSide: "r", toSide: "l", color: "#d97706", group: "main" },
-      { from: "D3", to: "DONE", fromSide: "r", toSide: "l", label: "Đúng / Đủ", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
+      { from: "D3", to: "DONE", fromSide: "r", toSide: "l", label: "Đạt câu Qi", color: "#0f766e", group: "main", labelClass: "is-retrieve" },
 
       // Stage 3 -> Stage 4
-      { from: "D3", to: "REUSE", fromSide: "b", toSide: "t", route: "stage3-to-4", label: "Tra cứu sâu Internet", color: "#be123c", group: "main", labelClass: "is-internet" },
+      { from: "D3", to: "REUSE", fromSide: "b", toSide: "t", route: "stage3-to-4", label: "Tìm sâu riêng Qi", color: "#be123c", group: "main", labelClass: "is-internet" },
 
-      // Reuse List old (dashed)
-      { from: "LIST_READY", to: "REUSE", fromSide: "l", toSide: "l", route: "far-left-reuse", dashed: true, label: "Tái sử dụng List cũ", color: "#be123c", group: "reuse", labelClass: "is-internet" },
+      // Reuse single Qi (dashed)
+      { from: "LIST_READY", to: "REUSE", fromSide: "l", toSide: "l", route: "far-left-reuse", dashed: true, label: "Lấy riêng câu Qi", color: "#be123c", group: "reuse", labelClass: "is-internet" },
 
       // Stage 4
       { from: "REUSE", to: "ASEARCH", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
       { from: "ASEARCH", to: "IEMB", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
       { from: "IEMB", to: "ICOMP", fromSide: "r", toSide: "l", color: "#be123c", group: "main" },
 
-      // Stage 4 -> MAIN (dashed closing the prompt's "...")
-      { from: "ICOMP", to: "MAIN", fromSide: "b", toSide: "b", route: "internet-to-main", dashed: true, label: "Đưa ngữ cảnh bổ sung về Model chính", color: "#be123c", group: "main", labelClass: "is-internet" },
+      // Stage 4 -> MAIN (update specific Answer_i)
+      { from: "ICOMP", to: "MAIN", fromSide: "b", toSide: "b", route: "internet-to-main", dashed: true, label: "Cập nhật riêng Answer_i của Qi", color: "#be123c", group: "main", labelClass: "is-internet" },
 
       // Background Agent connections (clean right rail)
       { from: "UQ", to: "BG_HIST", fromSide: "t", toSide: "l", route: "bg-top-hist", dashed: true, label: "Lưu câu hỏi", color: "#475569", group: "bg", labelClass: "is-bg" },
@@ -2868,56 +2866,55 @@
         { id: "UQ", msg: "1. Nhận User Query → BG lưu lịch sử chat", cls: "" },
         { id: "AG1", msg: "2. Agent Node Rewrite tách thành List 2 yêu cầu", cls: "" },
         { id: "D1", msg: "3. Đánh giá: chưa chắc chắn → mở ô xác nhận", cls: "is-warn" },
-        { id: "UI1", msg: "4. Hiện List + ô “+ Thêm / Viết lại ghi chú” + OK / Hủy", cls: "is-warn" },
-        { id: "D2", msg: "5. Người dùng bấm OK kèm ghi chú bổ sung", cls: "is-ok" },
-        { id: "AG2", msg: "6. Agentic query lại thành List sửa đổi (2 mục)", cls: "" },
-        { id: "LIST_READY", msg: "7. Khóa List chính thức (dùng cho cả nội bộ & Internet)", cls: "is-ok" },
-        { id: "LOOP", msg: "8. Duyệt tuần tự mục 1/2", cls: "is-ok" },
-        { id: "EXP", msg: "9. Sinh 1 Query gốc + 3 Query viết lại gần nghĩa", cls: "is-ok" },
-        { id: "EMB", msg: "10. Embedding cả 4 Query", cls: "is-ok" },
+        { id: "UI1", msg: "4. Tick chọn dòng muốn tìm (mờ khi chưa tick, + Thêm tối đa 5, không dòng trống)", cls: "is-warn" },
+        { id: "D2", msg: "5. Lọc Python các dòng đã tick & khác rỗng (không gọi lại Node 1)", cls: "is-ok" },
+        { id: "LIST_READY", msg: "6. Đi thẳng tới Retrieve với Task List [Q1, Q2]", cls: "is-ok" },
+        { id: "LOOP", msg: "7. Fan-out nhánh độc lập cho câu Q1 (1/2) — cùng mẫu prompt", cls: "is-ok" },
+        { id: "EXP", msg: "8. Mở rộng ngay tại Retrieve: 1 Query gốc + 3 intent khác cho Q1", cls: "is-ok" },
+        { id: "EMB", msg: "10. Embedding 4 Query của riêng Q1", cls: "is-ok" },
         {
           id: "VEC",
-          msg: "11. So sánh Embedding Vector → cập nhật Cache & List xong",
+          msg: "11. Cosine + BM25 (riêng Q1) → cập nhật Cache & List xong",
           cls: "is-ok",
           fx: () => updateBgLive({
-            cache: ["BLLĐ 2019 · Điều 35", "BLLĐ 2019 · Điều 40"],
-            done: [{ txt: "✓ Mục 1/2 xong", cls: "done" }, { txt: "Đang chờ mục 2/2" }]
+            cache: ["Luật GD 2019 · Điều 85", "NĐ 81/2021 · Điều 15"],
+            done: [{ txt: "✓ Nhánh Q1 xong", cls: "done" }, { txt: "Đang chạy nhánh Q2" }]
           })
         },
         {
           id: "NEXT",
-          msg: "12. Đã duyệt hết List (giả lập xong 2/2) → chuyển Main Agent",
+          msg: "12. Đủ cả 2 nhánh Q1 & Q2 → ghép [Answer_1, Answer_2]",
           cls: "is-ok",
           fx: () => updateBgLive({
-            done: [{ txt: "✓ Mục 1/2 xong", cls: "done" }, { txt: "✓ Mục 2/2 xong", cls: "done" }]
+            done: [{ txt: "✓ Nhánh Q1 xong", cls: "done" }, { txt: "✓ Nhánh Q2 xong", cls: "done" }]
           })
         },
-        { id: "MAIN", msg: "13. Model chính đọc kết quả vector + Cache luật phiên", cls: "" },
+        { id: "MAIN", msg: "13. Mỗi Qi gọi Main LLM độc lập (cùng mẫu prompt) → gom mảng kết quả", cls: "" },
         {
           id: "ANS",
-          msg: "14. Trả lời người dùng → BG lưu lịch sử chat",
+          msg: "14. Parse lên UI Carousel Back / Next xem từng cặp Qi → Answer_i",
           cls: "is-ok",
           fx: () => updateBgLive({
-            hist: [{ txt: "✓ Lượt 1: User Query + Answer", cls: "done" }]
+            hist: [{ txt: "✓ Lượt 1: Q1→A1, Q2→A2", cls: "done" }]
           })
         },
-        { id: "FB", msg: "15. Hiện: “Thông tin này có đúng với bạn không?”", cls: "is-warn" },
-        { id: "D3", msg: "16. Người dùng chọn Tra cứu sâu Internet", cls: "is-net" },
-        { id: "REUSE", msg: "17. Tái sử dụng List cũ của Agent tìm", cls: "is-net" },
-        { id: "ASEARCH", msg: "18. Retrieve bằng Agentic Search trên Internet", cls: "is-net" },
-        { id: "IEMB", msg: "19. Luồng tìm kiếm Embedding web", cls: "is-net" },
+        { id: "FB", msg: "15. Hiện đánh giá riêng trên từng câu Qi (✓ Đúng rồi · Tra cứu sâu)", cls: "is-warn" },
+        { id: "D3", msg: "16. Câu Q2 chưa đủ → chỉ chạy Tra cứu sâu Internet riêng cho Q2", cls: "is-net" },
+        { id: "REUSE", msg: "17. Chỉ lấy riêng câu Q2 (giữ nguyên Q1 đã đạt)", cls: "is-net" },
+        { id: "ASEARCH", msg: "18. Retrieve Agentic Search trên web riêng cho Q2", cls: "is-net" },
+        { id: "IEMB", msg: "19. Embedding & khớp nghĩa web riêng cho Q2", cls: "is-net" },
         {
           id: "ICOMP",
-          msg: "20. Nén / Convert ngữ cảnh → cập nhật BG việc đã xong",
+          msg: "20. Nén ngữ cảnh web của Q2 → cập nhật BG việc đã xong",
           cls: "is-net",
           fx: () => updateBgLive({
             done: [
-              { txt: "✓ Nội bộ 2/2 xong", cls: "done" },
-              { txt: "✓ Tra cứu sâu Internet xong", cls: "done" }
+              { txt: "✓ Q1 (nội bộ)", cls: "done" },
+              { txt: "✓ Q2 (bổ sung web)", cls: "done" }
             ]
           })
         },
-        { id: "MAIN", msg: "21. Đưa ngữ cảnh bổ sung quay lại Model chính tổng hợp", cls: "is-net" }
+        { id: "MAIN", msg: "21. Main LLM nhánh Q2 cập nhật riêng Answer_2 (không động Answer_1)", cls: "is-net" }
       ];
 
       let i = 0;

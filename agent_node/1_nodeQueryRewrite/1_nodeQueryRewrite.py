@@ -171,7 +171,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     messages = [("system", load_system_prompt()), ("human", f"<user_query>\n{safe_query}\n</user_query>")]
     max_tokens = int(model_cfg.get("max_tokens", 2048))
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", 4096))
-    max_items = int(limits.get("max_list_items", 15))
+    max_items = int(limits.get("max_list_items", 5))
     max_item_chars = int(limits.get("max_item_chars", 500))
 
     # Bước 3: Gọi model (cho phép thử lại 1 lần nâng max_tokens lên 4096 nếu bị cắt 'length')
@@ -219,14 +219,33 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
         "context_anchor": str(parsed.get("context_anchor") or "").strip(),
         "query_items": query_items,
         "sub_queries": sub_queries,
-        "node1_meta": {"status": "ok", "provider": provider, "model": model_name, "fallback": used_fb, "elapsed_ms": elapsed_ms},
+        "node1_meta": {
+            "status": "ok",
+            "provider": provider,
+            "model": model_name,
+            "fallback": used_fb,
+            "elapsed_ms": elapsed_ms,
+            "max_list_items": max_items,
+        },
     }
 
 
-def ap_dung_chinh_sua_nguoi_dung(ai_items: list[dict[str, str]], user_payload: dict[str, Any], max_items: int = 15, max_item_chars: int = 500) -> dict[str, Any]:
-    """Xử lý chỉnh sửa trực tiếp List, ghi chú thêm, OK hoặc Hủy truy vấn từ UI đơn giản."""
+def ap_dung_chinh_sua_nguoi_dung(
+    ai_items: list[dict[str, str]],
+    user_payload: dict[str, Any],
+    max_items: int | None = None,
+    max_item_chars: int | None = None,
+) -> dict[str, Any]:
+    """Xử lý chỉnh sửa trực tiếp List, thêm mục, OK hoặc Hủy truy vấn từ UI theo limits trong config YAML."""
     if str(user_payload.get("action") or "confirm").lower() == "cancel":
         return {"review_action": "cancel", "user_note": ""}
+
+    # Đọc trực tiếp giới hạn từ config Node 1 nếu caller không truyền ghi đè
+    limits = load_config().get("limits") or {}
+    if max_items is None:
+        max_items = int(limits.get("max_list_items", 5))
+    if max_item_chars is None:
+        max_item_chars = int(limits.get("max_item_chars", 500))
 
     # Tạo dict tra cứu nhanh id -> text gốc của AI để đánh dấu dòng user sửa hay tự thêm
     ai_map = {item["id"]: item["text"].strip() for item in ai_items}
