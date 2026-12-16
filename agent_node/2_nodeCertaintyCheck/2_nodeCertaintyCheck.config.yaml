@@ -1,0 +1,15 @@
+node_name: 2_nodeCertaintyCheck
+node_type: llm
+enabled: true
+
+model:
+  model_name: gpt-4o-mini
+  api_address: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY          # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 256
+  top_p: 1.0
+  timeout_sec: 30
+  max_retries: 2
+
+response_format: json
