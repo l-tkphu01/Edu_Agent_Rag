@@ -30,6 +30,8 @@ settings.local.*
 # ============================================================
 *.md
 *.mdx
+# Giữ lại system prompt của các node vì code backend bắt buộc đọc khi chạy:
+!*.prompt.md
 # Bỏ dấu # ở dòng dưới nếu sau này muốn giữ README.md trên repo:
 # !README.md
 

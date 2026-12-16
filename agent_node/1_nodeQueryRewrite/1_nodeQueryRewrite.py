@@ -40,9 +40,9 @@ def load_config() -> dict[str, Any]:
 def load_system_prompt() -> str:
     """Đọc system prompt từ file 1_nodeQueryRewrite.prompt.md."""
     prompt_path = NODE_DIR / f"{NODE_STEM}.prompt.md"
-    # Trên nhánh main không có file .md nên báo lỗi rõ để tránh chạy với prompt rỗng
+    # Báo lỗi rõ nếu thiếu file system prompt để tránh chạy với prompt rỗng
     if not prompt_path.exists():
-        raise FileNotFoundError(f"Thiếu file {prompt_path.name} (lấy từ nhánh tgq/doc hoặc nguồn private).")
+        raise FileNotFoundError(f"Thiếu file {prompt_path.name} trong thư mục node.")
     return prompt_path.read_text(encoding="utf-8")
 
 
