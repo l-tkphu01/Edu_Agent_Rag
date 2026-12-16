@@ -1,0 +1,15 @@
+node_name: 10b_nodeLawMemoryCache
+node_type: background_tool
+enabled: true
+
+model:
+  model_name: ""                       # Để trống nếu node chỉ chạy code thuần (không gọi LLM)
+  api_address: ""
+  api_key_env: ""
+  temperature: 0.0
+  max_tokens: 0
+  timeout_sec: 15
+  max_retries: 1
+
+storage:
+  backend: session_cache_in_memory_or_redis
