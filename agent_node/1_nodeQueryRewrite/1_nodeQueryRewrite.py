@@ -11,6 +11,7 @@ from typing import Any, Callable, TypedDict
 import json
 import os
 import queue
+import re
 import threading
 import time
 import yaml
@@ -165,8 +166,9 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     if len(query) > int(limits.get("max_user_query_chars", 4000)):
         return _ket_qua_loi("too_long", start, err="Câu hỏi vượt giới hạn ký tự.")
 
-    # Bước 2: Đóng gói prompt (bọc thẻ <user_query> để tách biệt dữ liệu người dùng)
-    messages = [("system", load_system_prompt()), ("human", f"<user_query>{query}</user_query>")]
+    # Bước 2: Đóng gói prompt (vô hiệu hóa thẻ đóng/mở giả trước khi bọc <user_query> để tránh thoát khung dữ liệu)
+    safe_query = re.sub(r"(?i)(</?user_query>)", lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"), query)
+    messages = [("system", load_system_prompt()), ("human", f"<user_query>\n{safe_query}\n</user_query>")]
     max_tokens = int(model_cfg.get("max_tokens", 2048))
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", 4096))
     max_items = int(limits.get("max_list_items", 15))
