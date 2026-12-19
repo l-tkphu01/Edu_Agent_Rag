@@ -1720,7 +1720,7 @@
           <div class="metric-lbl">Agent chạy ngầm</div>
         </div>
         <div class="metric">
-          <div class="metric-val">1+3</div>
+          <div class="metric-val">1+1</div>
           <div class="metric-lbl">Query / mỗi mục</div>
         </div>
         <div class="metric">
@@ -1838,7 +1838,7 @@
                       <span class="ux-pin">3</span>
                       <div class="node-kicker">Đã bỏ (không chạy)</div>
                       <div class="node-title">Không viết lại ở Node 1 lần 2</div>
-                      <div class="node-desc">Yêu cầu người dùng thêm đi thẳng tới Retrieve (1 → 3 intent tại bước EXP)</div>
+                      <div class="node-desc">Yêu cầu người dùng thêm đi thẳng tới Retrieve (1 gốc + 1 câu chính sách tại EXP)</div>
                     </button>
                   </div>
                 </div>
@@ -1855,19 +1855,19 @@
                     <div class="node-desc">Tách riêng luồng xử lý cho từng mục trong Task List (Send fan-out)</div>
                   </button>
                   <button class="node role-retrieve" id="EXP" data-node="EXP">
-                    <div class="node-kicker">Mở rộng tại Retrieve</div>
-                    <div class="node-title">1 Query gốc + 3 intent khác (riêng Qi)</div>
-                    <div class="node-desc">Chỉ tại bước này mới viết lại thành 3 intent khác gần nghĩa</div>
+                    <div class="node-kicker">2_nodeTaskOrchestrator</div>
+                    <div class="node-title">1 Query gốc + 1 câu chính sách (riêng Qi)</div>
+                    <div class="node-desc">Chuyển thành văn phong chính sách pháp luật (tổng 2 query)</div>
                   </button>
                   <button class="node role-retrieve" id="EMB" data-node="EMB">
-                    <div class="node-kicker">Vector hóa riêng Qi</div>
-                    <div class="node-title">Embedding 4 Query của Qi</div>
-                    <div class="node-desc">Mã hóa thành vector ngữ nghĩa cho riêng nhánh Qi</div>
+                    <div class="node-kicker">baai/bge-m3 (1024d)</div>
+                    <div class="node-title">Embedding 2 Query của Qi</div>
+                    <div class="node-desc">Batch OpenRouter → 2 dense vector + 2 BM25</div>
                   </button>
                   <button class="node role-retrieve" id="VEC" data-node="VEC">
-                    <div class="node-kicker">Hybrid Search riêng Qi</div>
-                    <div class="node-title">Cosine Similarity + BM25 (riêng Qi)</div>
-                    <div class="node-desc">Trích đúng điều luật phù hợp cho riêng câu Qi</div>
+                    <div class="node-kicker">Qdrant RRF (20→5 Parent)</div>
+                    <div class="node-title">5 Dense + 5 BM25 mỗi Query → RRF</div>
+                    <div class="node-desc">Tổng 10 Dense + 10 BM25 → RRF → 5 chunk Parent (status != "expired", replaced_by_chunk_id)</div>
                   </button>
                   <button class="node role-decision" id="NEXT" data-node="NEXT">
                     <div class="node-kicker">Đồng bộ nhánh</div>
@@ -2063,7 +2063,7 @@
         </div>
         <div class="rule-step">
           <strong>2. Ép mỗi mục tự đứng độc lập (Self-contained)</strong>
-          Mỗi câu trong List 1, List 2, List 3 <em>và cả 3 biến thể ở EXP</em> đều phải gắn lại khung ngữ cảnh chung — cấm viết cụt kiểu “bồi thường không?”.
+          Mỗi câu trong List 1, List 2, List 3 <em>và câu chính sách ở EXP</em> đều phải gắn lại khung ngữ cảnh chung — cấm viết cụt kiểu “bồi thường không?”.
         </div>
         <div class="rule-step">
           <strong>3. Cô lập từng nhiệm vụ Qi tới Main LLM</strong>
@@ -2188,7 +2188,7 @@
       AG2: {
         role: "Đã bỏ (không chạy)",
         title: "Không viết lại ở Node 1 lần 2",
-        spec: "Đã loại bỏ bước Agentic Rewrite lần 2 để giảm độ trễ và chi phí token. Các yêu cầu người dùng tự thêm đi thẳng tới Retrieve, nơi bước EXP mới mở rộng 1 câu → 3 intent khác.",
+        spec: "Đã loại bỏ bước Agentic Rewrite lần 2 để giảm độ trễ và chi phí token. Các yêu cầu người dùng tự thêm đi thẳng sang 2_nodeTaskOrchestrator (1 gốc + 1 câu chính sách pháp luật).",
         io: "Không sử dụng trong luồng chạy thật.",
         ux: {
           num: 3,
@@ -2197,8 +2197,8 @@
       },
       LIST_READY: {
         role: "Danh sách chính thức",
-        title: "List nhiệm vụ chính thức [Q1..Qn]",
-        spec: "Danh sách dùng để fan-out độc lập: mỗi mục Qi mở 1 flow riêng (cùng mẫu prompt) chạy tới Main LLM riêng, đồng thời lưu riêng để nếu câu Qi nào chưa đạt thì chỉ chạy lại Tra cứu sâu Internet cho đúng câu đó.",
+        title: "List nhiệm vụ chính thức [Q1..Q5]",
+        spec: "Danh sách dùng để fan-out độc lập: mỗi mục Qi mở 1 flow riêng (1 gốc + 1 câu chính sách) chạy tới Main LLM riêng, đồng thời lưu riêng để nếu câu Qi nào chưa đạt thì chỉ chạy lại Tra cứu sâu Internet cho đúng câu đó.",
         io: "Xuất → Fan-out nhánh Qi (LOOP) & Tái sử dụng nét đứt riêng Qi → REUSE.",
         ux: null
       },
@@ -2206,30 +2206,30 @@
         role: "Fan-out theo từng câu Qi",
         title: "Mỗi câu Qi chạy 1 nhánh độc lập",
         spec: "Thay vì duyệt gom chung rồi mới gọi 1 Main Agent, mỗi mục Qi trong Task List mở 1 subgraph riêng biệt (chuẩn LangGraph Send() fan-out) với cùng mẫu prompt để tăng độ chính xác.",
-        io: "Mỗi nhánh Qi = 1..N → Mở rộng riêng Qi (EXP).",
+        io: "Mỗi nhánh Qi = 1..N → 1 gốc + 1 câu chính sách (EXP).",
         ux: {
           num: 4,
           text: "Hiện tiến độ gọn theo từng câu như “Đang xử lý câu 1/3…” (kèm nút Tạm dừng ngắt ngay)."
         }
       },
       EXP: {
-        role: "Query Expansion (riêng Qi)",
-        title: "1 Query gốc + 3 Query gần nghĩa (riêng Qi)",
-        spec: "Chỉ phục vụ riêng nhiệm vụ Qi: giữ 1 Query gốc và sinh 3 biến thể gần nghĩa cùng đầy đủ dữ kiện của Qi.",
-        io: "Xuất 4 query của Qi → Embedding riêng Qi (EMB).",
+        role: "2_nodeTaskOrchestrator",
+        title: "1 Query gốc + 1 câu chính sách (riêng Qi)",
+        spec: "Giữ 1 câu gốc (q_main) và viết lại đúng 1 câu theo văn phong chính sách pháp luật (q_policy). VD: “Tất cả chính sách pháp luật quy định về hỗ trợ học phí và phí sinh hoạt với sinh viên sư phạm.”",
+        io: "Xuất 2 query của Qi → Embedding riêng Qi (EMB).",
         ux: null
       },
       EMB: {
-        role: "Vector hóa (riêng Qi)",
-        title: "Embedding 4 Query của Qi",
-        spec: "Mã hóa cả Query gốc lẫn 3 biến thể thành vector để tăng độ bao phủ tìm điều luật cho riêng câu Qi.",
-        io: "Xuất 4 vector của Qi → Cosine + BM25 (VEC).",
+        role: "3_nodeHybridRetrieve (OpenRouter)",
+        title: "Embedding 2 Query của Qi (baai/bge-m3)",
+        spec: "Batch 1 request OpenRouter baai/bge-m3 (1024 chiều) cho 2 query và chuẩn bị 2 sparse BM25 query.",
+        io: "Xuất 2 dense + 2 BM25 → Qdrant RRF (VEC).",
         ux: null
       },
       VEC: {
-        role: "Hybrid Retrieval (riêng Qi)",
-        title: "Cosine Similarity + BM25 (riêng Qi)",
-        spec: "Đối chiếu song song ngữ nghĩa (Cosine) và từ khóa (BM25) — không dùng tag/router — để lấy đúng điều luật cho riêng câu Qi.",
+        role: "Qdrant Hybrid RRF (không Reranker)",
+        title: "5 Dense + 5 BM25 mỗi Query → RRF",
+        spec: "Mỗi query lấy 5 Dense + 5 BM25 (lọc status != 'expired') → tổng 20 đầu vào RRF → Semantic (5 field) tự gán Parent (13 field) qua parent_chunk_id → status='amended' tự map replaced_by_chunk_id → 5 chunk Parent.",
         io: "Xuất → NEXT · BG_CACHE (lưu luật) · BG_DONE (đánh dấu Qi xong).",
         ux: null
       },
@@ -2349,7 +2349,7 @@
         num: 3, node: "AG2", priority: "high", pLabel: "Đã đơn giản hóa",
         title: "Bỏ viết lại lần 2 ở Node 1 → chạy thẳng Retrieve",
         old: "Người dùng thêm yêu cầu phải gọi lại Node 1 thêm 1 vòng tốn thời gian và token.",
-        next: "Chạy thẳng tới Retrieve; tại bước EXP (4_nodeQueryExpand) mới mở rộng 1 câu → 3 intent khác gần nghĩa."
+        next: "Chạy thẳng tới 2_nodeTaskOrchestrator (1 gốc + 1 câu chính sách) và 3_nodeHybridRetrieve (Qdrant RRF 20 → 5 chunk Parent; Parent 13 / Semantic 5 field)."
       },
       {
         num: 4, node: "LOOP", priority: "high", pLabel: "Ưu tiên cao",
@@ -2870,11 +2870,11 @@
         { id: "D2", msg: "5. Lọc Python các dòng đã tick & khác rỗng (không gọi lại Node 1)", cls: "is-ok" },
         { id: "LIST_READY", msg: "6. Đi thẳng tới Retrieve với Task List [Q1, Q2]", cls: "is-ok" },
         { id: "LOOP", msg: "7. Fan-out nhánh độc lập cho câu Q1 (1/2) — cùng mẫu prompt", cls: "is-ok" },
-        { id: "EXP", msg: "8. Mở rộng ngay tại Retrieve: 1 Query gốc + 3 intent khác cho Q1", cls: "is-ok" },
-        { id: "EMB", msg: "10. Embedding 4 Query của riêng Q1", cls: "is-ok" },
+        { id: "EXP", msg: "8. 2_nodeTaskOrchestrator: giữ 1 gốc + 1 câu chính sách pháp luật cho Q1", cls: "is-ok" },
+        { id: "EMB", msg: "9. Batch OpenRouter baai/bge-m3 cho 2 Query của Q1 (1024d) + 2 BM25", cls: "is-ok" },
         {
           id: "VEC",
-          msg: "11. Cosine + BM25 (riêng Q1) → cập nhật Cache & List xong",
+          msg: "10. Qdrant (status != 'expired'): 2×5 Dense + 2×5 BM25 = 20 → RRF → 5 chunk Parent (auto replaced_by_chunk_id)",
           cls: "is-ok",
           fx: () => updateBgLive({
             cache: ["Luật GD 2019 · Điều 85", "NĐ 81/2021 · Điều 15"],
@@ -3268,23 +3268,18 @@
 
         case "EXP": {
           const curItem = list[Math.min(tcState.loopIdx, list.length - 1)] || expItem.orig;
-          const useCustom = tcState.isCustomQuery || curItem !== expItem.orig;
-          const rewrites = useCustom
-            ? [
-                `Tìm luật liên quan đến: ${curItem}`,
-                `Quy định pháp luật hiện hành áp dụng cho trường hợp: ${curItem}`,
-                `Các điều khoản và ngoại lệ cần lưu ý khi giải quyết: ${curItem}`
-              ]
-            : expItem.rewrites;
+          const rewrites = [
+            `Tất cả chính sách pháp luật quy định về: ${curItem}`
+          ];
           return `
             <div class="tc-card">
-              <div class="tc-card-lbl">Mục đang xử lý · 1 Query gốc + 3 Query gần nghĩa (đủ ngữ cảnh)</div>
+              <div class="tc-card-lbl">Mục đang xử lý · 1 Query gốc + 1 câu chính sách pháp luật</div>
               <div class="tc-bubble user" style="font-size:11.6px;"><strong>Gốc:</strong> ${escHtml(curItem)}</div>
               <ol class="tc-list">
                 ${rewrites.map((r) => `<li>${escHtml(r)}</li>`).join("")}
               </ol>
             </div>
-            <p class="tc-note">Cả 3 biến thể viết lại đều giữ nguyên dữ kiện gốc nên tìm đúng điều luật hơn.</p>
+            <p class="tc-note">Giữ đúng dữ kiện gốc và chuyển thành 1 câu chính sách pháp luật để chạy 2×5 Dense + 2×5 BM25 → RRF.</p>
           `;
         }
 
