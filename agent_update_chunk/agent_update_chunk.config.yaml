@@ -1,0 +1,52 @@
+agent_name: agent_update_chunk
+agent_type: langgraph_tool_calling_updater
+enabled: true
+
+# Model chính: OpenRouter (deepseek/deepseek-v4.1-flash-1214, timeout cứng 15s)
+model:
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0                     # 0.0 để gọi tool và trích xuất JSON hành động chính xác, xác định
+  max_tokens: 3072
+  top_p: 1.0
+  timeout_sec: 15                      # Quá 15 giây chưa phản hồi sẽ kích hoạt fallback
+  max_retries: 0                       # Giữ 0 để không cộng dồn thời gian vượt quá 15 giây
+
+# Model dự phòng: DeepSeek Platform (CHỈ fallback khi primary quá timeout 15s)
+fallback_model:
+  enabled: true
+  trigger_on: timeout_only
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 3072
+  top_p: 1.0
+  timeout_sec: 30
+  max_retries: 1
+
+# Giới hạn an toàn cho vòng lặp tool-calling và thực thi hàng loạt
+limits:
+  max_tool_steps_per_batch: 18         # Tối đa số vòng gọi tool cho mỗi lô chunk phân tích (đủ cho văn bản sửa nhiều Điều)
+  chunks_per_agent_batch: 12           # Số chunk ứng viên tối đa gửi cho DeepSeek trong 1 lượt
+  max_ref_hops: 3                      # Giới hạn độ sâu chuỗi replaced_by_chunk_id để chống vòng lặp
+  upsert_batch_size: 64                # Số điểm tối đa mỗi lần gọi upsert lên Qdrant
+  require_human_approval: true         # Luôn dừng tại LangGraph interrupt() chờ Human duyệt hàng loạt
+
+# Cấu hình Qdrant (chỉ dùng khi chạy chế độ Qdrant thật; chế độ test dùng MockInMemoryChunkStore)
+qdrant:
+  url_env: QDRANT_URL
+  default_url: http://127.0.0.1:6333
+  collection_name: edu_law_bge_m3
+  dense_vector_name: dense
+  sparse_vector_name: bm25
+
+# Đường dẫn tệp nhật ký & vòng đời văn bản (chỉ ghi khi chạy chế độ thật, KHÔNG ghi khi mock_mode=True)
+paths:
+  lifecycle_file: ingestion_chunk/law_lifecycle.yaml
+  pending_effective_file: ingestion_chunk/pending_effective.yaml
+  audit_log_file: ingestion_chunk/output/update_audit_log.jsonl
+  review_batch_dir: ingestion_chunk/output

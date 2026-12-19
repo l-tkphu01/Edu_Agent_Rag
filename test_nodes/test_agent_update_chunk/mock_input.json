@@ -1,0 +1,5 @@
+{
+  "scenario": "TC03_99_2026_COMBO",
+  "today_iso": "2026-12-19",
+  "description": "Kịch bản mặc định cho form HTML test agent_update_chunk: nạp Thông tư 99/2026/TT-BGDĐT (gồm NEW + sửa 1 phần Điều 7 & thay toàn bộ Điều 8 của 11/2026/TT-BGDĐT + thay thế toàn bộ 05/2025/TT-BGDĐT hết hiệu lực ngay). Chạy 100% trên MockInMemoryChunkStore, KHÔNG ghi vào Qdrant thật."
+}

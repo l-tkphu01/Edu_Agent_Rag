@@ -20,11 +20,30 @@ import threading
 
 TEST_DIR = Path(__file__).resolve().parent
 NODE1_TEST_DIR = TEST_DIR / "1_testQueryRewrite"
+UPDATE_CHUNK_TEST_DIR = TEST_DIR / "test_agent_update_chunk"
 sys.path.append(str(TEST_DIR))
 
 # Lưu tạm cờ hủy (request_id -> threading.Event) chỉ trong RAM, xóa ngay khi request kết thúc
 _CANCEL_LOCK = threading.Lock()
 _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
+
+# Lưu các phiên LangGraph interrupt() đang chờ Human duyệt cho form test_agent_update_chunk (chỉ trong RAM)
+_UPDATE_SESSIONS_LOCK = threading.Lock()
+_UPDATE_SESSIONS: dict[str, dict] = {}
+_UPDATE_TESTER_CACHE = None
+
+
+def _load_update_chunk_tester():
+    """Nạp và cache AgentUpdateChunkTester (đọc sẵn 77 văn bản vào RAM một lần)."""
+    global _UPDATE_TESTER_CACHE
+    if _UPDATE_TESTER_CACHE is not None:
+        return _UPDATE_TESTER_CACHE
+    test_py = UPDATE_CHUNK_TEST_DIR / "test_agent_update_chunk.py"
+    spec = importlib.util.spec_from_file_location("update_chunk_tester_mod", test_py)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _UPDATE_TESTER_CACHE = module.AgentUpdateChunkTester()
+    return _UPDATE_TESTER_CACHE
 
 
 def _load_node1_tester():
@@ -144,6 +163,17 @@ class TestRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
+        # Phục vụ trực tiếp form HTML kiểm duyệt hàng loạt của agent_update_chunk (Mock RAM)
+        if self.path in ("/agent_update_chunk", "/test_agent_update_chunk.html"):
+            html_path = UPDATE_CHUNK_TEST_DIR / "test_agent_update_chunk.html"
+            raw = html_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         if self.path == "/health":
             self._send_json(200, {"status": "ok"})
             return
@@ -160,6 +190,91 @@ class TestRequestHandler(BaseHTTPRequestHandler):
                 request_id = str(body.get("request_id") or "").strip()
                 cancelled = _huy_request(request_id)
                 self._send_json(200, {"status": "cancelled" if cancelled else "not_found", "request_id": request_id})
+                return
+
+            # --- Các endpoint kiểm thử agent_update_chunk (100% Mock RAM, KHÔNG ghi Qdrant thật) ---
+            if self.path == "/test/agent_update_chunk/start":
+                import time as _time
+                import uuid as _uuid
+                from langgraph.checkpoint.memory import MemorySaver
+
+                upd_tester = _load_update_chunk_tester()
+                node_mod = upd_tester.load_target_node()
+                scenario = str(body.get("scenario") or "TC03_99_2026_COMBO")
+                store, input_state, _ = upd_tester.build_scenario(scenario)
+                if body.get("today_iso"):
+                    input_state["today_iso"] = str(body["today_iso"]).strip()
+
+                session_id = f"sess-{_uuid.uuid4().hex[:8]}"  # Lấy 8 ký tự hex đầu làm mã phiên gọn
+                app = node_mod.build_update_chunk_graph(store=store, checkpointer=MemorySaver(), enable_interrupt=True)
+                cfg_thread = {"configurable": {"thread_id": session_id}}
+
+                t0 = _time.perf_counter()
+                paused = app.invoke(input_state, config=cfg_thread)
+                elapsed_ms = float(f"{(_time.perf_counter() - t0) * 1000:.1f}")
+                intr = (paused.get("__interrupt__") or [None])[0]
+                if intr is None:
+                    self._send_json(500, {"status": "FAIL", "error": "Graph không dừng tại interrupt()."})
+                    return
+
+                with _UPDATE_SESSIONS_LOCK:
+                    _UPDATE_SESSIONS[session_id] = {"app": app, "store": store, "cfg": cfg_thread}
+
+                self._send_json(
+                    200,
+                    {
+                        "status": "PAUSED_FOR_REVIEW",
+                        "session_id": session_id,
+                        "elapsed_ms": elapsed_ms,
+                        "is_mock_store": True,
+                        "review_batch": intr.value["review_batch"],
+                        "validation_errors": intr.value["validation_errors"],
+                        "tool_call_history": store.call_history,
+                        "audit_logs": paused.get("audit_logs", []),
+                    },
+                )
+                return
+
+            if self.path == "/test/agent_update_chunk/resume":
+                from langgraph.types import Command
+
+                session_id = str(body.get("session_id") or "")
+                with _UPDATE_SESSIONS_LOCK:
+                    sess = _UPDATE_SESSIONS.get(session_id)
+                if sess is None:
+                    self._send_json(404, {"status": "FAIL", "error": f"Không tìm thấy phiên review: {session_id}"})
+                    return
+
+                res = sess["app"].invoke(Command(resume=body), config=sess["cfg"])
+                self._send_json(
+                    200,
+                    {
+                        "status": "DONE",
+                        "approval_status": res.get("approval_status"),
+                        "applied_summary": res.get("applied_summary"),
+                        "audit_logs": res.get("audit_logs", []),
+                        "mock_store_counts": {
+                            "parents": len(sess["store"].parents),
+                            "semantics": len(sess["store"].semantics),
+                            "pending_expiries": len(sess["store"].memory_pending_expiries),
+                        },
+                    },
+                )
+                return
+
+            if self.path == "/test/agent_update_chunk/rollback":
+                from agent_update_chunk.qdrant_applier import rollback_batch
+
+                session_id = str(body.get("session_id") or "")
+                batch_id = str(body.get("batch_id") or "")
+                with _UPDATE_SESSIONS_LOCK:
+                    sess = _UPDATE_SESSIONS.get(session_id)
+                if sess is None:
+                    self._send_json(404, {"status": "FAIL", "error": f"Không tìm thấy phiên review: {session_id}"})
+                    return
+
+                rb_report = rollback_batch(batch_id=batch_id, store=sess["store"])
+                self._send_json(200, {"status": "ROLLED_BACK", "rollback_report": rb_report})
                 return
 
             tester = _load_node1_tester()

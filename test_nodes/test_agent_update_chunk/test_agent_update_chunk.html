@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Test agent_update_chunk — Kiểm duyệt Hàng loạt (Mock RAM)</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 1120px; margin: 20px auto; padding: 0 16px; color: #1f2937; }
+    h2, h3 { margin-bottom: 8px; }
+    .box { border: 1px solid #cbd5e1; border-radius: 6px; padding: 12px 14px; margin-bottom: 14px; background: #fff; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+    .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; }
+    .diff-card { border: 1px solid #e2e8f0; border-radius: 4px; padding: 8px; background: #f8fafc; font-size: 13px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+    .b-new { background: #dcfce7; color: #166534; }
+    .b-upd { background: #dbeafe; color: #1d4ed8; }
+    .b-exp { background: #fee2e2; color: #991b1b; }
+    .b-skip { background: #f1f5f9; color: #475569; }
+    .item-card { border: 1px solid #e2e8f0; border-radius: 5px; padding: 10px; margin: 8px 0; }
+    .exp-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 8px; margin-top: 8px; }
+    label { font-size: 13px; }
+    input, select, textarea, button { padding: 5px 8px; font-size: 13px; }
+    button { cursor: pointer; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 10px; border-radius: 5px; overflow-x: auto; font-size: 12px; max-height: 360px; }
+    .warn { background: #fef9c3; border: 1px solid #eab308; padding: 8px 12px; border-radius: 5px; font-size: 13px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <h2>Test Node: <code>agent_update_chunk</code> (DeepSeek Live Tool-Calling + Mock RAM — 0 ghi Qdrant thật)</h2>
+  <div class="warn">
+    Chế độ <b>MockInMemoryChunkStore</b>: DeepSeek gọi API &amp; 4 Tool Read-Only thật trên dữ liệu 77 văn bản luật, nhưng <b>100% chỉ lưu trong RAM</b>, tuyệt đối KHÔNG chạm Qdrant Docker hay file YAML thật.
+  </div>
+
+  <!-- Bước 1: Chọn kịch bản văn bản luật mới -->
+  <div class="box">
+    <h3>1. Chọn kịch bản kiểm thử (nhập sẵn dữ liệu thật)</h3>
+    <div class="row">
+      <label for="scenario">Kịch bản:</label>
+      <select id="scenario">
+        <option value="TC03_99_2026_COMBO">TC-03: COMBO 99/2026/TT-BGDĐT (NEW + sửa 11/2026 Đ7, Đ8 + tắt cả 05/2025)</option>
+        <option value="TC04_66_2026_MULTI_LAW_BOSS">TC-04: BOSS ĐA LUẬT 66/2026 Điều 13 (5 luật + bẫy Phụ lục -v2-parent)</option>
+        <option value="TC05_FUTURE_SCHEDULED">TC-05: Hết hiệu lực HẸN NGÀY 399/2026 -&gt; 293/2025 (2027-01-01)</option>
+        <option value="TC06_OCR_IMPLICIT_LAW">TC-06: OCR thiếu dấu + tên luật ẩn 19/2026 -&gt; 29/2024</option>
+        <option value="TC02_PARTIAL_CROSS_LAW">TC-02: Sửa 1 phần liên luật 73/2025 Đ40 -&gt; Luật BHXH 41/2024 Đ66</option>
+        <option value="TC01_BRAND_NEW">TC-01: Văn bản MỚI hoàn toàn (NEW)</option>
+        <option value="TC07_DUPLICATE_SHA256">TC-07: Trùng 100% content_sha256 (SKIPPED, $0 LLM)</option>
+        <option value="TC08_PROMPT_INJECTION">TC-08: Bảo mật chống Indirect Prompt Injection</option>
+      </select>
+      <label for="todayIso">today_iso:</label>
+      <input id="todayIso" type="text" value="2026-12-19" size="12" />
+      <button id="btnRun" type="button">Chạy DeepSeek Tool-Calling (Tới cổng interrupt)</button>
+    </div>
+    <div id="runMeta" style="font-size:13px; color:#334155;">Chưa chạy...</div>
+  </div>
+
+  <!-- Bước 2: Nhật ký Tool Calls của DeepSeek -->
+  <div class="box">
+    <h3>2. Nhật ký 4 Tools mà DeepSeek tự chọn gọi</h3>
+    <pre id="toolLog">Chưa có dữ liệu...</pre>
+  </div>
+
+  <!-- Bước 3: Danh sách kiểm duyệt 4 nhóm (Human-in-the-Loop) -->
+  <div class="box" id="reviewBox" style="display:none;">
+    <h3>3. Danh sách kiểm duyệt hàng loạt (<code>ReviewBatch</code> — 4 nhóm)</h3>
+    <div id="summaryBar" class="row"></div>
+
+    <h4>Nhóm 1: <span class="badge b-new">NEW</span> Chunk dự kiến THÊM MỚI</h4>
+    <div class="row">
+      <button type="button" onclick="toggleAllNew(true)">Chọn tất cả NEW</button>
+      <button type="button" onclick="toggleAllNew(false)">Bỏ chọn tất cả NEW</button>
+    </div>
+    <div id="groupNew"></div>
+
+    <h4>Nhóm 2: <span class="badge b-upd">UPDATE_REPLACE</span> Chunk ĐÃ CÓ &amp; Cập nhật/Bổ sung (Đối chiếu Cũ &harr; Mới)</h4>
+    <div id="groupUpdate"></div>
+
+    <h4>Nhóm 3: <span class="badge b-exp">EXPIRE</span> Chunk HẾT HIỆU LỰC &amp; Cài đặt hết hiệu lực chi tiết</h4>
+    <div id="groupExpire"></div>
+
+    <h4>Nhóm 4: <span class="badge b-skip">SKIPPED</span> Trùng <code>content_sha256</code> (Chỉ đối soát)</h4>
+    <div id="groupSkipped"></div>
+
+    <hr />
+    <div class="row">
+      <label for="adminNote">Ghi chú quản trị viên:</label>
+      <input id="adminNote" type="text" size="60" value="Đã rà soát đầy đủ danh sách kiểm duyệt trên giao diện test." />
+    </div>
+    <div class="row">
+      <button id="btnApply" type="button" style="background:#16a34a; color:#fff; border:none; border-radius:4px; padding:8px 14px;">
+        Xác nhận &amp; Cập nhật hàng loạt (Mock RAM)
+      </button>
+      <button id="btnCancel" type="button" style="background:#dc2626; color:#fff; border:none; border-radius:4px; padding:8px 14px;">
+        Hủy toàn bộ (0 thay đổi)
+      </button>
+      <button id="btnRollback" type="button" style="display:none; background:#ea580c; color:#fff; border:none; border-radius:4px; padding:8px 14px;">
+        Rollback nguyên lô theo batch_id
+      </button>
+    </div>
+  </div>
+
+  <!-- Bước 4: Báo cáo kết quả JSON -->
+  <div class="box">
+    <h3>4. Kết quả thực thi / Báo cáo JSON</h3>
+    <pre id="resultOut">Chưa chạy...</pre>
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8010/test/agent_update_chunk";
+    let currentSessionId = null;
+    let currentReviewBatch = null;
+    let lastBatchId = null;
+
+    function esc(str) {
+      return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function toggleAllNew(checked) {
+      document.querySelectorAll(".chk-new").forEach(el => { el.checked = checked; });
+    }
+
+    function renderReviewBatch(rb) {
+      currentReviewBatch = rb;
+      document.getElementById("reviewBox").style.display = "block";
+      document.getElementById("btnRollback").style.display = "none";
+
+      const c = rb.summary_counts;
+      document.getElementById("summaryBar").innerHTML =
+        `<span class="badge b-new">NEW: ${c.new_count}</span>` +
+        `<span class="badge b-upd">UPDATE_REPLACE: ${c.update_replace_count}</span>` +
+        `<span class="badge b-exp">EXPIRE: ${c.expire_count}</span>` +
+        `<span class="badge b-skip">SKIPPED: ${c.skipped_count}</span>` +
+        `<span><b>batch_id:</b> <code>${esc(rb.batch_id)}</code></span>`;
+
+      // Nhóm 1: NEW
+      const gNew = document.getElementById("groupNew");
+      gNew.innerHTML = (rb.groups.NEW || []).map(item => `
+        <div class="item-card">
+          <label>
+            <input type="checkbox" class="chk-new" data-rev="${esc(item.review_id)}" ${item.selected ? "checked" : ""} />
+            <b>${esc(item.new_chunk_id)}</b> (${esc(item.law_clause_title)} · ${item.semantic_children_count} semantic · ~${item.est_bge_tokens} tok)
+          </label>
+          <div style="font-size:12px; color:#475569; margin-top:4px;">${esc(item.text_preview)}</div>
+        </div>
+      `).join("") || "<i>Không có chunk thêm mới.</i>";
+
+      // Nhóm 2: UPDATE_REPLACE (song song Cũ <-> Mới + dropdown đổi chế độ)
+      const gUpd = document.getElementById("groupUpdate");
+      gUpd.innerHTML = (rb.groups.UPDATE_REPLACE || []).map(item => `
+        <div class="item-card" data-upd-rev="${esc(item.review_id)}">
+          <div class="row">
+            <label>
+              <input type="checkbox" class="chk-upd" ${item.selected ? "checked" : ""} />
+              <b>${esc(item.review_id)}</b> · Confidence: <b>${item.confidence}</b>
+            </label>
+            <label>Chế độ xử lý:
+              <select class="sel-upd-mode">
+                ${(item.allowed_modes || []).map(m => `<option value="${m}" ${m === item.recommended_mode ? "selected" : ""}>${m}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <div style="font-size:12px; color:#334155;"><b>Lý do AI:</b> ${esc(item.reason)}</div>
+          <div class="diff-grid">
+            <div class="diff-card">
+              <b>CHUNK CŨ TRONG KHO:</b><br/>
+              ${(item.old_chunks || []).map(o => `<code>${esc(o.chunk_id)}</code> [${esc(o.current_status)}] — ${esc(o.law_clause_title)}<br/>${esc(o.text_preview)}`).join("<hr/>")}
+            </div>
+            <div class="diff-card">
+              <b>CHUNK MỚI CẬP NHẬT:</b><br/>
+              <code>${esc(item.new_chunk.chunk_id)}</code> — ${esc(item.new_chunk.law_clause_title)}<br/>
+              ${esc(item.new_chunk.text_preview)}
+            </div>
+          </div>
+        </div>
+      `).join("") || "<i>Không có chunk sửa đổi/thay thế.</i>";
+
+      // Nhóm 3: EXPIRE kèm đủ 6 trường cài đặt chi tiết expiry_settings
+      const gExp = document.getElementById("groupExpire");
+      gExp.innerHTML = (rb.groups.EXPIRE || []).map(item => {
+        const es = item.expiry_settings || {};
+        return `
+        <div class="item-card" data-exp-rev="${esc(item.review_id)}">
+          <div class="row">
+            <label>
+              <input type="checkbox" class="chk-exp" ${item.selected ? "checked" : ""} />
+              <b>${esc(item.review_id)}</b> · Văn bản: <b>${esc(item.target_law_code)}</b>
+              (${item.affected_parent_count} Parent + ${item.affected_semantic_count} Semantic)
+            </label>
+          </div>
+          <div style="font-size:12px; color:#475569;">Target mẫu: <code>${esc((item.target_old_chunk_ids || []).slice(0, 5).join(", "))}</code></div>
+          <div class="exp-grid">
+            <label>expiry_mode:<br/>
+              <select class="exp-mode">
+                <option value="immediate" ${es.expiry_mode === "immediate" ? "selected" : ""}>immediate (Tắt ngay)</option>
+                <option value="scheduled" ${es.expiry_mode === "scheduled" ? "selected" : ""}>scheduled (Hẹn ngày)</option>
+                <option value="keep_active" ${es.expiry_mode === "keep_active" ? "selected" : ""}>keep_active (Giữ hiệu lực)</option>
+              </select>
+            </label>
+            <label>effective_date:<br/>
+              <input type="text" class="exp-date" value="${esc(es.effective_date || "")}" />
+            </label>
+            <label>scope:<br/>
+              <select class="exp-scope">
+                <option value="full_law" ${es.scope === "full_law" ? "selected" : ""}>full_law (Toàn văn bản)</option>
+                <option value="specific_articles" ${es.scope === "specific_articles" ? "selected" : ""}>specific_articles (Từng Điều)</option>
+              </select>
+            </label>
+            <label>handle_incoming_links:<br/>
+              <select class="exp-links">
+                <option value="repoint_to_replacement" ${es.handle_incoming_links === "repoint_to_replacement" ? "selected" : ""}>repoint_to_replacement</option>
+                <option value="mark_expired_notice" ${es.handle_incoming_links === "mark_expired_notice" ? "selected" : ""}>mark_expired_notice</option>
+                <option value="keep" ${es.handle_incoming_links === "keep" ? "selected" : ""}>keep</option>
+              </select>
+            </label>
+            <label style="align-self:end;">
+              <input type="checkbox" class="exp-prop" ${es.propagate_to_semantics !== false ? "checked" : ""} />
+              propagate_to_semantics (Tắt cả Semantic con)
+            </label>
+            <label>expiry_reason:<br/>
+              <input type="text" class="exp-reason" value="${esc(es.expiry_reason || "")}" style="width:95%;" />
+            </label>
+          </div>
+        </div>`;
+      }).join("") || "<i>Không có chunk hết hiệu lực.</i>";
+
+      // Nhóm 4: SKIPPED
+      const gSkip = document.getElementById("groupSkipped");
+      gSkip.innerHTML = (rb.groups.SKIPPED || []).map(item => `
+        <div class="item-card">
+          <code>${esc(item.new_chunk_id)}</code> trùng <code>${esc(item.existing_chunk_id)}</code> — ${esc(item.reason)}
+        </div>
+      `).join("") || "<i>Không có chunk trùng lặp SHA-256.</i>";
+    }
+
+    function collectHumanDecision(decisionType) {
+      const approved_new_ids = [];
+      document.querySelectorAll(".chk-new:checked").forEach(el => approved_new_ids.push(el.dataset.rev));
+
+      const approved_updates = [];
+      document.querySelectorAll("[data-upd-rev]").forEach(card => {
+        approved_updates.push({
+          review_id: card.dataset.updRev,
+          selected: card.querySelector(".chk-upd").checked,
+          chosen_mode: card.querySelector(".sel-upd-mode").value,
+        });
+      });
+
+      const approved_expiries = [];
+      document.querySelectorAll("[data-exp-rev]").forEach(card => {
+        approved_expiries.push({
+          review_id: card.dataset.expRev,
+          selected: card.querySelector(".chk-exp").checked,
+          expiry_settings: {
+            expiry_mode: card.querySelector(".exp-mode").value,
+            effective_date: card.querySelector(".exp-date").value.trim(),
+            scope: card.querySelector(".exp-scope").value,
+            propagate_to_semantics: card.querySelector(".exp-prop").checked,
+            handle_incoming_links: card.querySelector(".exp-links").value,
+            expiry_reason: card.querySelector(".exp-reason").value.trim(),
+          },
+        });
+      });
+
+      return {
+        session_id: currentSessionId,
+        decision: decisionType,
+        approved_new_ids,
+        approved_updates,
+        approved_expiries,
+        admin_note: document.getElementById("adminNote").value.trim(),
+      };
+    }
+
+    document.getElementById("btnRun").addEventListener("click", async () => {
+      document.getElementById("runMeta").textContent = "Đang gọi DeepSeek Tool-Calling thật trên Mock RAM (vui lòng chờ 3–15s)...";
+      document.getElementById("toolLog").textContent = "Đang chạy...";
+      document.getElementById("resultOut").textContent = "Đang chờ dừng tại LangGraph interrupt()...";
+      try {
+        const res = await fetch(`${API_BASE}/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            scenario: document.getElementById("scenario").value,
+            today_iso: document.getElementById("todayIso").value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (data.status !== "PAUSED_FOR_REVIEW") {
+          document.getElementById("runMeta").textContent = "Lỗi: " + (data.error || JSON.stringify(data));
+          return;
+        }
+        currentSessionId = data.session_id;
+        document.getElementById("runMeta").textContent =
+          `Hoàn tất phân tích trong ${data.elapsed_ms}ms | Đang tạm dừng tại LangGraph interrupt() | session=${data.session_id} | Mock Qdrant: 100% RAM (0 ghi thật)`;
+        document.getElementById("toolLog").textContent = JSON.stringify(data.tool_call_history, null, 2);
+        renderReviewBatch(data.review_batch);
+        document.getElementById("resultOut").textContent = JSON.stringify(
+          { validation_errors: data.validation_errors, audit_logs: data.audit_logs },
+          null,
+          2
+        );
+      } catch (err) {
+        document.getElementById("runMeta").textContent = "Lỗi kết nối test_server.py: " + err.message;
+      }
+    });
+
+    async function sendDecision(decisionType) {
+      if (!currentSessionId) return;
+      document.getElementById("resultOut").textContent = "Đang gửi Command(resume=...) vào LangGraph...";
+      const payload = collectHumanDecision(decisionType);
+      const res = await fetch(`${API_BASE}/resume`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      document.getElementById("resultOut").textContent = JSON.stringify(data, null, 2);
+      if (data.applied_summary && data.applied_summary.status === "applied") {
+        lastBatchId = data.applied_summary.batch_id;
+        document.getElementById("btnRollback").style.display = "inline-block";
+      }
+    }
+
+    document.getElementById("btnApply").addEventListener("click", () => sendDecision("apply_batch"));
+    document.getElementById("btnCancel").addEventListener("click", () => sendDecision("cancel"));
+    document.getElementById("btnRollback").addEventListener("click", async () => {
+      if (!currentSessionId || !lastBatchId) return;
+      const res = await fetch(`${API_BASE}/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: currentSessionId, batch_id: lastBatchId }),
+      });
+      document.getElementById("resultOut").textContent = JSON.stringify(await res.json(), null, 2);
+    });
+  </script>
+</body>
+</html>
