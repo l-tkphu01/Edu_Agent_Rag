@@ -74,9 +74,10 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
-# Bỏ dấu # nếu không muốn đẩy kho PDF luật gốc dung lượng lớn lên Git:
-# *.pdf
-# data/raw/
+# Không đẩy kho file PDF/DOC gốc dung lượng lớn (~300 MB) và output sinh tự động lên Git:
+ingestion_chunk/raw_data_chunk/raw/
+ingestion_chunk/output/
+public/laws/
 
 # ============================================================
 # 5. Python

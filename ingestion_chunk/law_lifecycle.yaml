@@ -1,0 +1,31 @@
+# Bảng quản lý vòng đời văn bản luật trong kho 77 tài liệu (Edu_Agent_Rag)
+# Dùng để gán chính xác trường `status` ("active" | "amended" | "expired")
+# và `replaced_by_chunk_id` theo đúng đặc tả 13 field Parent / 5 field Semantic.
+
+# 1. Danh sách văn bản đã HẾT HIỆU LỰC hoàn toàn (status = "expired")
+# Mọi truy vấn Qdrant của Node 3 luôn lọc `status != "expired"`.
+expired_laws:
+  - so_hieu: "05/2025/TT-BGDĐT"
+    reason: "Đã bị thay thế hoàn toàn bởi Thông tư 99/2026/TT-BGDĐT (Điều 17, hiệu lực từ 30/11/2026)."
+    replaced_by_so_hieu: "99/2026/TT-BGDĐT"
+
+# 2. Ánh xạ văn bản gốc -> Văn bản hợp nhất (VBHN) hiện có cùng trong kho
+# Khi chunk của văn bản gốc khớp Điều/Khoản/Điểm với VBHN mới hơn:
+#   - status của chunk gốc = "amended"
+#   - replaced_by_chunk_id = chunk_id tương ứng trong VBHN (để Node 3 tự nhảy sang bản hợp nhất)
+consolidated_mappings:
+  - source_so_hieu: "43/2019/QH14"
+    target_so_hieu: "72/VBHN-VPQH"
+    note: "Luật Giáo dục 2019 (43/2019/QH14) đã được hợp nhất cùng Luật 123/2025/QH15 vào 72/VBHN-VPQH (25/03/2026)."
+
+  - source_so_hieu: "73/2025/QH15"
+    target_so_hieu: "87/VBHN-VPQH"
+    note: "Luật Nhà giáo 73/2025/QH15 đã được hợp nhất vào 87/VBHN-VPQH (27/03/2026)."
+
+  - source_so_hieu: "29/2024/TT-BGDĐT"
+    target_so_hieu: "04/VBHN-BGDĐT"
+    note: "Thông tư 29/2024/TT-BGDĐT về dạy thêm, học thêm đã được sửa đổi bởi 19/2026/TT-BGDĐT và hợp nhất vào 04/VBHN-BGDĐT (24/04/2026)."
+
+# 3. Ghi chú các văn bản chuẩn bị có hiệu lực trong tương lai gần (chưa hết hiệu lực tại 12/2026):
+# - 293/2025/NĐ-CP vẫn còn hiệu lực đến hết 31/12/2026; từ 01/01/2027 sẽ do 399/2026/NĐ-CP thay thế.
+#   Khi sang năm 2027, chỉ cần chuyển "293/2025/NĐ-CP" lên mục expired_laws và chạy lại pipeline.

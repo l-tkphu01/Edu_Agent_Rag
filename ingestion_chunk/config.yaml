@@ -1,0 +1,69 @@
+# Cấu hình chốt Cách B: Parent = Nguyên 1 Điều (ngưỡng theo TOKEN bge-m3) + Semantic bge-m3
+# Tuyệt đối KHÔNG dán API key thật vào file này — chỉ khai báo tên biến môi trường trong .env
+
+paths:
+  raw_markdown_dir: ingestion_chunk/raw_data_chunk/markdown
+  raw_source_dir: ingestion_chunk/raw_data_chunk/raw
+  nguon_dan_file: ingestion_chunk/raw_data_chunk/NGUON_DAN.md
+  lifecycle_file: ingestion_chunk/law_lifecycle.yaml
+  public_laws_dir: public/laws
+  public_url_prefix: /public/laws
+  output_dir: ingestion_chunk/output
+  public_manifest_file: ingestion_chunk/output/public_manifest.json
+  parents_jsonl_file: ingestion_chunk/output/parent_chunks.jsonl
+  semantics_jsonl_file: ingestion_chunk/output/semantic_chunks.jsonl
+  sentence_cache_file: ingestion_chunk/output/sentence_emb_cache.jsonl
+  embedding_cache_file: ingestion_chunk/output/embedding_cache.jsonl
+  audit_report_file: ingestion_chunk/output/chunk_audit_report.json
+
+chunking:
+  # --- Phần 1: Parent Chunk phân cấp 4 trường hợp (theo NGƯỠNG TOKEN bge-m3, chống truncate âm thầm) ---
+  # Trường hợp 1: Nguyên 1 Điều nếu <= 1.200 tokens (~4.000 ký tự văn xuôi VN sạch -> giữ trọn ~95% số Điều)
+  # Trường hợp 2 & 3: Điều > 1.200 tokens -> tự tách fallback xuống Khoản / Điểm / Phần <= 1.200 tokens
+  max_parent_tokens: 1200
+  # Trường hợp 4: Phụ lục / Bảng biểu -> trần riêng <= 900 tokens (bảng nhiều dấu "|" tốn ~2.1x token)
+  max_annex_tokens: 900
+  # Độ dài ký tự tối thiểu của 1 Parent Chunk (tránh mảnh rỗng)
+  min_parent_chars: 40
+
+  # --- Phần 2: Semantic Chunk tối giản theo BAAI/bge-m3 (4 tham số theo ngưỡng TOKEN) ---
+  # Chế độ: "bge_m3" (đo cosine câu liền kề bằng baai/bge-m3) hoặc "rule_based" (chạy offline)
+  semantic_mode: bge_m3
+  # 1. Chỉ tách Semantic khi Parent >= 140 tokens (~500 ký tự); Parent ngắn giữ nguyên
+  semantic_min_parent_tokens: 140
+  # 2. Ngưỡng cắt ngữ nghĩa thực nghiệm trên bge-m3: cos(đơn vị i, đơn vị i+1) < 0.60 -> cắt chunk mới
+  semantic_similarity_threshold: 0.60
+  # 3. Ngưỡng tối thiểu 1 đoạn nội dung Semantic (~45 tokens ≈ 160 ký tự) để chống cắt quá vụn
+  semantic_min_tokens: 45
+  # 4. Ngưỡng tối đa 1 đoạn nội dung Semantic (~280 tokens ≈ 950 ký tự văn xuôi / 480 ký tự bảng)
+  semantic_max_tokens: 280
+  # Bắt buộc gắn tiêu đề [Tên luật | Điều - Khoản] (+ câu dẫn Khoản nếu tách từ Điểm) vào mỗi Semantic Chunk
+  semantic_prepend_clause_header: true
+
+embedding:
+  provider: openrouter
+  model_name: baai/bge-m3
+  api_address: https://openrouter.ai/api/v1/embeddings
+  api_key_env: OPENROUTER_API_KEY
+  dimensions: 1024
+  batch_size: 100
+  timeout_sec: 45
+  max_retries: 3
+  retry_backoff_sec: 2.0
+
+bm25:
+  # Tham số BM25 chuẩn cho văn bản luật tiếng Việt (đồng bộ hoàn toàn với 3_nodeHybridRetrieve)
+  k1: 1.5
+  b: 0.75
+  avg_doc_tokens: 180.0
+  # Kích thước không gian hash chỉ số sparse (2^31 - 1) để không cần file từ điển dùng chung
+  hash_space: 2147483647
+
+qdrant:
+  url_env: QDRANT_URL
+  default_url: http://127.0.0.1:6333
+  collection_name: edu_law_bge_m3
+  dense_vector_name: dense
+  sparse_vector_name: bm25
+  upsert_batch_size: 64
+  timeout_sec: 30

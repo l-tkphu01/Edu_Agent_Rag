@@ -11,7 +11,7 @@
 | :--- | :--- |
 | **Tên thư mục node** | **`2_nodeTaskOrchestrator/`** + **`3_nodeHybridRetrieve/`** *(đã xóa 4 khung cũ: `2_nodeCertaintyCheck`, `3_nodeQueryRefine`, `4_nodeQueryExpand`, `5_nodeVectorRetrieve`)* |
 | **Vector Database** | **Qdrant** (`qdrant/qdrant:latest`, Docker container `edu-qdrant`, REST `6333` / gRPC `6334`, volume `qdrant_storage`) |
-| **Loại chunking** | **Semantic Chunk + Parent Chunk** *(cả 2 loại, theo **Điểm – Điều – Khoản**)* |
+| **Loại chunking** | **Cách B: Parent Chunk = Nguyên `1 Điều` (`<= 1.200` tok, fallback `Khoản/Điểm` cho Điều siêu dài & `<= 900` tok cho Phụ lục) + Semantic Chunk (`BAAI/bge-m3`, `tau = 0.60`)** |
 | **Metadata của chunk** | **Tối giản tách 2 tầng:** **Parent Chunk `13` field** · **Semantic Chunk `5` field** *(đã bỏ `embedding_model` & `expiry_date`, giữ `updated_at`, đổi `references_updated_at` → `replaced_by_chunk_id` — mục 5.2)* |
 | **Lọc hiệu lực mặc định** | **Mọi truy vấn Qdrant luôn lọc `status != "expired"`** *(`must_not: status == "expired"`)* |
 | **Chiến lược mở rộng truy vấn** | **`1` câu gốc (`q_main`) + `1` câu rewrite về chính sách pháp luật (`q_policy`) = `2` queries / mỗi `Qi`** |
@@ -136,7 +136,8 @@ Nhận `1` `task_package` (`q_main` + `q_policy`):
    - Gộp cả **`20`** ứng viên bằng **RRF (`FusionQuery(fusion=Fusion.RRF)`)** trên cả Semantic Chunk & Parent Chunk.
    - **Ánh xạ Semantic → Parent Chunk (`parent_chunk_id`):** nếu kết quả trúng có `parent_chunk_id` (tức Semantic Chunk), tính `UUIDv5(parent_chunk_id)` gọi `client.retrieve(ids=[...])` lấy thẳng **Parent Chunk** (giữ điểm RRF cao nhất nếu nhiều Semantic Chunk cùng trỏ về 1 Parent); nếu không có `parent_chunk_id` thì dùng trực tiếp chính chunk đó.
    - **Tự map chunk thay thế (`replaced_by_chunk_id`):** nếu Parent Chunk có `status == "amended"` và `replaced_by_chunk_id != null`, tự động lấy thẳng chunk thay thế theo `replaced_by_chunk_id` *(giới hạn `max_ref_hops: 3` chống vòng lặp; bỏ qua nếu bản thay thế có `status == "expired"`)*.
-   - Khử trùng cuối theo **`content_sha256`** và trả về **đúng `5` chunk Parent** có điểm RRF cao nhất.
+   - Khử trùng cuối theo **`parent_chunk_id` & `content_sha256`**, áp **Context Builder** giới hạn ngân sách token (`max_context_tokens`, VD `4.500` tok) và trả về **tối đa `5` chunk Parent** (không lặp cùng 1 Điều nhiều lần dù nhiều Semantic Chunk cùng khớp) đưa vào `6_nodeMainAnswer`.
+   - **Lưu ý dẫn chiếu chéo (Cross-Reference) & Legal Versioning:** Parent nguyên Điều giải quyết tham chiếu nội bộ giữa các Khoản trong cùng Điều; tham chiếu sang Điều/văn bản khác tận dụng trường `law_references` + quản lý độc lập bản gốc / bản sửa đổi / VBHN (`replaced_by_chunk_id` khớp cấu trúc chi tiết).
    - **Chốt an toàn số hiệu điều luật:** nếu `q_main` gọi đích danh số hiệu văn bản/Điều (`Điều 85`, `NĐ 81/2021`) mà `BM25` khớp `rank 1` nhưng chưa lọt `top 5`, tự giữ vào vị trí cuối để không bỏ sót điều luật được gọi tên trực tiếp.
 
 ### 5.2. Schema Metadata chốt tối giản (tách riêng Parent & Semantic)
