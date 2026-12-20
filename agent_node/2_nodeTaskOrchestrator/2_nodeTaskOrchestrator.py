@@ -113,6 +113,11 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
     if not api_key:
         raise RuntimeError(f"Thiếu biến môi trường {cfg.get('api_key_env')}.")
 
+    # Kiểm tra URL an toàn theo RULES.md (chỉ cho phép https://, http://localhost, http://127.0.0.1)
+    api_address = str(cfg.get("api_address") or "").strip()
+    if not api_address.startswith(("https://", "http://localhost", "http://127.0.0.1")):
+        raise ValueError(f"api_address không an toàn: {api_address}")
+
     timeout_sec = float(cfg.get("timeout_sec", 15))
     if cfg.get("provider") == "openrouter":
         from langchain_openrouter import ChatOpenRouter
@@ -469,6 +474,7 @@ def _tong_hop_meta_node2(
     else:
         status = "all_failed"
 
+    # Cú pháp :.1f làm tròn tổng thời gian chạy còn 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
         "status": status,

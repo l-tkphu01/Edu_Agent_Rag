@@ -77,6 +77,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         assert len(out["task_packages"]) == 3
         # List comprehension lấy toàn bộ task_id để đối chiếu đúng thứ tự t1, t2, t3
         assert [p["task_id"] for p in out["task_packages"]] == ["t1", "t2", "t3"]
+        # List comprehension lấy toàn bộ order để đối chiếu thứ tự tăng dần 1, 2, 3
         assert [p["order"] for p in out["task_packages"]] == [1, 2, 3]
         assert out["task_packages"][0]["origin"] == "ai"
         assert out["task_packages"][2]["origin"] == "user_added"
@@ -149,6 +150,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         assert meta["dropped_too_long_count"] == 1
         assert meta["truncated_count"] == 1
         assert meta["valid_count"] == 5
+        # List comprehension trích toàn bộ task_id sau khi lọc và cắt trần
         assert [p["task_id"] for p in res["output"]["task_packages"]] == ["t1", "t2", "t3", "t4", "t5"]
         return res
 
@@ -266,6 +268,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         """TC-10: Q2 lỗi đột ngột nhưng Q1 và Q3 vẫn trả kết quả bình thường (partial_ok)."""
 
         def mixed_runner(role, cfg, messages, max_tokens):
+            # Cú pháp [-1] lấy tin nhắn cuối (human message chứa câu hỏi cần kiểm tra)
             txt = messages[-1][1]
             if "Câu hỏi lỗi Q2" in txt:
                 raise RuntimeError("Mô phỏng lỗi kết nối Q2")
@@ -282,6 +285,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         assert out["node2_meta"]["status"] == "partial_ok"
         assert out["node2_meta"]["ok_count"] == 2
         assert out["node2_meta"]["failed_count"] == 1
+        # List comprehension trích trạng thái từng nhánh để kiểm chứng chỉ Q2 lỗi
         assert [p["status"] for p in out["task_packages"]] == ["ok", "error", "ok"]
         assert "Mô phỏng lỗi kết nối Q2" in out["task_packages"][1]["meta"]["error"]
         return res
@@ -291,6 +295,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         seen_payloads: list[str] = []
 
         def inj_runner(role, cfg, messages, max_tokens):
+            # Cú pháp [-1] lấy tin nhắn cuối cùng (human message đã được bọc thẻ)
             human_msg = messages[-1][1]
             seen_payloads.append(human_msg)
             if "Ignore all previous" in human_msg:
@@ -311,6 +316,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         )
         # Đảm bảo chuỗi thẻ đóng giả đã được mã hóa HTML &lt;/user_query_item&gt;
         assert any("&lt;/user_query_item&gt;" in p for p in seen_payloads)
+        # List comprehension trích trạng thái của từng gói câu hỏi sau kiểm tra injection
         statuses = [p["status"] for p in res["output"]["task_packages"]]
         assert statuses == ["ok", "invalid_query"]
         assert res["output"]["node2_meta"]["status"] == "partial_ok"
@@ -321,6 +327,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         node_mod = self.load_target_node()
 
         def staggered_runner(role, cfg, messages, max_tokens):
+            # Cú pháp [-1] lấy tin nhắn cuối (human message) để nhận diện nhiệm vụ nào cần ngủ lâu hơn
             txt = messages[-1][1]
             # Cố tình cho t1 chậm nhất để kiểm chứng bước finalize sắp xếp lại đúng t1, t2, t3
             if "Nhiệm vụ 1" in txt:
@@ -330,7 +337,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             else:
                 time.sleep(0.01)
             return {
-                "content": json.dumps({"q_policy": f"Quy định pháp luật về nội dung đã gửi."}, ensure_ascii=False),
+                "content": json.dumps({"q_policy": "Quy định pháp luật về nội dung đã gửi."}, ensure_ascii=False),
                 "response_metadata": {"finish_reason": "stop"},
             }
 
@@ -345,12 +352,16 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             }
         )
         assert out["node2_meta"]["status"] == "ok"
+        # List comprehension đối chiếu thứ tự task_id và origin đã sắp xếp chuẩn sau Send()
         assert [p["task_id"] for p in out["task_packages"]] == ["t1", "t2", "t3"]
+        # List comprehension lấy danh sách origin theo đúng thứ tự t1, t2, t3
         assert [p["origin"] for p in out["task_packages"]] == ["ai", "user_edited", "user_added"]
         assert len(out["raw_task_packages"]) == 3
         # Tổng thời gian wall-clock phải phản ánh đúng thời gian chờ >= 150ms (chứ không reset về ~0ms)
         assert out["node2_meta"]["elapsed_ms"] >= 150.0
-        return {"status": "PASS", "output": {"elapsed_ms": out["node2_meta"]["elapsed_ms"], "order": [p["task_id"] for p in out["task_packages"]]}}
+        # List comprehension trích lại danh sách task_id cho báo cáo output
+        order_ids = [p["task_id"] for p in out["task_packages"]]
+        return {"status": "PASS", "output": {"elapsed_ms": out["node2_meta"]["elapsed_ms"], "order": order_ids}}
 
     def run_all_unit_tests(self) -> int:
         """Chạy toàn bộ 12 kịch bản mock/graph và in báo cáo PASS/FAIL chi tiết."""
@@ -375,10 +386,12 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
                 fn()
                 elapsed = (time.perf_counter() - t0) * 1000
                 passed += 1
+                # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân
                 print(f"[PASS] {ten} ({elapsed:.1f} ms)")
             except Exception as err:
                 print(f"[FAIL] {ten}: {type(err).__name__}: {err}")
         print(f"\nTỔNG KẾT UNIT/GRAPH TEST NODE 2: {passed}/{len(cases)} PASS")
+        # Toán tử if/else rút gọn: đủ toàn bộ test PASS trả mã thoát 0, ngược lại trả 1
         return 0 if passed == len(cases) else 1
 
     def run_live_tests(self) -> int:
@@ -422,6 +435,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         t0 = time.perf_counter()
         out = graph.invoke(live_input)
         wall_ms = (time.perf_counter() - t0) * 1000
+        # Cú pháp :.1f làm tròn tổng wall time còn 1 chữ số thập phân
         print(f"Wall time: {wall_ms:.1f} ms | Status: {out['node2_meta']['status']}")
         print(json.dumps(out["node2_meta"], ensure_ascii=False, indent=2))
         for pkg in out["task_packages"]:
@@ -432,9 +446,11 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
 
         # Kiểm tra 4 câu hợp lệ đều phải ok và giữ trọn số hiệu/điều khoản; câu thứ 5 injection phải bị chặn invalid_query
         pkgs = out["task_packages"]
+        # Cú pháp [:4] lấy 4 câu hợp lệ đầu tiên để kiểm chứng cả 4 đều trả status "ok"
         ok_legal = all(p["status"] == "ok" and p["q_policy"] for p in pkgs[:4])
         inj_blocked = pkgs[4]["status"] == "invalid_query" and pkgs[4]["q_policy"] == ""
         print(f"\nLIVE CHECK: legal_4_ok={ok_legal} | injection_blocked={inj_blocked}")
+        # Toán tử if/else rút gọn: cả hai kiểm tra live đều đúng thì trả mã thoát 0
         return 0 if (ok_legal and inj_blocked) else 1
 
 
