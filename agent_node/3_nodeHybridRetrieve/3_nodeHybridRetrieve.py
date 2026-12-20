@@ -706,7 +706,7 @@ def truy_van_mot_task(
             status_cuoi = "partial_ok"
 
         # Đánh dấu độ liên quan thấp (câu hỏi ngoài phạm vi kho luật) để Node 6 không trả lời bừa
-        nguong_lien_quan = float(cfg["fusion"].get("low_relevance_cosine_threshold", 0.5))
+        nguong_lien_quan = float(cfg["fusion"].get("low_relevance_cosine_threshold", 0.55))
         # List comprehension lấy điểm Cosine với q_main của toàn bộ Parent trả về
         cac_diem_cos = [float(c["cosine_score_q_main"]) for c in tat_ca_parent]
         # Toán tử if/else rút gọn: không có chunk nào thì coi điểm cao nhất bằng 0.0

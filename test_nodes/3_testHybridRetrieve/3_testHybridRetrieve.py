@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import json
 import os
+# Giới hạn luồng OpenBLAS trước khi nạp numpy/qdrant-client để tránh lỗi cấp phát RAM trên Windows
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import sys
 import time
 from typing import Any
@@ -557,7 +559,7 @@ class HybridRetrieveNodeTester(BaseNodeTester):
         node_mod.xoa_dem_embedding()
 
     def run_tc15_low_relevance_flag(self) -> None:
-        """TC-15 (hồi quy H11): câu hỏi ngoài kho luật (Cosine cao nhất < 0.5) được gắn cờ low_relevance."""
+        """TC-15 (hồi quy H11): câu hỏi ngoài kho luật (Cosine cao nhất < 0.55) được gắn cờ low_relevance."""
         node_mod = self.load_target_node()
         node_mod.xoa_dem_embedding()
         # 10 Parent đều nằm ở chiều 1, câu hỏi nằm ở chiều 0 phụ nhỏ -> Cosine thấp
@@ -577,7 +579,7 @@ class HybridRetrieveNodeTester(BaseNodeTester):
         )
         meta = out["task_retrieval_results"][0]["meta"]
         assert meta["low_relevance"] is True
-        assert meta["max_cosine_q_main"] < 0.5
+        assert meta["max_cosine_q_main"] < 0.55
         assert out["node3_meta"]["low_relevance_count"] == 1
 
     def run_tc16_self_created_client_is_closed(self) -> None:

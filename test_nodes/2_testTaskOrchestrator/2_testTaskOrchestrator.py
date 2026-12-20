@@ -363,8 +363,32 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         order_ids = [p["task_id"] for p in out["task_packages"]]
         return {"status": "PASS", "output": {"elapsed_ms": out["node2_meta"]["elapsed_ms"], "order": order_ids}}
 
+    def run_tc13_checkpointer_multi_turn_no_accumulation(self) -> dict[str, Any]:
+        """TC-13 (hồi quy H1): 3 lượt cùng thread_id (ok -> ok -> cancel) không cộng dồn hay rò kết quả cũ."""
+        from langgraph.checkpoint.memory import MemorySaver
+
+        node_mod = self.load_target_node()
+        graph = node_mod.build_node2_graph(
+            checkpointer=MemorySaver(),
+            llm_runner=self._tao_runner_gia_lap({}),
+        )
+        thread_cfg = {"configurable": {"thread_id": "phien-node2-1"}}
+
+        out_1 = graph.invoke({"sub_queries": ["Câu lượt 1?"]}, thread_cfg)
+        out_2 = graph.invoke({"sub_queries": ["Câu lượt 2?"]}, thread_cfg)
+        out_3 = graph.invoke({"review_action": "cancel", "sub_queries": ["Câu bị hủy?"]}, thread_cfg)
+
+        assert len(out_1["task_packages"]) == 1
+        assert len(out_2["task_packages"]) == 1
+        assert len(out_2["raw_task_packages"]) == 1
+        assert out_2["task_packages"][0]["q_main"] == "Câu lượt 2?"
+        assert out_3["node2_meta"]["status"] == "cancelled"
+        assert out_3["task_packages"] == []
+        assert out_3["raw_task_packages"] == []
+        return {"status": "PASS", "output": {"turn2": out_2["task_packages"][0]["q_main"], "turn3_status": out_3["node2_meta"]["status"]}}
+
     def run_all_unit_tests(self) -> int:
-        """Chạy toàn bộ 12 kịch bản mock/graph và in báo cáo PASS/FAIL chi tiết."""
+        """Chạy toàn bộ 13 kịch bản mock/graph và in báo cáo PASS/FAIL chi tiết."""
         cases = [
             ("TC-01 Schema & thứ tự t1..t3", self.run_tc01_three_tasks_order_and_schema),
             ("TC-02 Rewrite 1 q_main + 1 q_policy", self.run_tc02_single_policy_rewrite),
@@ -378,6 +402,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             ("TC-10 Cô lập lỗi từng nhánh (partial_ok)", self.run_tc10_error_isolation_across_tasks),
             ("TC-11 Chống Indirect Prompt Injection", self.run_tc11_prompt_injection_tag_escape_and_invalid),
             ("TC-12 LangGraph Send() fan-out lệch thứ tự", self.run_tc12_langgraph_send_fanout_sorting_and_timing),
+            ("TC-13 Checkpointer 3 lượt không cộng dồn / không rò khi cancel", self.run_tc13_checkpointer_multi_turn_no_accumulation),
         ]
         passed = 0
         for ten, fn in cases:

@@ -11,7 +11,6 @@ Nhiệm vụ duy nhất (theo đặc tả 2_3_taskOrchestrator_hybridRetrieve.sp
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from operator import add
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
 import json
@@ -42,15 +41,30 @@ _SO_VA_DON_VI_RE = re.compile(
 _NAM_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
+def gop_task_co_reset(
+    danh_sach_cu: list[dict[str, Any]] | None,
+    danh_sach_moi: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Reducer LangGraph: nối kết quả các nhánh Send(); nhận None để xóa sạch kết quả lượt hỏi cũ.
+
+    Chống lỗi cộng dồn task_packages giữa các lượt hỏi khi chạy cùng thread_id với checkpointer.
+    """
+    # Nếu bước kiểm tra đầu vào gửi None -> bắt đầu lượt mới, xóa sạch dữ liệu lượt trước
+    if danh_sach_moi is None:
+        return []
+    # Toán tử 'or []' chuyển None (lần chạy đầu) thành danh sách rỗng trước khi nối
+    return list(danh_sach_cu or []) + list(danh_sach_moi)
+
+
 class Node2State(TypedDict, total=False):
-    """Schema State chuẩn LangGraph cho Node 2 (task_packages dùng Annotated[..., add] khi fan-out)."""
+    """Schema State chuẩn LangGraph cho Node 2 (raw_task_packages dùng reducer có reset khi fan-out)."""
 
     sub_queries: list[str]
     query_items: list[dict[str, str]]
     review_action: str
     validated_tasks: list[dict[str, Any]]
-    # Reducer add tự động nối kết quả từ nhiều nhánh Send() song song (có thể hoàn tất lệch thứ tự)
-    raw_task_packages: Annotated[list[dict[str, Any]], add]
+    # Reducer tự động nối kết quả các nhánh Send() song song và reset khi nhận None đầu mỗi lượt
+    raw_task_packages: Annotated[list[dict[str, Any]], gop_task_co_reset]
     # Danh sách cuối cùng đã sắp xếp chuẩn theo order t1..tN cho Node 3 đọc thẳng
     task_packages: list[dict[str, Any]]
     node2_meta: dict[str, Any]
@@ -563,6 +577,7 @@ def build_node2_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
         if str(state.get("review_action") or "").lower() == "cancel":
             return {
                 "validated_tasks": [],
+                "raw_task_packages": None,  # Reset kết quả cũ nếu cùng thread_id trên checkpointer
                 "node2_meta": {
                     "status": "cancelled",
                     "started_at": started_at,
@@ -588,10 +603,11 @@ def build_node2_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
                 "started_at": started_at,
                 "error": "Không có câu hỏi hợp lệ trong Task List.",
             }
-            return {"validated_tasks": [], "node2_meta": meta_rong}
+            return {"validated_tasks": [], "raw_task_packages": None, "node2_meta": meta_rong}
 
         return {
             "validated_tasks": validated,
+            "raw_task_packages": None,  # Reset kết quả lượt trước trước khi fan-out nhánh Send() mới
             # Unpacking **stats để giữ số liệu thống kê đầu vào sang bước finalize
             "node2_meta": {**stats, "status": "running", "started_at": started_at},
         }

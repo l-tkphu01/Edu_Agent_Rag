@@ -40,5 +40,5 @@ fusion:
   max_ref_hops: 3                      # Chống vòng lặp tham chiếu thay thế
   keep_exact_citation_bm25_top: 1      # Giữ chốt an toàn BM25 rank 1 khi q_main gọi đích danh số hiệu/Điều
   skip_task_statuses: [invalid_query]  # Chỉ bỏ qua task bị Node 2 chặn bảo mật; task 'error' vẫn truy xuất bằng q_main
-  low_relevance_cosine_threshold: 0.5  # Cosine cao nhất < 0.5 -> gắn cờ low_relevance (đo thật: ngoài lĩnh vực 0.37-0.45, trong lĩnh vực >= 0.6)
+  low_relevance_cosine_threshold: 0.55 # Cosine cao nhất < 0.55 -> gắn cờ low_relevance (đo 11 câu thật: ngoài lĩnh vực max 0.505, trong lĩnh vực min 0.623)
   max_workers: 5                       # Chạy song song tối đa 5 nhánh task độc lập
