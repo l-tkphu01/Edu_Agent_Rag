@@ -1,0 +1,25 @@
+{
+  "review_action": "confirm",
+  "query_items": [
+    {
+      "id": "q1",
+      "text": "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+      "origin": "ai"
+    },
+    {
+      "id": "q2",
+      "text": "Theo Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14, sau 02 năm tốt nghiệp không công tác ngành giáo dục thì bồi hoàn ra sao?",
+      "origin": "ai"
+    },
+    {
+      "id": "u1",
+      "text": "Giáo viên mầm non tập sự có được hưởng phụ cấp ưu đãi nghề không?",
+      "origin": "user_added"
+    }
+  ],
+  "sub_queries": [
+    "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+    "Theo Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14, sau 02 năm tốt nghiệp không công tác ngành giáo dục thì bồi hoàn ra sao?",
+    "Giáo viên mầm non tập sự có được hưởng phụ cấp ưu đãi nghề không?"
+  ]
+}
