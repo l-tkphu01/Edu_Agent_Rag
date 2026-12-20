@@ -18,7 +18,7 @@ const DEFAULT_USER = {
   initials: "MN",
 };
 
-export function LawChatApp() {
+export function LawChatApp({ onOpenAdmin }) {
   const [sessions, setSessions] = useState(INITIAL_SESSIONS);
   const [activeSessionId, setActiveSessionId] = useState(INITIAL_SESSIONS[0].id);
   const [input, setInput] = useState("");
@@ -378,6 +378,7 @@ export function LawChatApp() {
         onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
         onOpenCite={handleOpenCite}
+        onOpenAdmin={onOpenAdmin}
         loggedIn={loggedIn}
         user={user}
         onOpenLogin={() => setLoginOpen(true)}

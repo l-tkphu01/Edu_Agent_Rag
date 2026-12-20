@@ -8,6 +8,7 @@ export function Sidebar({
   onSelectSession,
   onNewChat,
   onOpenCite,
+  onOpenAdmin,
   loggedIn,
   user,
   onOpenLogin,
@@ -117,6 +118,16 @@ export function Sidebar({
       </div>
 
       <div className="side-footer">
+        {onOpenAdmin && (
+          <button
+            type="button"
+            className="btn-auth"
+            style={{ width: "100%", marginBottom: 10 }}
+            onClick={onOpenAdmin}
+          >
+            Quản trị Chunking
+          </button>
+        )}
         {loggedIn ? (
           <div className="account-row">
             <div className="avatar">{user.initials}</div>

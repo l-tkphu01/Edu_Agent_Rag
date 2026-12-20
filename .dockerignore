@@ -12,6 +12,10 @@ logs
 *.sqlite
 *.sqlite3
 node_modules
+frontend/node_modules
+ingestion_chunk/raw_data_chunk
+ingestion_chunk/output
+public/laws
 .vscode
 .idea
 *.bak

@@ -1,0 +1,834 @@
+"""Backend HTTP đa luồng hợp nhất cho Edu_Agent_Rag (chạy trên 0.0.0.0:8010 trong Docker).
+
+Cung cấp đầy đủ 3 nhóm route trên 1 cổng duy nhất (không cần cài thêm FastAPI/Uvicorn):
+1. Static UI (frontend/dist/) : phục vụ Giao diện Hỏi đáp (/) và Giao diện Admin (/admin).
+2. Node 1 API (giữ tương thích) : /test/1_nodeQueryRewrite, /cancel, /review.
+3. Admin Chunking API (Qdrant thật):
+   - GET  /admin/overview                : thống kê trực tiếp collection edu_law_bge_m3.
+   - GET  /admin/chunks                  : tra cứu, lọc & xem metadata 13/5 field trong Qdrant.
+   - GET  /admin/pending-reviews         : danh sách các lô đang chờ admin duyệt.
+   - GET  /admin/pending-reviews/<id>    : chi tiết 1 lô (tách rõ Cần lưu ý & Tự động cho qua).
+   - POST /admin/ingest/analyze          : chạy agent_update_chunk (DeepSeek thật) -> dừng chờ duyệt.
+   - POST /admin/ingest/decision         : duyệt chọn lọc / duyệt hàng loạt / hủy (ghi log & rollback snapshot).
+   - GET  /admin/logs                    : lịch sử log admin kèm cờ rollback.
+   - POST /admin/rollback                : hoàn tác nguyên lô theo batch_id trên Qdrant thật.
+   - GET  /admin/scheduled-expiries      : xem lịch hẹn hết hiệu lực trong pending_effective.yaml.
+   - POST /admin/scheduled-expiries/run  : kích hoạt các mục hết hiệu lực đã đến ngày.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import mimetypes
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+import yaml
+
+# Đường dẫn gốc dự án (/app trong Docker, e:\TLCN khi chạy local)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ADMIN_API_DIR = PROJECT_ROOT / "admin_api"
+AGENT_UPDATE_DIR = PROJECT_ROOT / "agent_update_chunk"
+INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
+TEST_NODES_DIR = PROJECT_ROOT / "test_nodes"
+NODE1_TEST_DIR = TEST_NODES_DIR / "1_testQueryRewrite"
+UPDATE_TEST_DIR = TEST_NODES_DIR / "test_agent_update_chunk"
+FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+
+for duong_dan in (str(ADMIN_API_DIR), str(AGENT_UPDATE_DIR), str(INGESTION_DIR), str(TEST_NODES_DIR)):
+    if duong_dan not in sys.path:
+        sys.path.insert(0, duong_dan)
+
+from admin_log import (
+    doc_phien_cho_duyet,
+    ghi_su_kien_admin,
+    lay_danh_sach_log_co_rollback,
+    lay_thoi_gian_hien_tai_vn,
+    liet_ke_phien_cho_duyet,
+    luu_phien_cho_duyet,
+    xoa_phien_cho_duyet,
+)
+from apply_scheduled_expiries import chay_kich_hoat_het_hieu_luc_hen_ngay
+from graph import build_update_chunk_graph
+from ingest_qdrant import nap_bien_moi_truong_tu_env
+from qdrant_applier import apply_human_batch_decision, rollback_batch
+from store import QdrantChunkStore
+
+# Đọc .env nếu chạy local ngoài Docker (trong Docker Compose đã truyền env_file)
+nap_bien_moi_truong_tu_env(PROJECT_ROOT / ".env")
+
+# Các đường dẫn dữ liệu bền vững (được mount volume trong docker-compose.yml)
+OUTPUT_DIR = INGESTION_DIR / "output"
+ADMIN_EVENTS_PATH = OUTPUT_DIR / "admin_events.jsonl"
+AUDIT_LOG_PATH = OUTPUT_DIR / "update_audit_log.jsonl"
+PENDING_REVIEWS_DIR = OUTPUT_DIR / "pending_reviews"
+UPLOADED_DOCS_DIR = OUTPUT_DIR / "uploaded_docs"
+LIFECYCLE_PATH = INGESTION_DIR / "law_lifecycle.yaml"
+PENDING_EFFECTIVE_PATH = INGESTION_DIR / "pending_effective.yaml"
+INGESTION_CONFIG_PATH = INGESTION_DIR / "config.yaml"
+
+# Múi giờ Việt Nam (UTC+7)
+_VN_TZ = timezone(timedelta(hours=7))
+
+# Khóa quản lý hủy request đang chạy cho Node 1
+_CANCEL_LOCK = threading.Lock()
+_ACTIVE_REQUESTS: dict[str, threading.Event] = {}
+
+# Cache nhẹ danh sách payload khi browse Admin (tự làm mới mỗi khi có ghi/rollback/xóa)
+_CACHE_LOCK = threading.Lock()
+_CHUNKS_CACHE: dict[str, Any] = {"loaded_at": 0.0, "points": []}
+_CACHE_TTL_SEC = 15.0
+
+
+def _tao_qdrant_store_that() -> QdrantChunkStore:
+    """Khởi tạo QdrantChunkStore kết nối trực tiếp container Qdrant theo biến môi trường."""
+    cfg_ing = yaml.safe_load(INGESTION_CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg_qdrant = cfg_ing["qdrant"]
+    cfg_emb = cfg_ing["embedding"]
+    # Ưu tiên QDRANT_URL trong env (http://qdrant:6333 khi chạy Docker Compose)
+    qdrant_url = (os.getenv(str(cfg_qdrant["url_env"])) or str(cfg_qdrant["default_url"])).strip()
+    return QdrantChunkStore(
+        qdrant_url=qdrant_url,
+        collection_name=str(cfg_qdrant["collection_name"]),
+        dense_vector_name=str(cfg_qdrant["dense_vector_name"]),
+        sparse_vector_name=str(cfg_qdrant["sparse_vector_name"]),
+        embedding_config=cfg_emb,
+    )
+
+
+def _xoa_cache_chunks() -> None:
+    """Làm mới cache sau mỗi lần duyệt cập nhật, rollback hoặc chạy hết hiệu lực."""
+    with _CACHE_LOCK:
+        _CHUNKS_CACHE["loaded_at"] = 0.0
+        _CHUNKS_CACHE["points"] = []
+
+
+def _lay_toan_bo_payload_qdrant(store: QdrantChunkStore, force_refresh: bool = False) -> list[dict[str, Any]]:
+    """Đọc toàn bộ payload trong edu_law_bge_m3 (chỉ giữ trường cần cho trang Admin, có cache 15s)."""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if (not force_refresh) and _CHUNKS_CACHE["points"] and (now - _CHUNKS_CACHE["loaded_at"] < _CACHE_TTL_SEC):
+            return _CHUNKS_CACHE["points"]
+
+    tat_ca: list[dict[str, Any]] = []
+    offset = None
+    while True:
+        cac_diem, offset = store.client.scroll(
+            collection_name=store.collection_name,
+            limit=512,
+            offset=offset,
+            with_payload=True,
+            with_vectors=False,
+        )
+        for diem in cac_diem:
+            if diem.payload:
+                tat_ca.append(dict(diem.payload))
+        if offset is None:
+            break
+
+    with _CACHE_LOCK:
+        _CHUNKS_CACHE["loaded_at"] = time.monotonic()
+        _CHUNKS_CACHE["points"] = tat_ca
+    return tat_ca
+
+
+def _tach_nhom_duyet_admin(
+    review_batch: dict[str, Any],
+    validation_errors: list[str],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Phân tách ReviewBatch thành đúng 2 nhóm dễ hiểu cho Admin:
+
+    1. attention_required (Cần lưu ý / Bắt buộc xem duyệt):
+       - OCR_REVIEW     (lỗi chính tả / xót chữ OCR — mặc định CHẶN không nạp DB)
+       - UPDATE_REPLACE (luật thay thế / sửa đổi / bổ sung 1 phần)
+       - EXPIRE         (luật hết hạn / bãi bỏ kèm expiry_settings chi tiết)
+       - SKIPPED        (trùng lặp content_sha256)
+       - validation_errors (nếu có cảnh báo kiểm định)
+    2. auto_pass (Phù hợp — Tự động cho qua):
+       - Các chunk NEW hợp lệ, sạch lỗi OCR, không cảnh báo, không sửa/thay thế/hết hạn.
+    """
+    groups = review_batch.get("groups") or {}
+    ocr_list = list(groups.get("OCR_REVIEW") or [])
+    upd_list = list(groups.get("UPDATE_REPLACE") or [])
+    exp_list = list(groups.get("EXPIRE") or [])
+    skip_list = list(groups.get("SKIPPED") or [])
+    new_list = list(groups.get("NEW") or [])
+
+    # Các chunk mới nằm trong danh sách NEW đều đã qua kiểm tra schema + OCR
+    auto_pass: list[dict[str, Any]] = []
+    for item in new_list:
+        ban_sao = dict(item)
+        ban_sao["selected"] = True
+        ban_sao["auto_pass"] = True
+        auto_pass.append(ban_sao)
+
+    attention_required = {
+        "OCR_REVIEW": ocr_list,
+        "UPDATE_REPLACE": upd_list,
+        "EXPIRE": exp_list,
+        "SKIPPED": skip_list,
+        "validation_errors": list(validation_errors or []),
+        "total_attention": (
+            len(ocr_list)
+            + len(upd_list)
+            + len(exp_list)
+            + len(skip_list)
+            + len(validation_errors or [])
+        ),
+    }
+    return (attention_required, auto_pass)
+
+
+def _chuan_hoa_ten_file_md(raw_name: str, so_hieu: str) -> str:
+    """Làm sạch tên tệp Markdown tải lên để lưu an toàn trong uploaded_docs/."""
+    ten_goc = raw_name.strip() or f"{so_hieu or 'van-ban-moi'}.md"
+    ten_goc = Path(ten_goc).name
+    ten_sach = re.sub(r"[^A-Za-z0-9._-]+", "-", ten_goc).strip("-")
+    if not ten_sach.lower().endswith(".md"):
+        ten_sach = f"{ten_sach}.md"
+    return ten_sach
+
+
+def _dam_bao_frontmatter_markdown(
+    markdown_text: str,
+    so_hieu: str,
+    original_law_name: str,
+    effective_date: str,
+) -> str:
+    """Nếu nội dung dán vào chưa có YAML frontmatter, tự ghép header tối thiểu để legal_chunker nhận diện chuẩn."""
+    noi_dung = markdown_text.lstrip("\ufeff").strip()
+    if noi_dung.startswith("---"):
+        return noi_dung + "\n"
+
+    dong_fm: list[str] = ["---"]
+    if so_hieu:
+        dong_fm.append(f'so_hieu: "{so_hieu}"')
+    if original_law_name:
+        dong_fm.append(f'ten_van_ban: "{original_law_name}"')
+    if effective_date:
+        dong_fm.append(f'ngay_ban_hanh: "{effective_date}"')
+    dong_fm.append("---")
+    dong_fm.append("")
+    dong_fm.append(noi_dung)
+    return "\n".join(dong_fm) + "\n"
+
+
+def _doc_pending_effective() -> list[dict[str, Any]]:
+    """Đọc danh sách lịch hẹn hết hiệu lực trong pending_effective.yaml."""
+    if not PENDING_EFFECTIVE_PATH.exists():
+        return []
+    try:
+        du_lieu = yaml.safe_load(PENDING_EFFECTIVE_PATH.read_text(encoding="utf-8")) or {}
+        if isinstance(du_lieu, dict) and isinstance(du_lieu.get("pending_expiries"), list):
+            return list(du_lieu["pending_expiries"])
+    except Exception:
+        return []
+    return []
+
+
+# --- Giữ nguyên các hàm hỗ trợ Node 1 từ test_nodes/test_server.py ---
+def _load_node1_tester():
+    """Nạp class QueryRewriteNodeTester từ file test của Node 1."""
+    test_py = NODE1_TEST_DIR / "1_testQueryRewrite.py"
+    spec = importlib.util.spec_from_file_location("node1_tester_mod", test_py)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.QueryRewriteNodeTester()
+
+
+def _demo_mock_llm_runner(role, cfg, messages, max_tokens):
+    """Mock runner dùng riêng khi client chủ động chọn _use_mock=true."""
+    human_text = messages[-1][1]
+    query_text = human_text.replace("<user_query>", "").replace("</user_query>", "").strip()
+    payload = {
+        "context_anchor": query_text,
+        "items": [
+            {"text": f"Quy định áp dụng cho: {query_text}"},
+            {"text": f"Điều kiện và trường hợp liên quan đến: {query_text}"},
+        ],
+    }
+    return {
+        "content": json.dumps(payload, ensure_ascii=False),
+        "response_metadata": {"finish_reason": "stop"},
+    }
+
+
+def _dang_ky_request(request_id: str) -> threading.Event:
+    event = threading.Event()
+    if request_id:
+        with _CANCEL_LOCK:
+            _ACTIVE_REQUESTS[request_id] = event
+    return event
+
+
+def _huy_request(request_id: str) -> bool:
+    if not request_id:
+        return False
+    with _CANCEL_LOCK:
+        event = _ACTIVE_REQUESTS.get(request_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+
+def _xoa_request(request_id: str, event: threading.Event) -> None:
+    if not request_id:
+        return
+    with _CANCEL_LOCK:
+        if _ACTIVE_REQUESTS.get(request_id) is event:
+            _ACTIVE_REQUESTS.pop(request_id, None)
+
+
+def _chay_co_the_huy(fn, cancel_event: threading.Event):
+    hop: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            hop.put((True, fn()))
+        except BaseException as err:
+            hop.put((False, err))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    while True:
+        if cancel_event.is_set():
+            return (True, None)
+        try:
+            thanh_cong, du_lieu = hop.get(timeout=0.05)
+            if thanh_cong:
+                return (False, du_lieu)
+            raise du_lieu
+        except queue.Empty:
+            continue
+
+
+class EduRagRequestHandler(BaseHTTPRequestHandler):
+    """Bộ xử lý HTTP thống nhất cho Chat UI, Node 1 và Trang Admin Quản lý Chunking."""
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Ghi gọn log HTTP ra stdout để dễ theo dõi qua `docker logs`
+        print(f"[HTTP] {self.address_string()} - {format % args}")
+
+    def _send_json(self, code: int, data: dict[str, Any]) -> None:
+        try:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def _send_file(self, file_path: Path) -> None:
+        mime, _ = mimetypes.guess_type(str(file_path))
+        content_type = mime or "application/octet-stream"
+        if content_type.startswith("text/") or content_type == "application/javascript":
+            content_type = f"{content_type}; charset=utf-8"
+        raw = file_path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api (dùng chung cho Vite dev và frontend/dist)
+        if path.startswith("/api/"):
+            # Cắt bỏ đúng 4 ký tự "/api" ở đầu đường dẫn
+            path = path[4:]
+        query = parse_qs(parsed.query)
+
+        try:
+            if path == "/health":
+                self._send_json(200, {"status": "ok"})
+                return
+
+            # --- Nhóm endpoint Admin GET ---
+            if path == "/admin/overview":
+                self._handle_admin_overview()
+                return
+
+            if path == "/admin/chunks":
+                self._handle_admin_chunks(query)
+                return
+
+            if path == "/admin/pending-reviews":
+                self._send_json(200, {"items": liet_ke_phien_cho_duyet(PENDING_REVIEWS_DIR)})
+                return
+
+            if path.startswith("/admin/pending-reviews/"):
+                # Cắt lấy phần session_id phía sau tiền tố "/admin/pending-reviews/"
+                session_id = path[len("/admin/pending-reviews/") :].strip()
+                du_lieu = doc_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+                if du_lieu is None:
+                    self._send_json(404, {"error": f"Không tìm thấy lô chờ duyệt: {session_id}"})
+                    return
+                # Ẩn danh sách chunk thô lớn để response trả về giao diện gọn nhẹ
+                tra_ve = {
+                    k: v
+                    for k, v in du_lieu.items()
+                    if k not in ("new_parent_chunks", "new_semantic_chunks")
+                }
+                self._send_json(200, tra_ve)
+                return
+
+            if path == "/admin/logs":
+                limit = int((query.get("limit") or ["100"])[0])
+                self._send_json(200, lay_danh_sach_log_co_rollback(ADMIN_EVENTS_PATH, AUDIT_LOG_PATH, limit=limit))
+                return
+
+            if path == "/admin/scheduled-expiries":
+                self._send_json(200, {"items": _doc_pending_effective()})
+                return
+
+            # Giữ nguyên 2 form HTML kiểm thử cũ
+            if path == "/1_testQueryRewrite.html" and (NODE1_TEST_DIR / "1_testQueryRewrite.html").exists():
+                self._send_file(NODE1_TEST_DIR / "1_testQueryRewrite.html")
+                return
+
+            if path == "/agent_update_chunk" and (UPDATE_TEST_DIR / "test_agent_update_chunk.html").exists():
+                self._send_file(UPDATE_TEST_DIR / "test_agent_update_chunk.html")
+                return
+
+            # Phục vụ frontend React build sẵn (frontend/dist/) cho cả / và /admin
+            if FRONTEND_DIST_DIR.exists():
+                if path != "/" and not path.startswith("/admin"):
+                    # Cắt bỏ dấu "/" đầu đường dẫn để nối an toàn vào FRONTEND_DIST_DIR
+                    candidate = (FRONTEND_DIST_DIR / path.lstrip("/")).resolve()
+                    if str(candidate).startswith(str(FRONTEND_DIST_DIR.resolve())) and candidate.is_file():
+                        self._send_file(candidate)
+                        return
+                index_file = FRONTEND_DIST_DIR / "index.html"
+                if index_file.exists():
+                    self._send_file(index_file)
+                    return
+
+            if path == "/" and (NODE1_TEST_DIR / "1_testQueryRewrite.html").exists():
+                self._send_file(NODE1_TEST_DIR / "1_testQueryRewrite.html")
+                return
+
+            self._send_json(404, {"error": "Không tìm thấy đường dẫn"})
+        except Exception as err:
+            self._send_json(500, {"status": "FAIL", "error": str(err)})
+
+    def _handle_admin_overview(self) -> None:
+        """Trả thống kê trực tiếp từ Qdrant Docker và trạng thái hàng chờ duyệt."""
+        store = _tao_qdrant_store_that()
+        qdrant_ok = False
+        total_points = 0
+        parent_count = 0
+        semantic_count = 0
+        status_counts = {"active": 0, "amended": 0, "expired": 0}
+        distinct_laws: set[str] = set()
+        error_msg = ""
+
+        try:
+            if store.client.collection_exists(store.collection_name):
+                qdrant_ok = True
+                tat_ca = _lay_toan_bo_payload_qdrant(store)
+                total_points = len(tat_ca)
+                for p in tat_ca:
+                    st = str(p.get("status") or "active")
+                    if st in status_counts:
+                        status_counts[st] += 1
+                    # Semantic Chunk có trường parent_chunk_id; Parent Chunk thì KHÔNG
+                    if p.get("parent_chunk_id"):
+                        semantic_count += 1
+                    else:
+                        parent_count += 1
+                        ten = str(p.get("original_law_name") or "").strip()
+                        if ten:
+                            distinct_laws.add(ten)
+            else:
+                error_msg = f"Chưa có collection '{store.collection_name}' trong Qdrant."
+        except Exception as err:
+            error_msg = str(err)
+
+        logs_data = lay_danh_sach_log_co_rollback(ADMIN_EVENTS_PATH, AUDIT_LOG_PATH, limit=5)
+        pending_reviews = liet_ke_phien_cho_duyet(PENDING_REVIEWS_DIR)
+        pending_exp = [m for m in _doc_pending_effective() if m.get("status") == "pending"]
+
+        self._send_json(
+            200,
+            {
+                "qdrant_ok": qdrant_ok,
+                "qdrant_url": store.qdrant_url,
+                "collection_name": store.collection_name,
+                "error": error_msg,
+                "total_points": total_points,
+                "parent_count": parent_count,
+                "semantic_count": semantic_count,
+                "distinct_laws_count": len(distinct_laws),
+                "status_counts": status_counts,
+                "pending_review_count": len(pending_reviews),
+                "pending_expiry_count": len(pending_exp),
+                "recent_events": logs_data["events"],
+            },
+        )
+
+    def _handle_admin_chunks(self, query: dict[str, list[str]]) -> None:
+        """Lọc, tìm kiếm và phân trang chunk thật trong Qdrant cho giao diện Admin."""
+        store = _tao_qdrant_store_that()
+        if not store.client.collection_exists(store.collection_name):
+            self._send_json(200, {"items": [], "total": 0, "law_names": []})
+            return
+
+        law_filter = (query.get("law_name") or [""])[0].strip()
+        status_filter = (query.get("status") or [""])[0].strip()
+        type_filter = (query.get("type") or ["parent"])[0].strip()
+        q_filter = (query.get("q") or [""])[0].strip().lower()
+        limit = max(1, min(100, int((query.get("limit") or ["30"])[0])))
+        offset = max(0, int((query.get("offset") or ["0"])[0]))
+        refresh = (query.get("refresh") or ["0"])[0] == "1"
+
+        tat_ca = _lay_toan_bo_payload_qdrant(store, force_refresh=refresh)
+
+        # Tạo bản đồ Parent để gán tên luật tham khảo khi hiển thị Semantic Chunk (KHÔNG sửa payload trong Qdrant)
+        parent_name_map: dict[str, str] = {}
+        distinct_laws: set[str] = set()
+        for p in tat_ca:
+            if not p.get("parent_chunk_id"):
+                parent_name_map[str(p.get("chunk_id") or "")] = str(p.get("original_law_name") or "")
+                if p.get("original_law_name"):
+                    distinct_laws.add(str(p["original_law_name"]))
+
+        ket_qua_loc: list[dict[str, Any]] = []
+        for p in tat_ca:
+            la_semantic = bool(p.get("parent_chunk_id"))
+            if type_filter == "parent" and la_semantic:
+                continue
+            if type_filter == "semantic" and not la_semantic:
+                continue
+            if status_filter and str(p.get("status") or "") != status_filter:
+                continue
+
+            ten_luat = str(
+                p.get("original_law_name") or parent_name_map.get(str(p.get("parent_chunk_id") or ""), "")
+            )
+            if law_filter and ten_luat != law_filter:
+                continue
+
+            if q_filter:
+                chuoi_tim = f"{p.get('chunk_id', '')} {p.get('law_clause_title', '')} {ten_luat} {p.get('text', '')}".lower()
+                if q_filter not in chuoi_tim:
+                    continue
+
+            muc_xuat = dict(p)
+            muc_xuat["_chunk_type"] = "semantic" if la_semantic else "parent"
+            if la_semantic:
+                muc_xuat["_parent_law_name"] = ten_luat
+            ket_qua_loc.append(muc_xuat)
+
+        # Sắp xếp ổn định theo chunk_id (lambda lấy khóa chunk_id)
+        ket_qua_loc.sort(key=lambda item: str(item.get("chunk_id") or ""))
+        tong_so = len(ket_qua_loc)
+        # Cú pháp [offset : offset + limit] lấy đúng trang hiện tại
+        trang_hien_tai = ket_qua_loc[offset : offset + limit]
+
+        self._send_json(
+            200,
+            {
+                "items": trang_hien_tai,
+                "total": tong_so,
+                "offset": offset,
+                "limit": limit,
+                "law_names": sorted(distinct_laws),
+            },
+        )
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api
+        if path.startswith("/api/"):
+            path = path[4:]
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+
+        try:
+            # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
+            if path == "/admin/ingest/analyze":
+                self._handle_admin_analyze(body)
+                return
+
+            if path == "/admin/ingest/decision":
+                self._handle_admin_decision(body)
+                return
+
+            if path == "/admin/rollback":
+                self._handle_admin_rollback(body)
+                return
+
+            if path == "/admin/scheduled-expiries/run":
+                today_iso = str(body.get("today_iso") or datetime.now(_VN_TZ).strftime("%Y-%m-%d")).strip()
+                store = _tao_qdrant_store_that()
+                kq = chay_kich_hoat_het_hieu_luc_hen_ngay(
+                    today_iso=today_iso,
+                    store=store,
+                    pending_file=PENDING_EFFECTIVE_PATH,
+                )
+                _xoa_cache_chunks()
+                ghi_su_kien_admin(
+                    admin_events_path=ADMIN_EVENTS_PATH,
+                    event_type="SCHEDULED_EXPIRY_RUN",
+                    title="Kích hoạt luật hết hiệu lực hẹn ngày",
+                    summary=f"Ngày {today_iso}: kích hoạt {kq['activated_items']} mục ({kq['expired_parents']} Parent, {kq['expired_semantics']} Semantic).",
+                    details=kq,
+                )
+                self._send_json(200, {"status": "OK", "result": kq})
+                return
+
+            # --- 2. Giữ nguyên các endpoint Node 1 cho Chat UI ---
+            if path == "/test/1_nodeQueryRewrite/cancel":
+                request_id = str(body.get("request_id") or "").strip()
+                cancelled = _huy_request(request_id)
+                self._send_json(200, {"status": "cancelled" if cancelled else "not_found", "request_id": request_id})
+                return
+
+            if path == "/test/1_nodeQueryRewrite":
+                tester = _load_node1_tester()
+                use_mock = bool(body.pop("_use_mock", True))
+                request_id = str(body.pop("request_id", "") or "").strip()
+                runner = _demo_mock_llm_runner if use_mock else None
+                cancel_event = _dang_ky_request(request_id)
+                try:
+                    da_huy, result = _chay_co_the_huy(
+                        lambda: tester.run_test(custom_input=body, llm_runner=runner),
+                        cancel_event,
+                    )
+                finally:
+                    _xoa_request(request_id, cancel_event)
+
+                if da_huy:
+                    self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
+                    return
+
+                result["is_mock"] = use_mock
+                self._send_json(200, result)
+                return
+
+            if path == "/test/1_nodeQueryRewrite/review":
+                tester = _load_node1_tester()
+                node_module = tester.load_target_node()
+                ai_items = body.get("ai_items") or []
+                result = node_module.ap_dung_chinh_sua_nguoi_dung(ai_items=ai_items, user_payload=body)
+                self._send_json(200, {"status": "PASS", "review_result": result})
+                return
+
+            self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except Exception as err:
+            self._send_json(400, {"status": "FAIL", "error": str(err)})
+
+    def _handle_admin_analyze(self, body: dict[str, Any]) -> None:
+        """Nhận văn bản .md mới -> tách chunk + chạy DeepSeek tool-calling trên Qdrant thật -> DỪNG chờ duyệt."""
+        markdown_text = str(body.get("markdown_text") or "").strip()
+        if not markdown_text:
+            raise ValueError("Vui lòng chọn tệp .md hoặc dán nội dung văn bản luật cần nạp.")
+
+        so_hieu = str(body.get("so_hieu") or "").strip()
+        original_law_name = str(body.get("original_law_name") or "").strip()
+        effective_date = str(body.get("effective_date") or "").strip()
+        today_iso = str(body.get("today_iso") or datetime.now(_VN_TZ).strftime("%Y-%m-%d")).strip()
+        filename = _chuan_hoa_ten_file_md(str(body.get("filename") or ""), so_hieu)
+
+        # Lưu bản Markdown nguồn vào uploaded_docs/ (volume bền vững)
+        UPLOADED_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(_VN_TZ).strftime("%Y%m%d_%H%M%S")
+        md_path = UPLOADED_DOCS_DIR / f"{stamp}_{filename}"
+        noi_dung_chuan = _dam_bao_frontmatter_markdown(markdown_text, so_hieu, original_law_name, effective_date)
+        md_path.write_text(noi_dung_chuan, encoding="utf-8")
+
+        store = _tao_qdrant_store_that()
+        if not store.client.collection_exists(store.collection_name):
+            raise RuntimeError(f"Collection '{store.collection_name}' chưa được khởi tạo trong Qdrant.")
+
+        # Chạy graph LangGraph thật với enable_ocr_check=True để DeepSeek chặn chunk lỗi chính tả/xót chữ OCR
+        # (Đảm bảo 0 lệnh ghi nào xuống Qdrant trước khi Admin bấm Duyệt / Duyệt hàng loạt!)
+        app = build_update_chunk_graph(store=store, enable_interrupt=False, enable_ocr_check=True)
+        input_state: dict[str, Any] = {
+            "new_markdown_path": str(md_path),
+            "today_iso": today_iso,
+        }
+        if effective_date:
+            input_state["document_effective_date"] = effective_date
+        if so_hieu:
+            input_state["new_so_hieu"] = so_hieu
+        if original_law_name:
+            input_state["new_original_law_name"] = original_law_name
+
+        t0 = time.perf_counter()
+        ket_qua = app.invoke(input_state)
+        elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
+
+        review_batch = dict(ket_qua.get("review_batch") or {})
+        validation_errors = list(ket_qua.get("validation_errors") or [])
+        attention_required, auto_pass = _tach_nhom_duyet_admin(review_batch, validation_errors)
+
+        # Lấy 8 ký tự hex đầu làm session_id ngắn gọn
+        session_id = f"rev-{uuid.uuid4().hex[:8]}"
+        ban_luu = {
+            "session_id": session_id,
+            "created_at": lay_thoi_gian_hien_tai_vn(),
+            "filename": filename,
+            "md_path": str(md_path),
+            "elapsed_ms": elapsed_ms,
+            "review_batch": review_batch,
+            "attention_required": attention_required,
+            "auto_pass": auto_pass,
+            "validation_errors": validation_errors,
+            "tool_call_history": list(store.call_history),
+            "audit_logs": list(ket_qua.get("audit_logs") or []),
+            "new_parent_chunks": list(ket_qua.get("new_parent_chunks") or []),
+            "new_semantic_chunks": list(ket_qua.get("new_semantic_chunks") or []),
+        }
+        luu_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id, ban_luu)
+
+        doc_info = review_batch.get("new_document") or {}
+        ghi_su_kien_admin(
+            admin_events_path=ADMIN_EVENTS_PATH,
+            event_type="REVIEW_CREATED",
+            title=f"Tạo lô chờ duyệt: {doc_info.get('so_hieu') or filename}",
+            summary=(
+                f"Cần lưu ý: {attention_required['total_attention']} mục "
+                f"(Lỗi OCR chặn DB: {len(attention_required['OCR_REVIEW'])}, "
+                f"Thay thế/Bổ sung: {len(attention_required['UPDATE_REPLACE'])}, "
+                f"Hết hạn: {len(attention_required['EXPIRE'])}, "
+                f"Trùng: {len(attention_required['SKIPPED'])}) | "
+                f"Tự động hợp lệ: {len(auto_pass)} chunk mới."
+            ),
+            batch_id=str(review_batch.get("batch_id") or ""),
+            details={
+                "session_id": session_id,
+                "filename": filename,
+                "elapsed_ms": elapsed_ms,
+                "attention_count": attention_required["total_attention"],
+                "auto_pass_count": len(auto_pass),
+            },
+        )
+
+        # Trả về response không kèm mảng new_parent_chunks thô cho nhẹ băng thông
+        tra_ve = {
+            k: v
+            for k, v in ban_luu.items()
+            if k not in ("new_parent_chunks", "new_semantic_chunks")
+        }
+        tra_ve["status"] = "PAUSED_FOR_REVIEW"
+        self._send_json(200, tra_ve)
+
+    def _handle_admin_decision(self, body: dict[str, Any]) -> None:
+        """Thực thi duyệt chọn lọc / duyệt hàng loạt hoặc hủy bỏ 1 lô đang chờ."""
+        session_id = str(body.get("session_id") or "").strip()
+        ban_luu = doc_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+        if ban_luu is None:
+            raise ValueError(f"Không tìm thấy lô chờ duyệt '{session_id}' (có thể đã được xử lý).")
+
+        review_batch = dict(ban_luu.get("review_batch") or {})
+        batch_id = str(review_batch.get("batch_id") or "")
+        doc_info = review_batch.get("new_document") or {}
+        decision_type = str(body.get("decision") or "cancel").strip().lower()
+        admin_note = str(body.get("admin_note") or "").strip()
+
+        store = _tao_qdrant_store_that()
+        applied_summary = apply_human_batch_decision(
+            review_batch=review_batch,
+            human_decision=body,
+            new_parent_chunks=list(ban_luu.get("new_parent_chunks") or []),
+            new_semantic_chunks=list(ban_luu.get("new_semantic_chunks") or []),
+            store=store,
+            audit_log_path=AUDIT_LOG_PATH,
+            pending_file=PENDING_EFFECTIVE_PATH,
+            lifecycle_file=LIFECYCLE_PATH,
+        )
+
+        xoa_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+        _xoa_cache_chunks()
+
+        if decision_type == "apply_batch":
+            ghi_su_kien_admin(
+                admin_events_path=ADMIN_EVENTS_PATH,
+                event_type="BATCH_APPLIED",
+                title=f"Đã duyệt nạp: {doc_info.get('so_hieu') or ban_luu.get('filename')}",
+                summary=(
+                    f"Thêm {applied_summary['inserted_parents']} Parent + {applied_summary['inserted_semantics']} Semantic | "
+                    f"Thay thế: {applied_summary['replaced_full_articles']} | "
+                    f"Bổ sung ref: {applied_summary['partial_attached_refs']} | "
+                    f"Hết hạn ngay: {applied_summary['expired_immediate_parents']} | "
+                    f"Hẹn ngày: {applied_summary['expired_scheduled_items']} | "
+                    f"Bỏ qua: {applied_summary['skipped_by_human']}."
+                ),
+                batch_id=batch_id,
+                details={"admin_note": admin_note, "applied_summary": applied_summary},
+            )
+        else:
+            ghi_su_kien_admin(
+                admin_events_path=ADMIN_EVENTS_PATH,
+                event_type="BATCH_CANCELLED",
+                title=f"Đã hủy lô nạp: {doc_info.get('so_hieu') or ban_luu.get('filename')}",
+                summary="Admin đã từ chối lô nạp — 0 thay đổi lên Qdrant.",
+                batch_id=batch_id,
+                details={"admin_note": admin_note},
+            )
+
+        self._send_json(
+            200,
+            {
+                "status": "DONE",
+                "approval_status": "approved" if decision_type == "apply_batch" else "rejected",
+                "applied_summary": applied_summary,
+            },
+        )
+
+    def _handle_admin_rollback(self, body: dict[str, Any]) -> None:
+        """Hoàn tác nguyên lô theo batch_id trực tiếp trên Qdrant thật."""
+        batch_id = str(body.get("batch_id") or "").strip()
+        if not batch_id:
+            raise ValueError("Thiếu batch_id cần hoàn tác.")
+
+        store = _tao_qdrant_store_that()
+        rb_report = rollback_batch(batch_id=batch_id, store=store, audit_log_path=AUDIT_LOG_PATH)
+        _xoa_cache_chunks()
+
+        ghi_su_kien_admin(
+            admin_events_path=ADMIN_EVENTS_PATH,
+            event_type="BATCH_ROLLBACK",
+            title=f"Hoàn tác lô cập nhật: {batch_id}",
+            summary=(
+                f"Đã xóa {rb_report['deleted_new_chunks']} chunk mới và khôi phục "
+                f"{rb_report['restored_parents']} Parent + {rb_report['restored_semantics']} Semantic cũ."
+            ),
+            batch_id=batch_id,
+            details={"admin_note": str(body.get("admin_note") or "").strip(), "rollback_report": rb_report},
+        )
+        self._send_json(200, {"status": "ROLLED_BACK", "rollback_report": rb_report})
+
+
+if __name__ == "__main__":
+    host = os.getenv("TEST_SERVER_HOST", "0.0.0.0")
+    port = int(os.getenv("TEST_SERVER_PORT", "8010"))
+    server = ThreadingHTTPServer((host, port), EduRagRequestHandler)
+    print(f"Edu_Agent_Rag Backend & Admin API đang chạy tại http://{host}:{port}/")
+    server.serve_forever()

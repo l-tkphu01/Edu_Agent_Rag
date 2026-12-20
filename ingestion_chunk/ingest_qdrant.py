@@ -34,7 +34,6 @@ from legal_chunker import (
     kiem_tra_hop_dong_metadata,
     tao_uuid5_tu_chunk_id,
 )
-from pdf_locator import chay_kiem_thu_mau
 from sync_public_sources import dong_bo_thu_muc_public
 
 
@@ -469,8 +468,10 @@ def main() -> None:
         "chunking": ket_qua_chunk["report"],
     }
 
-    # Bước 3: Kiểm thử định vị PDF gốc nếu được yêu cầu
+    # Bước 3: Kiểm thử định vị PDF gốc nếu được yêu cầu (import trễ để nhẹ RAM trong Docker server)
     if tham_so.verify_pdf_sample > 0:
+        from pdf_locator import chay_kiem_thu_mau
+
         tom_tat["pdf_locator_verification"] = chay_kiem_thu_mau(goc_du_an, so_luong_mau=tham_so.verify_pdf_sample)
 
     # Bước 4: Kiểm thử gọi thật OpenRouter baai/bge-m3 (2 chunk mẫu)

@@ -171,6 +171,16 @@ def apply_human_batch_decision(
     new_items_goc = groups.get("NEW") or []
     upd_items_goc = groups.get("UPDATE_REPLACE") or []
     exp_items_goc = groups.get("EXPIRE") or []
+    ocr_items_goc = groups.get("OCR_REVIEW") or []
+
+    # Mặc định CHẶN toàn bộ nhóm OCR_REVIEW (chỉ nạp nếu admin chủ động gửi trong approved_ocr_ids)
+    tap_ocr_chan_id: set[str] = {
+        str(item.get("new_chunk_id") or "") for item in ocr_items_goc
+    }
+    tap_ocr_duyet_rev = set(human_decision.get("approved_ocr_ids") or [])
+    for item in ocr_items_goc:
+        if item.get("review_id") in tap_ocr_duyet_rev:
+            tap_ocr_chan_id.discard(str(item.get("new_chunk_id") or ""))
 
     # --- Bước chuẩn bị 1: Phân giải quyết định Human cho nhóm NEW ---
     # Nếu Human không truyền approved_new_ids -> mặc định lấy tất cả mục selected=True
@@ -204,16 +214,25 @@ def apply_human_batch_decision(
     dem_exp_scheduled = 0
     dem_kept_active = 0
 
-    # --- Lô 1A: Gom các chunk được duyệt trong nhóm NEW ---
+    # --- Lô 1A: Gom các chunk được duyệt trong nhóm NEW và các mục OCR đã được admin duyệt thủ công ---
     for item in new_items_goc:
         rev_id = item["review_id"]
         if rev_id not in tap_new_duyet:
             dem_skipped_human += 1
             continue
         cid = item["new_chunk_id"]
-        if cid in ban_do_parent_moi and cid not in tap_parent_upsert_id:
+        if cid in ban_do_parent_moi and cid not in tap_parent_upsert_id and cid not in tap_ocr_chan_id:
             cac_parent_can_upsert.append(ban_do_parent_moi[cid])
             tap_parent_upsert_id.add(cid)
+
+    for item in ocr_items_goc:
+        cid = str(item.get("new_chunk_id") or "")
+        if item.get("review_id") in tap_ocr_duyet_rev:
+            if cid in ban_do_parent_moi and cid not in tap_parent_upsert_id:
+                cac_parent_can_upsert.append(ban_do_parent_moi[cid])
+                tap_parent_upsert_id.add(cid)
+        else:
+            dem_skipped_human += 1
 
     # --- Lô 1B + Lô 2: Duyệt nhóm UPDATE_REPLACE (tách phần chunk mới để upsert và kế hoạch patch chunk cũ) ---
     ke_hoach_patch_cu: list[dict[str, Any]] = []
@@ -233,8 +252,8 @@ def apply_human_batch_decision(
         ).strip()
         new_cid = item["new_chunk"]["chunk_id"]
 
-        # Đưa chunk mới vào lô upsert
-        if new_cid in ban_do_parent_moi and new_cid not in tap_parent_upsert_id:
+        # Đưa chunk mới vào lô upsert (chặn nếu đang nằm trong danh sách lỗi OCR chưa duyệt)
+        if new_cid in ban_do_parent_moi and new_cid not in tap_parent_upsert_id and new_cid not in tap_ocr_chan_id:
             cac_parent_can_upsert.append(ban_do_parent_moi[new_cid])
             tap_parent_upsert_id.add(new_cid)
 

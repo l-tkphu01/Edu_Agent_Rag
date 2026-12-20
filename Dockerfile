@@ -7,20 +7,28 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Cài thư viện dùng chung cho toàn bộ source root (dễ thêm package khi làm Node 2..10c)
+# Cài các thư viện runtime nhẹ cho server & Qdrant (không kéo onnxruntime/pymupdf 2.x gây tràn RAM Docker)
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir langgraph pyyaml langchain-openrouter langchain-deepseek requests qdrant-client
 
-# Copy toàn bộ mã nguồn backend & test (đã chặn .env, .git, __pycache__ qua .dockerignore)
+# Copy mã nguồn backend, agent cập nhật chunk, pipeline chunking, test và giao diện đã build
+# (Dữ liệu lớn raw_data_chunk/, output/, public/laws/ được mount qua volume trong docker-compose.yml)
+COPY admin_api /app/admin_api
 COPY agent_node /app/agent_node
+COPY agent_update_chunk /app/agent_update_chunk
+COPY ingestion_chunk /app/ingestion_chunk
 COPY test_nodes /app/test_nodes
+COPY frontend/dist /app/frontend/dist
 
-RUN useradd --create-home --shell /usr/sbin/nologin appuser && chown -R appuser:appuser /app
+RUN mkdir -p /app/ingestion_chunk/output /app/public/laws \
+    && useradd --create-home --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+
 USER appuser
 
 EXPOSE 8010
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/', timeout=3)" || exit 1
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health', timeout=3)" || exit 1
 
-CMD ["python", "test_nodes/test_server.py"]
+CMD ["python", "admin_api/server.py"]

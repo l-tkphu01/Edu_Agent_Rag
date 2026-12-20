@@ -331,6 +331,7 @@ def build_update_chunk_graph(
     config: dict[str, Any] | None = None,
     llm_runner: Callable[..., Any] | None = None,
     enable_interrupt: bool = True,
+    enable_ocr_check: bool = False,
 ):
     """Dựng và biên dịch LangGraph StateGraph (5 Node + interrupt() duyệt hàng loạt).
 
@@ -594,21 +595,34 @@ def build_update_chunk_graph(
     # NODE 4: 4_validate_and_review (Kiểm định 13/5 field + ReviewBatch 4 nhóm + interrupt())
     # ------------------------------------------------------------------
     def node_4_validate_and_review(state: UpdateAgentState) -> dict[str, Any]:
-        """Tạo danh sách kiểm duyệt 4 nhóm (NEW / UPDATE_REPLACE / EXPIRE / SKIPPED) và chờ Human duyệt."""
+        """Tạo danh sách kiểm duyệt (NEW / UPDATE_REPLACE / EXPIRE / OCR_REVIEW / SKIPPED) và chờ Human duyệt."""
         actions_da_nop = list(state.get("proposed_actions") or kho_ket_qua_tam.get("submitted_actions") or [])
+        ds_parent_moi = list(state.get("new_parent_chunks") or [])
+
+        # Nếu bật kiểm tra lỗi OCR: cho DeepSeek đọc toàn bộ Parent Chunk mới trước khi xếp nhóm duyệt
+        ket_qua_ocr: dict[str, dict[str, Any]] = {}
+        if enable_ocr_check and ds_parent_moi:
+            from ocr_checker import kiem_tra_ocr_hang_loat
+
+            cache_ocr = PROJECT_ROOT / str(paths_cfg.get("review_batch_dir", "ingestion_chunk/output")) / "ocr_audit_cache.jsonl"
+            ket_qua_ocr = kiem_tra_ocr_hang_loat(
+                parent_chunks=ds_parent_moi,
+                cache_path=None if getattr(store, "is_mock", False) else cache_ocr,
+            )
 
         review_batch, cac_loi = build_review_batch(
             new_so_hieu=str(state.get("new_so_hieu") or ""),
             new_original_law_name=str(state.get("new_original_law_name") or ""),
             document_effective_date=str(state.get("document_effective_date") or ""),
             today_iso=str(state.get("today_iso") or ""),
-            new_parent_chunks=list(state.get("new_parent_chunks") or []),
+            new_parent_chunks=ds_parent_moi,
             new_semantic_chunks=list(state.get("new_semantic_chunks") or []),
             direct_new_ids=list(state.get("direct_new_ids") or []),
             duplicate_chunks=list(state.get("duplicate_chunks") or []),
             proposed_actions=actions_da_nop,
             store=store,
             max_ref_hops=max_ref_hops,
+            ocr_results=ket_qua_ocr,
         )
 
         # Nếu chạy chế độ thật (không phải mock), xuất file JSON ReviewBatch để lưu vết kiểm toán
@@ -622,7 +636,8 @@ def build_update_chunk_graph(
         log_review = (
             f"[4_validate_and_review] batch={review_batch['batch_id']} | "
             f"NEW={dem['new_count']} | UPDATE_REPLACE={dem['update_replace_count']} | "
-            f"EXPIRE={dem['expire_count']} | SKIPPED={dem['skipped_count']} | errors={len(cac_loi)}"
+            f"EXPIRE={dem['expire_count']} | OCR_REVIEW={dem.get('ocr_review_count', 0)} | "
+            f"SKIPPED={dem['skipped_count']} | errors={len(cac_loi)}"
         )
 
         if not enable_interrupt:
