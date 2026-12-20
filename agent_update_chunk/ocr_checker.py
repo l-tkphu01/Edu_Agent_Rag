@@ -129,7 +129,7 @@ def _tao_client_json(cfg_model: dict[str, Any]):
             base_url=cfg_model["api_address"],
             api_key=api_key,
             temperature=0.0,
-            max_tokens=2048,
+            max_tokens=4096,
             top_p=1.0,
             timeout=int(timeout_sec * 1000),  # OpenRouter nhận mili-giây
             max_retries=0,
@@ -143,7 +143,7 @@ def _tao_client_json(cfg_model: dict[str, Any]):
         api_base=cfg_model["api_address"],
         api_key=api_key,
         temperature=0.0,
-        max_tokens=2048,
+        max_tokens=4096,
         top_p=1.0,
         timeout=timeout_sec,  # DeepSeek Platform nhận giây
         max_retries=1,
@@ -288,7 +288,18 @@ def _goi_deepseek_kiem_tra_lo(
         res = _goi_co_timeout(lambda: _invoke("fallback", fallback_cfg), timeout_fb)
 
     raw_text = str(res.get("content") if isinstance(res, dict) else getattr(res, "content", "") or "")
-    parsed = _boc_json_an_toan(raw_text)
+    meta = res.get("response_metadata") if isinstance(res, dict) else getattr(res, "response_metadata", {})
+    finish_reason = (meta or {}).get("finish_reason", "unknown")
+    if not raw_text.strip():
+        raise ValueError(
+            f"LLM trả nội dung rỗng (finish_reason={finish_reason}, batch_size={len(lo_chunks)}, first={lo_chunks[0]['chunk_id']})"
+        )
+    try:
+        parsed = _boc_json_an_toan(raw_text)
+    except Exception as parse_err:
+        raise ValueError(
+            f"Lỗi parse JSON (finish_reason={finish_reason}, len={len(raw_text)}, first={lo_chunks[0]['chunk_id']}): {parse_err}"
+        ) from parse_err
     flagged_tho = parsed.get("flagged") if isinstance(parsed, dict) else []
 
     ban_do_loi: dict[str, dict[str, Any]] = {}
@@ -354,6 +365,8 @@ def kiem_tra_ocr_hang_loat(
 
     ket_qua_cuoi: dict[str, dict[str, Any]] = {}
     can_goi_llm: list[dict[str, Any]] = []
+    # Gom các chunk_id trùng content_sha256 để chỉ gọi LLM 1 lần duy nhất cho mỗi nội dung
+    sha_to_chunk_ids: dict[str, list[str]] = {}
     cac_muc_cache_moi: list[dict[str, Any]] = []
 
     for p in parent_chunks:
@@ -372,9 +385,14 @@ def kiem_tra_ocr_hang_loat(
         if loi_nhanh is not None:
             loi_nhanh["content_sha256"] = sha
             ket_qua_cuoi[cid] = loi_nhanh
+            cache[sha] = loi_nhanh
             cac_muc_cache_moi.append(loi_nhanh)
             continue
 
+        if sha in sha_to_chunk_ids:
+            sha_to_chunk_ids[sha].append(cid)
+            continue
+        sha_to_chunk_ids[sha] = [cid]
         can_goi_llm.append(p)
 
     _ghi_cache_ocr(cache_path, cac_muc_cache_moi)
@@ -394,28 +412,43 @@ def kiem_tra_ocr_hang_loat(
 
     if cac_lo:
         def _xu_ly_mot_lo(lo: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            # Thử lại tối đa 2 lần cho mỗi lô khi gặp lỗi mạng / JSON tạm thời
+            # Thử lại tối đa 2 lần; nếu vẫn lỗi JSON/rỗng và lô > 1 chunk thì tự chia đôi để cô lập chunk khó
             loi_cuoi: Exception | None = None
-            for lan in range(1, 4):
+            for lan in range(1, 3):
                 try:
-                    return _goi_deepseek_kiem_tra_lo(lo, model_cfg, fallback_cfg, llm_runner=llm_runner)
+                    kq = _goi_deepseek_kiem_tra_lo(lo, model_cfg, fallback_cfg, llm_runner=llm_runner)
+                    _ghi_cache_ocr(cache_path, kq)
+                    return kq
                 except Exception as err:
                     loi_cuoi = err
-                    if lan < 3:
+                    if lan < 2:
                         time.sleep(1.5 * lan)
-            raise RuntimeError(f"Lô OCR thất bại sau 3 lần thử: {loi_cuoi}")
+            if len(lo) > 1:
+                giua = len(lo) // 2
+                print(
+                    f"[OCR-Warn] Lô {len(lo)} chunk lỗi ({loi_cuoi}) -> tự chia đôi thành {giua} + {len(lo) - giua} chunk.",
+                    flush=True,
+                )
+                return _xu_ly_mot_lo(lo[:giua]) + _xu_ly_mot_lo(lo[giua:])
+            raise RuntimeError(
+                f"Chunk đơn lẻ {lo[0]['chunk_id']} thất bại sau retry: {loi_cuoi}"
+            )
 
         so_luong = max(1, min(max_workers, len(cac_lo)))
         with ThreadPoolExecutor(max_workers=so_luong) as pool:
             futures = [pool.submit(_xu_ly_mot_lo, lo) for lo in cac_lo]
             for fut in as_completed(futures):
                 kq_lo = fut.result()
-                _ghi_cache_ocr(cache_path, kq_lo)
                 for muc in kq_lo:
-                    ket_qua_cuoi[muc["chunk_id"]] = muc
-                    da_xong += 1
-                    if muc.get("has_ocr_error"):
-                        so_loi += 1
+                    sha = str(muc.get("content_sha256") or "")
+                    ds_cids = sha_to_chunk_ids.get(sha) or [muc["chunk_id"]]
+                    for target_cid in ds_cids:
+                        ban_sao = dict(muc)
+                        ban_sao["chunk_id"] = target_cid
+                        ket_qua_cuoi[target_cid] = ban_sao
+                        da_xong += 1
+                        if ban_sao.get("has_ocr_error"):
+                            so_loi += 1
                 if progress_callback:
                     progress_callback(da_xong, tong_so, so_loi)
 
