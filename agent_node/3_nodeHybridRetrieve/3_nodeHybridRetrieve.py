@@ -13,8 +13,8 @@ Nguyên tắc thiết kế chốt:
   -> Mỗi câu Qi trả về đủ 7 Parent Chunk khác nhau duy nhất (5 từ RRF + 2 bổ sung Cosine).
 """
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from operator import add
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
 import os
@@ -34,25 +34,41 @@ if str(INGESTION_DIR) not in sys.path:
     sys.path.insert(0, str(INGESTION_DIR))
 
 from bm25_vietnamese import ma_hoa_bm25_sparse
-from ingest_qdrant import goi_openrouter_embedding_batch
+from ingest_qdrant import goi_openrouter_embedding_batch, tao_chuoi_dau_vao_vector
 from legal_chunker import tao_uuid5_tu_chunk_id, tinh_cosine, tinh_sha256_van_ban
 
-# Bộ đệm RAM thread-safe cho vector BGE-M3 theo khóa sha256(van_ban) để tránh gọi lặp API embedding
+# Bộ đệm RAM thread-safe (LRU có giới hạn) cho vector BGE-M3 theo khóa sha256(van_ban)
+# OrderedDict giữ thứ tự dùng gần nhất để loại bỏ mục cũ nhất khi vượt trần, tránh rò rỉ RAM khi server chạy lâu
 _EMBEDDING_BUFFER_LOCK = threading.Lock()
-_EMBEDDING_BUFFER: dict[str, list[float]] = {}
+_EMBEDDING_BUFFER: "OrderedDict[str, list[float]]" = OrderedDict()
 
 # Biểu thức chính quy phát hiện câu hỏi nhắc đích danh số hiệu văn bản hoặc Điều/Khoản
 _MA_VAN_BAN_RE = re.compile(r"\b\d+/\d{4}/[A-Za-zÀ-ỹĐđ\-]+\b")
 _DIEU_KHOAN_RE = re.compile(r"\b(?:điều|khoản|điểm|mục|chương)\s+\d+[a-zA-Z]?\b", flags=re.IGNORECASE)
 
 
+def gop_ket_qua_co_reset(
+    ket_qua_cu: list[dict[str, Any]] | None,
+    ket_qua_moi: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Reducer LangGraph: nối kết quả từ các nhánh Send(); nhận None để xóa sạch kết quả của lượt hỏi trước.
+
+    Tránh lỗi tích lũy chéo giữa các lượt hỏi khi graph chạy với checkpointer cùng 1 thread_id.
+    """
+    # Nếu bước chuẩn bị gửi None thì đây là lượt hỏi mới: xóa toàn bộ kết quả cũ
+    if ket_qua_moi is None:
+        return []
+    # Toán tử 'or []' coi giá trị cũ None (lần đầu khởi tạo) là danh sách rỗng
+    return list(ket_qua_cu or []) + list(ket_qua_moi)
+
+
 class Node3State(TypedDict, total=False):
-    """Schema State chuẩn LangGraph cho Node 3 (mỗi task Qi gom kết quả độc lập qua reducer add)."""
+    """Schema State chuẩn LangGraph cho Node 3 (mỗi task Qi gom kết quả độc lập qua reducer có reset)."""
 
     task_packages: list[dict[str, Any]]
     task_package: dict[str, Any]
-    # Reducer add gom kết quả từ các nhánh Send() song song (có thể hoàn tất lệch thứ tự)
-    raw_retrieval_results: Annotated[list[dict[str, Any]], add]
+    # Reducer gom kết quả các nhánh Send() song song và tự reset ở đầu mỗi lượt hỏi mới
+    raw_retrieval_results: Annotated[list[dict[str, Any]], gop_ket_qua_co_reset]
     # Danh sách cuối cùng đã sắp xếp chuẩn theo order t1..tN cho Main LLM (Node 6)
     task_retrieval_results: list[dict[str, Any]]
     node3_meta: dict[str, Any]
@@ -114,6 +130,7 @@ def lay_vector_bge_m3_co_dem(
         return ([], {"cache_hits": 0, "api_embedded": 0})
 
     use_cache = bool(emb_cfg.get("enable_buffer_cache", True))
+    max_items = max(1, int(emb_cfg.get("buffer_cache_max_items", 2048)))
     expected_dim = int(emb_cfg.get("dimensions", 1024))
     ket_qua: list[list[float] | None] = [None] * len(danh_sach_van_ban)
     can_nhung_text: list[str] = []
@@ -125,6 +142,8 @@ def lay_vector_bge_m3_co_dem(
         for idx, van_ban in enumerate(danh_sach_van_ban):
             sha = tinh_sha256_van_ban(van_ban)
             if use_cache and sha in _EMBEDDING_BUFFER:
+                # Đánh dấu mục vừa dùng lên cuối hàng đợi LRU để không bị loại bỏ sớm
+                _EMBEDDING_BUFFER.move_to_end(sha)
                 ket_qua[idx] = _EMBEDDING_BUFFER[sha]
                 cache_hits += 1
                 continue
@@ -156,6 +175,10 @@ def lay_vector_bge_m3_co_dem(
                     raise ValueError(f"Vector trả về có {len(vec)} chiều, khác chuẩn {expected_dim} của BGE-M3.")
                 if use_cache:
                     _EMBEDDING_BUFFER[sha] = vec
+                    _EMBEDDING_BUFFER.move_to_end(sha)
+                    # Loại bỏ mục ít dùng nhất (đầu hàng đợi) khi vượt trần buffer_cache_max_items
+                    while len(_EMBEDDING_BUFFER) > max_items:
+                        _EMBEDDING_BUFFER.popitem(last=False)
                 for pos in sha_to_positions[sha]:
                     ket_qua[pos] = vec
 
@@ -290,8 +313,12 @@ def _tinh_cosine_parent(
     """Tính lại Cosine BGE-M3 chính xác giữa vec(q_main) và vector dense của Parent Chunk."""
     dem_stats = {"cache_hits": 0, "api_embedded": 0}
     if parent_vec is None:
-        # Dự phòng nếu bản ghi trên Qdrant thiếu dense vector: nhúng qua lớp đệm BGE-M3
-        noi_dung = f"{parent_payload.get('original_law_name', '')}\n{parent_payload.get('law_clause_title', '')}\n{parent_payload.get('text', '')}"
+        # Dự phòng nếu bản ghi trên Qdrant thiếu dense vector: nhúng lại đúng định dạng đầu vào lúc ingest
+        noi_dung = tao_chuoi_dau_vao_vector(
+            str(parent_payload.get("original_law_name") or ""),
+            str(parent_payload.get("law_clause_title") or ""),
+            str(parent_payload.get("text") or ""),
+        )
         vecs, dem_stats = lay_vector_bge_m3_co_dem([noi_dung], emb_cfg, embed_fn=embed_fn)
         parent_vec = vecs[0]
     diem = tinh_cosine(vec_q_main, parent_vec)
@@ -597,11 +624,15 @@ def truy_van_mot_task(
     task_id = str(task_package.get("task_id") or "t1")
     order = int(task_package.get("order") or 1)
     q_main = str(task_package.get("q_main") or "").strip()
-    q_policy = str(task_package.get("q_policy") or q_main).strip()
+    q_policy_goc = str(task_package.get("q_policy") or "").strip()
     task_status = str(task_package.get("status") or "ok")
+    # Toán tử 'or' dùng lại q_main làm truy vấn phụ khi Node 2 không tạo được q_policy
+    q_policy = q_policy_goc or q_main
+    skip_statuses = set(cfg["fusion"].get("skip_task_statuses") or ["invalid_query"])
 
-    # Bỏ qua an toàn nếu task từ Node 2 đã bị chặn (VD: invalid_query do Prompt Injection hoặc lỗi)
-    if task_status != "ok" or not q_main:
+    # Chỉ bỏ qua khi task bị Node 2 chặn bảo mật (invalid_query) hoặc không có câu hỏi gốc.
+    # Task status='error' (LLM viết lại lỗi/timeout) vẫn là câu hỏi hợp lệ -> vẫn truy xuất bằng q_main.
+    if task_status in skip_statuses or not q_main:
         # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
         return {
@@ -623,10 +654,12 @@ def truy_van_mot_task(
             },
         }
 
+    tu_tao_client = qdrant_client is None
+    client = None
     try:
         emb_cfg = cfg["embedding"]
         q_cfg = cfg["qdrant"]
-        # Toán tử if/else rút gọn: ưu tiên mock client truyền vào, ngược lại kết nối Qdrant thật
+        # Toán tử if/else rút gọn: ưu tiên client truyền vào, ngược lại tự tạo (và tự đóng ở finally)
         client = qdrant_client if qdrant_client is not None else _tao_qdrant_client(q_cfg)
         bo_loc = _tao_bo_loc_con_hieu_luc(str(q_cfg.get("exclude_status") or "expired"))
 
@@ -672,6 +705,13 @@ def truy_van_mot_task(
         if len(rrf_chunks) < target_rrf or len(extra_chunks) < target_extra:
             status_cuoi = "partial_ok"
 
+        # Đánh dấu độ liên quan thấp (câu hỏi ngoài phạm vi kho luật) để Node 6 không trả lời bừa
+        nguong_lien_quan = float(cfg["fusion"].get("low_relevance_cosine_threshold", 0.5))
+        # List comprehension lấy điểm Cosine với q_main của toàn bộ Parent trả về
+        cac_diem_cos = [float(c["cosine_score_q_main"]) for c in tat_ca_parent]
+        # Toán tử if/else rút gọn: không có chunk nào thì coi điểm cao nhất bằng 0.0
+        max_cos = max(cac_diem_cos) if cac_diem_cos else 0.0
+
         # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
         return {
@@ -689,6 +729,9 @@ def truy_van_mot_task(
                 "total_parent_count": len(tat_ca_parent),
                 "rrf_prefetch_width_used": used_width,
                 "citation_bm25_pinned": citation_pinned,
+                "policy_degraded": not q_policy_goc or task_status != "ok",
+                "max_cosine_q_main": max_cos,
+                "low_relevance": max_cos < nguong_lien_quan,
                 "embedding_cache_hits": dem_q["cache_hits"] + dem_rrf["cache_hits"] + dem_extra["cache_hits"],
                 "embedding_api_calls": dem_q["api_embedded"] + dem_rrf["api_embedded"] + dem_extra["api_embedded"],
                 "elapsed_ms": elapsed_ms,
@@ -715,6 +758,10 @@ def truy_van_mot_task(
                 "error": str(err),
             },
         }
+    finally:
+        # Chỉ đóng kết nối do chính hàm này tự tạo (tránh rò rỉ socket khi server chạy lâu)
+        if tu_tao_client and client is not None:
+            client.close()
 
 
 def _tong_hop_meta_node3(
@@ -727,6 +774,7 @@ def _tong_hop_meta_node3(
     partial_count = 0
     skipped_count = 0
     error_count = 0
+    low_relevance_count = 0
     total_parents = 0
 
     for item in results:
@@ -739,11 +787,16 @@ def _tong_hop_meta_node3(
             skipped_count += 1
         else:
             error_count += 1
+        if (item.get("meta") or {}).get("low_relevance"):
+            low_relevance_count += 1
         total_parents += len(item.get("parent_chunks") or [])
 
     if not results:
         status = "empty_input"
-    elif error_count == 0 and partial_count == 0 and (ok_count > 0 or skipped_count > 0):
+    elif skipped_count == len(results):
+        # Toàn bộ task đều bị Node 2 chặn -> không có dữ liệu nào cho Node 6, không được báo "ok"
+        status = "all_skipped"
+    elif error_count == 0 and partial_count == 0:
         status = "ok"
     elif ok_count > 0 or partial_count > 0:
         status = "partial_ok"
@@ -760,6 +813,7 @@ def _tong_hop_meta_node3(
         "partial_count": partial_count,
         "skipped_count": skipped_count,
         "error_count": error_count,
+        "low_relevance_count": low_relevance_count,
         "total_parent_chunks_returned": total_parents,
         "per_task_rrf_target": int(f_cfg.get("rrf_output_parent_chunks", 5)),
         "per_task_cosine_extra_target": int(f_cfg.get("cosine_extra_parent_chunks", 2)),
@@ -795,18 +849,23 @@ def run_node(
     max_workers = max(1, int(cfg["fusion"].get("max_workers", 5)))
     ket_qua: list[dict[str, Any]] = []
 
-    if len(danh_sach_task) == 1:
-        ket_qua.append(truy_van_mot_task(danh_sach_task[0], cfg=cfg, qdrant_client=client, embed_fn=embed_fn))
-    else:
-        so_luong = min(max_workers, len(danh_sach_task))
-        with ThreadPoolExecutor(max_workers=so_luong) as pool:
-            # List comprehension gửi song song từng câu Qi thành 1 luồng truy xuất hoàn toàn riêng biệt
-            futures = [
-                pool.submit(truy_van_mot_task, pkg, cfg, client, embed_fn)
-                for pkg in danh_sach_task
-            ]
-            for fut in futures:
-                ket_qua.append(fut.result())
+    try:
+        if len(danh_sach_task) == 1:
+            ket_qua.append(truy_van_mot_task(danh_sach_task[0], cfg=cfg, qdrant_client=client, embed_fn=embed_fn))
+        else:
+            so_luong = min(max_workers, len(danh_sach_task))
+            with ThreadPoolExecutor(max_workers=so_luong) as pool:
+                # List comprehension gửi song song từng câu Qi thành 1 luồng truy xuất hoàn toàn riêng biệt
+                futures = [
+                    pool.submit(truy_van_mot_task, pkg, cfg, client, embed_fn)
+                    for pkg in danh_sach_task
+                ]
+                for fut in futures:
+                    ket_qua.append(fut.result())
+    finally:
+        # Đóng kết nối Qdrant nếu chính run_node tự tạo (client mock/truyền vào do caller quản lý)
+        if qdrant_client is None:
+            client.close()
 
     # Sắp xếp đúng thứ tự t1..tN (lambda lấy khóa "order")
     ket_qua.sort(key=lambda muc: int(muc.get("order", 0)))
@@ -833,7 +892,8 @@ def build_node3_graph(
             tasks = list(state["task_packages"])
         elif isinstance(state.get("task_package"), dict):
             tasks = [state["task_package"]]
-        return {"task_packages": tasks, "node3_meta": {"started_at": started_at}}
+        # raw_retrieval_results = None kích hoạt reducer xóa sạch kết quả của lượt hỏi trước (cùng thread_id)
+        return {"task_packages": tasks, "raw_retrieval_results": None, "node3_meta": {"started_at": started_at}}
 
     def _fan_out_tasks(state: Node3State):
         """Rẽ nhánh Send(): mỗi câu Qi chạy 1 nhánh 3b_retrieveSingleTask hoàn toàn riêng."""
@@ -845,10 +905,8 @@ def build_node3_graph(
 
     def _retrieve_single_node(payload: dict[str, Any]) -> dict[str, Any]:
         """Bước 3b: Truy xuất RRF (5 Parent) + Cosine BGE-M3 (+2 Parent) cho đúng 1 câu Qi."""
-        cfg = load_config()
-        # Toán tử if/else rút gọn: ưu tiên mock client truyền vào, ngược lại tạo QdrantClient dùng thật
-        client = qdrant_client if qdrant_client is not None else _tao_qdrant_client(cfg["qdrant"])
-        kq = truy_van_mot_task(payload["task_package"], cfg=cfg, qdrant_client=client, embed_fn=embed_fn)
+        # Truyền thẳng qdrant_client (None -> truy_van_mot_task tự tạo và tự đóng kết nối sau khi xong)
+        kq = truy_van_mot_task(payload["task_package"], cfg=load_config(), qdrant_client=qdrant_client, embed_fn=embed_fn)
         return {"raw_retrieval_results": [kq]}
 
     def _finalize_node(state: Node3State) -> dict[str, Any]:

@@ -13,6 +13,7 @@ embedding:
   max_retries: 1
   retry_backoff_sec: 1.5
   enable_buffer_cache: true            # Bật bộ đệm RAM theo sha256(text) tránh gọi lặp API embedding
+  buffer_cache_max_items: 2048         # Trần LRU (~2048 vector x 1024d) chống rò rỉ RAM khi server chạy lâu
 
 # Kết nối Qdrant Docker sạch (8.806 điểm: 3.696 Parent 13 field + 5.110 Semantic 5 field)
 qdrant:
@@ -38,4 +39,6 @@ fusion:
   replace_via_field: replaced_by_chunk_id  # Nhảy sang chunk thay thế khi status == "amended" & != null
   max_ref_hops: 3                      # Chống vòng lặp tham chiếu thay thế
   keep_exact_citation_bm25_top: 1      # Giữ chốt an toàn BM25 rank 1 khi q_main gọi đích danh số hiệu/Điều
+  skip_task_statuses: [invalid_query]  # Chỉ bỏ qua task bị Node 2 chặn bảo mật; task 'error' vẫn truy xuất bằng q_main
+  low_relevance_cosine_threshold: 0.5  # Cosine cao nhất < 0.5 -> gắn cờ low_relevance (đo thật: ngoài lĩnh vực 0.37-0.45, trong lĩnh vực >= 0.6)
   max_workers: 5                       # Chạy song song tối đa 5 nhánh task độc lập
