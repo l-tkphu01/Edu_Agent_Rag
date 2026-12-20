@@ -2,3 +2,6 @@ langgraph
 pyyaml
 langchain-openrouter
 langchain-deepseek
+requests
+qdrant-client
+pymupdf
