@@ -9,8 +9,16 @@ services:
       - .env
     environment:
       QDRANT_URL: http://qdrant:6333
+      TEST_SERVER_HOST: 0.0.0.0
+      TEST_SERVER_PORT: 8010
     ports:
       - "127.0.0.1:8010:8010"
+    volumes:
+      # Lưu bền vững embedding cache, log admin, snapshot rollback và hàng chờ duyệt
+      - ./ingestion_chunk/output:/app/ingestion_chunk/output
+      - ./ingestion_chunk/law_lifecycle.yaml:/app/ingestion_chunk/law_lifecycle.yaml
+      - ./ingestion_chunk/pending_effective.yaml:/app/ingestion_chunk/pending_effective.yaml
+      - ./public/laws:/app/public/laws:ro
     depends_on:
       - qdrant
     restart: unless-stopped

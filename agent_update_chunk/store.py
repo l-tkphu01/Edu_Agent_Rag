@@ -724,10 +724,12 @@ class QdrantChunkStore:
         from qdrant_client.models import PointStruct, SparseVector
 
         tat_ca: list[tuple[dict[str, Any], bool]] = []
+        ban_do_parent: dict[str, dict[str, Any]] = {}
         for p in parent_chunks:
             if set(p.keys()) != PARENT_REQUIRED_KEYS:
                 raise ValueError(f"Parent {p.get('chunk_id')} sai schema 13 field.")
             tat_ca.append((p, False))
+            ban_do_parent[p["chunk_id"]] = p
         for s in semantic_chunks:
             if set(s.keys()) != SEMANTIC_REQUIRED_KEYS:
                 raise ValueError(f"Semantic {s.get('chunk_id')} sai schema 5 field.")
@@ -743,27 +745,50 @@ class QdrantChunkStore:
         # Tạo chuỗi đầu vào vector sạch (gỡ <!-- Trang N -->, không sửa payload['text'] gốc)
         chuoi_nhung: list[str] = []
         for chunk, la_sem in tat_ca:
-            chuoi_nhung.append(tao_chuoi_dau_vao_vector(chunk, la_semantic=la_sem))
-
-        vectors_dense = goi_openrouter_embedding_batch(chuoi_nhung, self.embedding_config, api_key)
-        cac_diem: list[PointStruct] = []
-        for (chunk, _), vec_dense, van_ban_vec in zip(tat_ca, vectors_dense, chuoi_nhung):
-            s_sparse = ma_hoa_bm25_sparse(van_ban_vec, is_query=False)
-            cac_diem.append(
-                PointStruct(
-                    id=tao_uuid5_tu_chunk_id(chunk["chunk_id"]),
-                    vector={
-                        self.dense_vector_name: vec_dense,
-                        self.sparse_vector_name: SparseVector(
-                            indices=s_sparse["indices"],
-                            values=s_sparse["values"],
-                        ),
-                    },
-                    payload=chunk,
+            if la_sem:
+                pid = str(chunk.get("parent_chunk_id") or "")
+                parent_goc = ban_do_parent.get(pid) or self.get_parent_silent(pid) or {}
+                chuoi_nhung.append(
+                    tao_chuoi_dau_vao_vector(
+                        original_law_name=str(parent_goc.get("original_law_name") or ""),
+                        law_clause_title=str(parent_goc.get("law_clause_title") or ""),
+                        text=str(chunk.get("text") or ""),
+                    )
                 )
-            )
+            else:
+                chuoi_nhung.append(
+                    tao_chuoi_dau_vao_vector(
+                        original_law_name=str(chunk.get("original_law_name") or ""),
+                        law_clause_title=str(chunk.get("law_clause_title") or ""),
+                        text=str(chunk.get("text") or ""),
+                    )
+                )
 
-        self.client.upsert(collection_name=self.collection_name, points=cac_diem, wait=True)
+        # Nhúng và upsert theo lô để an toàn khi nạp văn bản có nhiều điều khoản
+        batch_size = max(1, int(self.embedding_config.get("batch_size", 64)))
+        for chi_so in range(0, len(tat_ca), batch_size):
+            # Cú pháp [chi_so : chi_so + batch_size] lấy đúng 1 lô phần tử liên tiếp
+            lo_item = tat_ca[chi_so : chi_so + batch_size]
+            lo_text = chuoi_nhung[chi_so : chi_so + batch_size]
+            vectors_dense = goi_openrouter_embedding_batch(lo_text, self.embedding_config, api_key)
+            cac_diem: list[PointStruct] = []
+            for (chunk, _), vec_dense, van_ban_vec in zip(lo_item, vectors_dense, lo_text):
+                s_sparse = ma_hoa_bm25_sparse(van_ban_vec, is_query=False)
+                cac_diem.append(
+                    PointStruct(
+                        id=tao_uuid5_tu_chunk_id(chunk["chunk_id"]),
+                        vector={
+                            self.dense_vector_name: vec_dense,
+                            self.sparse_vector_name: SparseVector(
+                                indices=s_sparse["indices"],
+                                values=s_sparse["values"],
+                            ),
+                        },
+                        payload=chunk,
+                    )
+                )
+            self.client.upsert(collection_name=self.collection_name, points=cac_diem, wait=True)
+
         return {"upserted_parents": len(parent_chunks), "upserted_semantics": len(semantic_chunks)}
 
     def update_payload(self, chunk_id: str, payload_patch: dict[str, Any], is_semantic: bool = False) -> None:

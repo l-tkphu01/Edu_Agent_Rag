@@ -140,9 +140,11 @@ def build_review_batch(
     proposed_actions: list[dict[str, Any]],
     store: Any,
     max_ref_hops: int = 3,
+    ocr_results: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Kiểm định toàn bộ UpdateAction và đóng gói ReviewBatch 4 nhóm chuẩn Mục 6.3."""
+    """Kiểm định toàn bộ UpdateAction và đóng gói ReviewBatch (NEW / UPDATE_REPLACE / EXPIRE / OCR_REVIEW / SKIPPED)."""
     cac_loi = kiem_tra_schema_chunk_moi(new_parent_chunks, new_semantic_chunks)
+    ban_do_ocr = ocr_results or {}  # Nếu None thì dùng dict rỗng
 
     # Tạo bản đồ tra cứu nhanh Parent theo chunk_id và đếm số Semantic con theo từng Parent
     ban_do_parent_moi: dict[str, dict[str, Any]] = {}
@@ -333,13 +335,41 @@ def build_review_batch(
             )
             continue
 
-    # Nhóm 1 (NEW): Toàn bộ Parent Chunk mới chưa trùng hash và chưa thuộc UPDATE_REPLACE
-    # (bao gồm cả Nhóm B direct_new_ids, các mục INSERT_NEW từ DeepSeek, và chính Điều Hiệu lực thi hành của văn bản mới)
+    # Nhóm OCR_REVIEW: các chunk có lỗi chính tả / xót chữ do OCR -> CHẶN không tự nạp vào DB (selected=False)
+    nhom_ocr_review: list[dict[str, Any]] = []
+    tap_ocr_loi_id: set[str] = set()
+    for p in new_parent_chunks:
+        cid = p["chunk_id"]
+        if cid in tap_trung_id:
+            continue
+        kq_ocr = ban_do_ocr.get(cid)
+        if kq_ocr and kq_ocr.get("has_ocr_error"):
+            tap_ocr_loi_id.add(cid)
+            nhom_ocr_review.append(
+                {
+                    # Cú pháp :02d định dạng số thứ tự đủ 2 chữ số
+                    "review_id": f"rev-ocr-{len(nhom_ocr_review) + 1:02d}",
+                    "selected": False,  # Mặc định KHÔNG nạp vào Qdrant DB
+                    "blocked_from_db": True,
+                    "new_chunk_id": cid,
+                    "law_clause_title": p["law_clause_title"],
+                    "original_law_name": p["original_law_name"],
+                    "semantic_children_count": dem_semantic_con.get(cid, 0),
+                    "severity": str(kq_ocr.get("severity") or "medium"),
+                    "error_types": list(kq_ocr.get("error_types") or []),
+                    "snippets": list(kq_ocr.get("snippets") or []),
+                    "reason": str(kq_ocr.get("reason") or "Phát hiện lỗi chính tả / xót chữ OCR."),
+                    "checked_by": str(kq_ocr.get("checked_by") or ""),
+                    "text_preview": _cat_xem_truoc(p["text"], 300),
+                }
+            )
+
+    # Nhóm 1 (NEW): Toàn bộ Parent Chunk mới chưa trùng hash, KHÔNG lỗi OCR và chưa thuộc UPDATE_REPLACE
     nhom_new: list[dict[str, Any]] = []
     tap_uu_tien_direct = set(direct_new_ids)
     for p in new_parent_chunks:
         cid = p["chunk_id"]
-        if cid in tap_trung_id or cid in tap_new_da_vao_update:
+        if cid in tap_trung_id or cid in tap_new_da_vao_update or cid in tap_ocr_loi_id:
             continue
         nguon_phan_loai = (
             "direct_new_rule" if cid in tap_uu_tien_direct else "analyzed_by_deepseek"
@@ -376,12 +406,14 @@ def build_review_batch(
             "new_count": len(nhom_new),
             "update_replace_count": len(nhom_update_replace),
             "expire_count": len(nhom_expire),
+            "ocr_review_count": len(nhom_ocr_review),
             "skipped_count": len(nhom_skipped),
         },
         "groups": {
             "NEW": nhom_new,
             "UPDATE_REPLACE": nhom_update_replace,
             "EXPIRE": nhom_expire,
+            "OCR_REVIEW": nhom_ocr_review,
             "SKIPPED": nhom_skipped,
         },
     }
