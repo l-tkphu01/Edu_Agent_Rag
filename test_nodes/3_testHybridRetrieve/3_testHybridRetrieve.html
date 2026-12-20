@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Test 3_nodeHybridRetrieve</title>
+</head>
+<body>
+  <h2>Test Node: 3_nodeHybridRetrieve (Qdrant RRF 5 + Cosine BGE-M3 +2 mỗi câu)</h2>
+  <form id="testForm">
+    <label for="mockInput">Mock Input JSON (nhập sẵn đúng Output từ Node 2 — sửa trực tiếp để test):</label><br />
+    <textarea id="mockInput" rows="18" cols="90">{
+  "task_packages": [
+    {
+      "task_id": "t1",
+      "order": 1,
+      "q_main": "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+      "q_policy": "Tất cả chính sách pháp luật quy định về hỗ trợ học phí và sinh hoạt phí đối với sinh viên sư phạm.",
+      "origin": "ai",
+      "status": "ok"
+    },
+    {
+      "task_id": "t2",
+      "order": 2,
+      "q_main": "Theo Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14, sau 02 năm tốt nghiệp không công tác ngành giáo dục thì bồi hoàn ra sao?",
+      "q_policy": "Các quy định pháp luật tại Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14 về việc bồi hoàn sau 02 năm tốt nghiệp không công tác trong ngành giáo dục.",
+      "origin": "ai",
+      "status": "ok"
+    }
+  ]
+}</textarea><br /><br />
+    <button type="submit">Chạy thử Node 3</button>
+  </form>
+  <h3>Kết quả Output:</h3>
+  <pre id="result">Chưa chạy...</pre>
+
+  <script>
+    document.getElementById("testForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = document.getElementById("result");
+      box.textContent = "Đang chạy qua test_server.py...";
+      try {
+        const payload = JSON.parse(document.getElementById("mockInput").value);
+        const res = await fetch("http://127.0.0.1:8010/test/3_nodeHybridRetrieve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        box.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        box.textContent = "Lỗi: " + err.message;
+      }
+    });
+  </script>
+</body>
+</html>
