@@ -1,0 +1,28 @@
+{
+  "task_packages": [
+    {
+      "task_id": "t1",
+      "order": 1,
+      "q_main": "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+      "q_policy": "Tất cả chính sách pháp luật quy định về hỗ trợ học phí và sinh hoạt phí đối với sinh viên sư phạm.",
+      "origin": "ai",
+      "status": "ok"
+    },
+    {
+      "task_id": "t2",
+      "order": 2,
+      "q_main": "Theo Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14, sau 02 năm tốt nghiệp không công tác ngành giáo dục thì bồi hoàn ra sao?",
+      "q_policy": "Các quy định pháp luật tại Điều 85 Khoản 4 Luật Giáo dục 43/2019/QH14 về việc bồi hoàn sau 02 năm tốt nghiệp không công tác trong ngành giáo dục.",
+      "origin": "ai",
+      "status": "ok"
+    },
+    {
+      "task_id": "t3",
+      "order": 3,
+      "q_main": "Mức hỗ trợ học phí theo Nghị định 238/2025/NĐ-CP năm 2025 áp dụng cho đối tượng nào?",
+      "q_policy": "Quy định pháp luật tại Nghị định 238/2025/NĐ-CP năm 2025 về mức hỗ trợ học phí và đối tượng được áp dụng.",
+      "origin": "user_edited",
+      "status": "ok"
+    }
+  ]
+}
