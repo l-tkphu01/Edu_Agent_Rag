@@ -1,0 +1,41 @@
+node_name: 2_nodeTaskOrchestrator
+node_type: llm_orchestrator
+enabled: true
+
+# Model chính: OpenRouter (deepseek/deepseek-v4.1-flash-1214)
+model:
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0                     # 0.0 để viết lại ổn định, xác định, không bịa thêm dữ kiện
+  max_tokens: 512                      # Đủ cho 1 câu q_policy định dạng JSON
+  max_tokens_retry_cap: 1024           # Tự nâng 1 lần nếu finish_reason == "length"
+  top_p: 1.0
+  timeout_sec: 15                      # Quá 15 giây chưa phản hồi sẽ kích hoạt fallback
+  max_retries: 0                       # Giữ 0 để timeout không bị cộng dồn vượt quá 15 giây
+  response_format: json_mode
+
+# Model dự phòng: DeepSeek Platform (CHỈ fallback khi primary quá timeout_sec)
+fallback_model:
+  enabled: true
+  trigger_on: timeout_only
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 512
+  max_tokens_retry_cap: 1024
+  top_p: 1.0
+  timeout_sec: 30
+  max_retries: 1
+  response_format: json_mode
+
+# Giới hạn kiểm tra Task List và fan-out sang Node 3
+limits:
+  max_tasks: 5                         # Số câu Qi tối đa được điều phối mỗi lượt
+  num_rewrites: 1                      # Chốt đặc tả: đúng 1 câu q_policy / mỗi Qi (+1 câu gốc q_main)
+  max_query_chars: 500                 # Chặn câu hỏi quá dài trước khi gọi LLM (bảo vệ prompt & token)
+  max_policy_chars: 600                # Giới hạn độ dài q_policy đầu ra
+  max_workers: 5                       # Chạy song song tối đa 5 nhánh độc lập
