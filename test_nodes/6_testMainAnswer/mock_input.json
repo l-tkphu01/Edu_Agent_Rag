@@ -1,0 +1,44 @@
+{
+  "task_retrieval_results": [
+    {
+      "task_id": "t1",
+      "order": 1,
+      "q_main": "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+      "q_policy": "Tất cả chính sách pháp luật quy định về hỗ trợ học phí và sinh hoạt phí đối với sinh viên sư phạm.",
+      "status": "ok",
+      "parent_chunks": [
+        {
+          "chunk_id": "72-vbhn-vpqh-d85-parent",
+          "source_stage": "rrf_top5",
+          "rank": 1,
+          "rrf_score": 1.3333,
+          "cosine_score_q_main": 0.6768,
+          "matched_from_chunk_id": "72-vbhn-vpqh-d85-parent",
+          "replaced_from_chunk_id": "43-2019-qh14-d85-parent",
+          "payload": {
+            "chunk_id": "72-vbhn-vpqh-d85-parent",
+            "text": "4. Học sinh, sinh viên sư phạm được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học.\nNgười được hưởng chính sách hỗ trợ tiền đóng học phí và chi phí sinh hoạt sau 02 năm kể từ khi tốt nghiệp nếu không công tác trong ngành giáo dục hoặc công tác không đủ thời gian quy định thì phải bồi hoàn khoản kinh phí mà Nhà nước đã hỗ trợ.",
+            "public_source_path": "/public/laws/72-VBHN-VPQH.pdf",
+            "law_clause_title": "Điều 85",
+            "original_law_name": "Luật Giáo dục (hợp nhất) (72/VBHN-VPQH)",
+            "status": "active",
+            "issue_date": "2025-12-30",
+            "source_url": "https://vbpl.vn/mock-72-vbhn",
+            "updated_at": "2026-12-21T00:00:00+07:00",
+            "law_references": [],
+            "replaced_by_chunk_id": null,
+            "char_start": 48210,
+            "content_sha256": "mock-sha-d85"
+          }
+        }
+      ],
+      "meta": {
+        "rrf_count": 1,
+        "cosine_extra_count": 0,
+        "total_parent_count": 1,
+        "low_relevance": false,
+        "max_cosine_q_main": 0.6768
+      }
+    }
+  ]
+}

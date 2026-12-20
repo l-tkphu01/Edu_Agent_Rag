@@ -1,15 +1,74 @@
 node_name: 6_nodeMainAnswer
-node_type: llm
+node_type: llm_answer_verify_summarize
 enabled: true
 
+# Model chính trả lời từng câu hỏi riêng lẻ (OpenRouter DeepSeek)
 model:
-  model_name: gpt-4o-mini
-  api_address: https://api.openai.com/v1
-  api_key_env: OPENAI_API_KEY          # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
-  temperature: 0.2
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.1
+  max_tokens: 2560                     # Đủ biên cho các Nghị định dài nhiều đối tượng (VD: 238/2025/NĐ-CP)
+  max_tokens_retry_cap: 4096
+  top_p: 1.0
+  timeout_sec: 35
+  max_retries: 0
+  response_format: json_mode
+
+# Agent Kiểm duyệt trích dẫn & độ bám nguồn (OpenRouter DeepSeek, temperature=0.0)
+verifier_model:
+  enabled: true
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
   max_tokens: 2048
+  max_tokens_retry_cap: 4096
   top_p: 1.0
   timeout_sec: 30
-  max_retries: 2
+  max_retries: 0
+  response_format: json_mode
 
-response_format: json
+# Model tổng hợp sau khi Agentic Gate xác nhận đã xong đủ N/N câu trong List (OpenRouter DeepSeek)
+summary_model:
+  enabled: true
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.1
+  max_tokens: 1536
+  max_tokens_retry_cap: 3072
+  top_p: 1.0
+  timeout_sec: 25
+  max_retries: 0
+  response_format: json_mode
+
+# Model dự phòng: DeepSeek Platform (CHỈ fallback khi primary quá timeout_sec)
+fallback_model:
+  enabled: true
+  trigger_on: timeout_only
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 2560
+  max_tokens_retry_cap: 4096
+  top_p: 1.0
+  timeout_sec: 45
+  max_retries: 1
+  response_format: json_mode
+
+# Giới hạn kiểm soát trích dẫn, kiểm duyệt, viết lại và lưu JSON
+limits:
+  max_chunks_per_task: 7
+  max_chunk_chars_in_prompt: 4000
+  max_quote_snippet_chars: 250
+  max_rewrite_attempts: 1              # Ép Main LLM viết lại TỐI ĐA 1 lần nếu thiếu/sai trích dẫn
+  max_workers: 5
+  skip_summarize_when_single_task: true
+  save_json_log: true
+  json_log_dir: ingestion_chunk/output/answer_sessions

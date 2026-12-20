@@ -26,7 +26,8 @@ import yaml
 
 NODE_DIR = Path(__file__).parent
 NODE_STEM = NODE_DIR.name  # Tiền tố chuẩn theo tên thư mục: "3_nodeHybridRetrieve"
-PROJECT_ROOT = NODE_DIR.parent
+# Đi lên 2 cấp từ agent_node/3_nodeHybridRetrieve về gốc dự án
+PROJECT_ROOT = NODE_DIR.parent.parent
 INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
 
 # Bổ sung thư mục ingestion_chunk vào sys.path để tái sử dụng nguyên bản tokenizer BM25, UUIDv5 và Cosine
