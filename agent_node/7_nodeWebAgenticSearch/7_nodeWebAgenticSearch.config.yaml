@@ -1,15 +1,37 @@
 node_name: 7_nodeWebAgenticSearch
-node_type: llm
+node_type: web_search_api_and_llm
 enabled: true
 
-model:
-  model_name: gpt-4o-mini
-  api_address: https://api.openai.com/v1
-  api_key_env: OPENAI_API_KEY          # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
-  temperature: 0.1
-  max_tokens: 1024
-  top_p: 1.0
-  timeout_sec: 30
-  max_retries: 2
+search:
+  provider: perplexity_search_api
+  api_address: https://api.perplexity.ai/search
+  api_key_env: PERPLEXITY_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  query_suffix: "[MỚI NHẤT]"           # Luôn nối hậu tố [MỚI NHẤT] vào mọi câu truy vấn web
+  max_results: 8
+  max_tokens_per_page: 1024
+  search_language_filter:
+    - vi
+  country: VN
+  timeout_sec: 25
+  official_domains:
+    - vbpl.vn
+    - congbao.chinhphu.vn
+    - moj.gov.vn
+  reference_domains:
+    - thuvienphapluat.vn
+    - luatvietnam.vn
+  max_snippet_chars: 1400
 
-response_format: json
+# Model riêng soạn câu trả lời CHỈ dựa trên đoạn trích web đã làm sạch (OpenRouter DeepSeek)
+model:
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.1
+  max_tokens: 1800
+  reasoning_enabled: false             # Tắt suy luận ngầm để không cháy max_tokens và phản hồi nhanh
+  top_p: 1.0
+  timeout_sec: 35
+  max_retries: 0
+  response_format: json_mode

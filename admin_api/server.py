@@ -266,6 +266,57 @@ def _doc_pending_effective() -> list[dict[str, Any]]:
     return []
 
 
+def _load_node7_module():
+    """Nạp module thật agent_node/7_nodeWebAgenticSearch/7_nodeWebAgenticSearch.py bằng importlib."""
+    node7_py = AGENT_NODE_DIR / "7_nodeWebAgenticSearch" / "7_nodeWebAgenticSearch.py"
+    spec = importlib.util.spec_from_file_location("node7_web_search_mod", node7_py)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _demo_mock_web_search_runner(tagged_query: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Kết quả Perplexity Search API giả lập chỉ dùng khi client chủ động truyền _use_mock=true."""
+    return {
+        "id": "mock-pplx-search",
+        "results": [
+            {
+                "title": "Nghị định quy định học phí và hỗ trợ sinh viên sư phạm",
+                "url": "https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1",
+                "snippet": "<b>Học sinh, sinh viên sư phạm</b> được hỗ trợ tiền đóng học phí và chi phí sinh hoạt theo quy định mới nhất.",
+                "date": "2026-04-23",
+            },
+            {
+                "title": "Trang giả mạo ngoài danh sách",
+                "url": "https://vbpl.vn.evil.com/spam",
+                "snippet": "Nội dung rác phải bị bộ lọc 2 lớp loại bỏ.",
+                "date": "2026-04-23",
+            },
+            {
+                "title": "Tổng hợp hướng dẫn trên Thư viện Pháp luật",
+                "url": "https://thuvienphapluat.vn/van-ban/Giao-duc/sample.aspx",
+                "snippet": "Tổng hợp bình luận tham khảo về chính sách hỗ trợ học phí.",
+                "date": "2026-03-10",
+            },
+        ],
+    }
+
+
+def _demo_mock_web_llm_runner(role: str, cfg: dict[str, Any], messages: Any, max_tokens: int) -> dict[str, Any]:
+    """LLM tổng hợp web giả lập chỉ dùng khi client chủ động truyền _use_mock=true."""
+    return {
+        "content": json.dumps(
+            {
+                "answer_status": "partial",
+                "answer_text": "Kết quả mô phỏng từ vbpl.vn cho thấy học sinh, sinh viên sư phạm được hỗ trợ học phí và chi phí sinh hoạt theo quy định mới nhất.",
+                "cited_urls": ["https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1"],
+                "missing_info_note": "Dữ liệu giả lập (_use_mock=true) dùng kiểm thử giao diện.",
+            },
+            ensure_ascii=False,
+        )
+    }
+
+
 # --- Giữ nguyên các hàm hỗ trợ Node 1 từ test_nodes/test_server.py ---
 def _load_node1_tester():
     """Nạp class QueryRewriteNodeTester từ file test của Node 1."""
@@ -666,6 +717,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 info["auth_backend"] = _AUTH_SERVICE.backend_name
                 info["smtp_configured"] = _AUTH_SERVICE.smtp_configured
                 info["supabase_auth_configured"] = _SESSION_STORE.backend_name == "supabase_postgres"
+                info["web_search_configured"] = bool((os.getenv("PERPLEXITY_API_KEY") or "").strip())
                 self._send_json(200, info)
                 return
 
@@ -1057,6 +1109,13 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._handle_chat_execute(body)
                 return
 
+            if path == "/chat/web-search":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu tìm kiếm web trong 1 phút, vui lòng thử lại sau."})
+                    return
+                self._handle_chat_web_search(body)
+                return
+
             # --- 3. Giữ nguyên các endpoint Node 1 tương thích ngược ---
             if path == "/test/1_nodeQueryRewrite":
                 tester = _load_node1_tester()
@@ -1266,9 +1325,37 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "node2_meta": out.get("node2_meta") or {},
                 "node3_meta": out.get("node3_meta") or {},
                 "node6_meta": out.get("node6_meta") or {},
-                "web_search_status": "not_implemented",
+                "web_search_status": "ready" if bool((os.getenv("PERPLEXITY_API_KEY") or "").strip()) else "missing_api_key",
             },
         )
+
+    def _handle_chat_web_search(self, body: dict[str, Any]) -> None:
+        """Gọi Node 7 (Perplexity Search API 5 domain + [MỚI NHẤT] + LLM riêng) cho câu hỏi ĐÃ pass phân loại."""
+        query = str(body.get("query") or "").strip()
+        task_id = str(body.get("task_id") or "").strip()
+        session_id = str(body.get("session_id") or "").strip()
+        use_mock = bool(body.get("_use_mock", False))
+        if not query:
+            self._send_json(400, {"status": "FAIL", "error": "Thiếu câu hỏi đã phân loại để tra cứu web."})
+            return
+
+        mod7 = _load_node7_module()
+        # Chỉ dùng runner giả lập khi test chủ động truyền _use_mock=true
+        s_fn = _demo_mock_web_search_runner if use_mock else None
+        l_fn = _demo_mock_web_llm_runner if use_mock else None
+        try:
+            kq = mod7.run_web_search(query=query, search_fn=s_fn, llm_runner=l_fn)
+        except ValueError as val_err:
+            self._send_json(400, {"status": "FAIL", "error": str(val_err)})
+            return
+        except RuntimeError as rt_err:
+            self._send_json(503, {"status": "FAIL", "error": str(rt_err)})
+            return
+
+        kq["task_id"] = task_id
+        kq["session_id"] = session_id
+        kq["is_mock"] = use_mock
+        self._send_json(200, kq)
 
     def _handle_admin_analyze(self, body: dict[str, Any]) -> None:
         """Nhận văn bản .md mới -> tách chunk + chạy DeepSeek tool-calling trên Qdrant thật -> DỪNG chờ duyệt."""

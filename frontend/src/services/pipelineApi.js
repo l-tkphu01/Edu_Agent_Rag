@@ -102,6 +102,24 @@ export async function runChatExecute({
 /**
  * Báo backend ngắt request đang chạy (không lưu conversation_summary).
  */
+export async function runChatWebSearch({ query, taskId = "", sessionId = "", useMock = false }) {
+  const response = await fetch(`${API_BASE}/chat/web-search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query,
+      task_id: taskId,
+      session_id: sessionId,
+      _use_mock: useMock,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.status !== "OK") {
+    throw new Error(data.error || `Không thể tra cứu web (HTTP ${response.status}).`);
+  }
+  return data;
+}
+
 export async function cancelChatRequest(requestId) {
   if (!requestId) return;
   try {
