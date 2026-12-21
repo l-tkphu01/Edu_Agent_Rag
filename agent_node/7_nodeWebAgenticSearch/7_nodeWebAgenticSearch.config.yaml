@@ -29,7 +29,8 @@ model:
   api_address: https://openrouter.ai/api/v1
   api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.1
-  max_tokens: 1800
+  max_tokens: 4096                     # Ngưỡng an toàn tránh cắt cụt JSON khi tổng hợp 8 nguồn pháp luật
+  max_tokens_retry_cap: 6144           # Tự nâng 1 lần nếu finish_reason == "length"
   reasoning_enabled: false             # Tắt suy luận ngầm để không cháy max_tokens và phản hồi nhanh
   top_p: 1.0
   timeout_sec: 35
