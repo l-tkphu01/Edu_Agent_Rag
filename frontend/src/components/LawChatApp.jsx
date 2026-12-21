@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { INITIAL_SESSIONS, LAW_DOCS, QUICK_SUGGESTIONS } from "../data/lawDocs";
 import {
-  cancelNode1Request,
-  createRequestId,
-  runNode1QueryRewrite,
-  submitNode1Review,
-} from "../services/node1Api";
+  cancelChatRequest,
+  createPipelineRequestId,
+  getCitationKey,
+  mapCitationToDoc,
+  runChatExecute,
+  runChatRewrite,
+} from "../services/pipelineApi";
+import { submitNode1Review } from "../services/node1Api";
 import { ChatMessage } from "./ChatMessage";
 import { BrandBookIcon, DocIcon, MenuIcon, SendIcon, StopIcon } from "./Icons";
 import { LoginModal } from "./LoginModal";
@@ -34,7 +37,9 @@ export function LawChatApp({ onOpenAdmin }) {
   const [loginOpen, setLoginOpen] = useState(false);
   const [toast, setToast] = useState("");
 
-  // Trạng thái lượt gọi Node 1 đang chạy (không lưu vào phiên nếu người dùng bấm Tạm dừng)
+  // Bản đồ trích dẫn thật từ backend (chunk_id::start:end -> doc cho ReferenceDrawer & Sidebar)
+  const [realDocs, setRealDocs] = useState({});
+  // Trạng thái lượt gọi backend đang chạy (không lưu vào phiên nếu người dùng bấm Tạm dừng)
   const [pendingTurn, setPendingTurn] = useState(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const activeReqRef = useRef(null);
@@ -44,6 +49,7 @@ export function LawChatApp({ onOpenAdmin }) {
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
   const isLoading = pendingTurn !== null;
+  const docMap = { ...LAW_DOCS, ...realDocs };
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -72,7 +78,7 @@ export function LawChatApp({ onOpenAdmin }) {
       // Dọn dẹp request đang chạy nếu component bị gỡ
       if (activeReqRef.current) {
         activeReqRef.current.controller.abort();
-        cancelNode1Request(activeReqRef.current.requestId);
+        cancelChatRequest(activeReqRef.current.requestId);
       }
       clearTimeout(toastTimerRef.current);
     };
@@ -116,15 +122,18 @@ export function LawChatApp({ onOpenAdmin }) {
     const active = activeReqRef.current;
     if (!active) return;
 
-    const restoredQuery = active.query;
     activeReqRef.current = null;
     active.controller.abort();
-    cancelNode1Request(active.requestId);
+    cancelChatRequest(active.requestId);
 
     // Không lưu bất kỳ tin nhắn, kết quả hay lịch sử nào khi người dùng bấm Tạm dừng
     setPendingTurn(null);
-    setInput(restoredQuery);
-    inputRef.current?.focus();
+    if (active.phase === "rewrite") {
+      setInput(active.query);
+      inputRef.current?.focus();
+    } else if (active.phase === "execute" && active.reviewMsg) {
+      replaceMessage(active.sessionId, active.loadingMsgId, active.reviewMsg);
+    }
     showToast("Đã tạm dừng — không lưu dữ liệu");
   }, [showToast]);
 
@@ -148,17 +157,29 @@ export function LawChatApp({ onOpenAdmin }) {
       setActiveSessionId(targetSessionId);
     }
 
-    const requestId = createRequestId();
+    const requestId = createPipelineRequestId();
     const controller = new AbortController();
-    activeReqRef.current = { requestId, controller, query, sessionId: targetSessionId };
+    activeReqRef.current = {
+      phase: "rewrite",
+      requestId,
+      controller,
+      query,
+      sessionId: targetSessionId,
+    };
 
     // Giữ câu hỏi ở trạng thái tạm (pendingTurn), CHƯA ghi vào session cho đến khi Node 1 trả kết quả
-    setPendingTurn({ sessionId: targetSessionId, query });
+    setPendingTurn({
+      sessionId: targetSessionId,
+      query,
+      label: "Đang phân tích câu hỏi…",
+      phase: "rewrite",
+    });
     setInput("");
     if (inputRef.current) inputRef.current.style.height = "auto";
 
     try {
-      const res = await runNode1QueryRewrite({
+      const res = await runChatRewrite({
+        sessionId: targetSessionId,
         userQuery: query,
         requestId,
         signal: controller.signal,
@@ -199,6 +220,7 @@ export function LawChatApp({ onOpenAdmin }) {
           {
             id: `r-${requestId}`,
             role: "review",
+            origQuery: query,
             contextAnchor: res.output?.context_anchor || "",
             aiItems,
             maxItems: meta?.max_list_items || 5,
@@ -220,7 +242,7 @@ export function LawChatApp({ onOpenAdmin }) {
           {
             id: `e-${requestId}`,
             role: "error",
-            error: `Không kết nối được backend Node 1: ${err.message}`,
+            error: `Không kết nối được backend: ${err.message}`,
             retryQuery: query,
           },
         ],
@@ -230,19 +252,106 @@ export function LawChatApp({ onOpenAdmin }) {
   };
 
   const handleConfirmReview = async (msgId, { aiItems, items, userNote }) => {
-    if (!activeSession) return;
-    const reviewResult = await submitNode1Review({
-      action: "confirm",
-      aiItems,
-      items,
-      userNote,
+    if (!activeSession || isLoading) return;
+    const sessionId = activeSession.id;
+    const reviewMsg = activeSession.messages.find((m) => m.id === msgId) || null;
+    const origQuery = reviewMsg?.origQuery || items.map((it) => it.text).join(" ");
+    const requestId = createPipelineRequestId();
+    const turnId = `turn-${Date.now()}`;
+    const controller = new AbortController();
+    const loadingMsgId = `pipe-load-${requestId}`;
+
+    activeReqRef.current = {
+      phase: "execute",
+      requestId,
+      controller,
+      sessionId,
+      reviewMsg,
+      loadingMsgId,
+    };
+    setPendingTurn({
+      sessionId,
+      query: "",
+      phase: "execute",
+      label: "Đang tra cứu kho luật & kiểm duyệt câu trả lời…",
     });
-    replaceMessage(activeSession.id, msgId, {
-      id: `up-${Date.now()}`,
-      role: "updating",
-      queries: reviewResult.sub_queries || items.map((it) => it.text),
-      userNote: reviewResult.user_note || "",
+    replaceMessage(sessionId, msgId, {
+      id: loadingMsgId,
+      role: "loading",
+      label: "Đang tra cứu kho luật & kiểm duyệt câu trả lời…",
     });
+
+    try {
+      const data = await runChatExecute({
+        sessionId,
+        turnId,
+        userQuery: origQuery,
+        aiItems,
+        items,
+        userNote,
+        requestId,
+        signal: controller.signal,
+        useMock: false,
+      });
+
+      if (activeReqRef.current?.requestId !== requestId || data.status === "CANCELLED") {
+        return;
+      }
+
+      activeReqRef.current = null;
+      setPendingTurn(null);
+
+      // Đăng ký toàn bộ trích dẫn thật vào realDocs và danh sách chip ngữ cảnh Sidebar
+      const newDocs = {};
+      const newCiteKeys = [];
+      (data.answer_items || []).forEach((ans) => {
+        (ans.citations || []).forEach((cite) => {
+          const doc = mapCitationToDoc(cite);
+          newDocs[doc.id] = doc;
+          if (!newCiteKeys.includes(doc.id)) {
+            newCiteKeys.push(doc.id);
+          }
+        });
+      });
+      if (Object.keys(newDocs).length > 0) {
+        setRealDocs((prev) => ({ ...prev, ...newDocs }));
+      }
+      if (newCiteKeys.length > 0) {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== sessionId) return s;
+            const merged = [...(s.contextDocs || [])];
+            newCiteKeys.forEach((k) => {
+              if (!merged.includes(k)) merged.push(k);
+            });
+            return { ...s, contextDocs: merged };
+          })
+        );
+      }
+
+      replaceMessage(sessionId, loadingMsgId, {
+        id: `ai-${requestId}`,
+        role: "pipeline_ai",
+        answerItems: data.answer_items || [],
+        summary: data.summary || null,
+        checklistItems: data.checklist_items || [],
+        completedTasks: data.completed_tasks || [],
+        allListDone: Boolean(data.all_list_done),
+        historySaved: Boolean(data.history_saved),
+        elapsedMs: data.elapsed_ms || 0,
+        isMock: Boolean(data.is_mock),
+      });
+    } catch (err) {
+      if (err.name === "AbortError" || activeReqRef.current?.requestId !== requestId) {
+        return;
+      }
+      activeReqRef.current = null;
+      setPendingTurn(null);
+      if (reviewMsg) {
+        replaceMessage(sessionId, loadingMsgId, reviewMsg);
+      }
+      showToast(`Không chạy được tra cứu: ${err.message}`);
+    }
   };
 
   const handleCancelReview = async (msgId) => {
@@ -332,6 +441,13 @@ export function LawChatApp({ onOpenAdmin }) {
   const refWide = typeof window !== "undefined" && refWidthPx >= Math.floor(window.innerWidth * 0.5) - 12;
 
   const handleCopyQuote = (doc) => {
+    if (doc.isReal) {
+      const snippet = doc.quoteSnippet || doc.parentText;
+      const text = `${doc.docName}${doc.docCode ? ` (${doc.docCode})` : ""} - ${doc.locationTag}: "${snippet}"`;
+      navigator.clipboard?.writeText(text).catch(() => {});
+      showToast("Đã sao chép trích dẫn");
+      return;
+    }
     const matched = doc.clauses.find((c) => c.matched);
     const text = `${doc.docName} (${doc.docCode}) - ${doc.locationTag}: "${matched?.text || ""}"`;
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -356,9 +472,10 @@ export function LawChatApp({ onOpenAdmin }) {
     showToast(`Xin chào ${namePart}`);
   };
 
-  const activeDoc = LAW_DOCS[activeCiteId] || LAW_DOCS["lgd-85-k4"];
+  const activeDoc = docMap[activeCiteId] || LAW_DOCS["lgd-85-k4"];
   const visibleMessages = activeSession?.messages || [];
-  const showPendingHere = pendingTurn && pendingTurn.sessionId === activeSession?.id;
+  const showPendingHere =
+    pendingTurn && pendingTurn.phase === "rewrite" && pendingTurn.sessionId === activeSession?.id;
   const isEmpty = !visibleMessages.length && !showPendingHere;
 
   const shellClasses = [
@@ -375,6 +492,7 @@ export function LawChatApp({ onOpenAdmin }) {
       <Sidebar
         sessions={sessions}
         activeSession={activeSession}
+        docMap={docMap}
         onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
         onOpenCite={handleOpenCite}
@@ -445,6 +563,7 @@ export function LawChatApp({ onOpenAdmin }) {
                   <ChatMessage
                     key={msg.id}
                     message={msg}
+                    docMap={docMap}
                     elapsedSec={elapsedSec}
                     activeCiteId={activeCiteId}
                     refOpen={refOpen}
@@ -461,6 +580,7 @@ export function LawChatApp({ onOpenAdmin }) {
                   <>
                     <ChatMessage
                       message={{ id: "pending-user", role: "user", text: pendingTurn.query }}
+                      docMap={docMap}
                       elapsedSec={elapsedSec}
                       activeCiteId={activeCiteId}
                       refOpen={refOpen}
@@ -468,7 +588,8 @@ export function LawChatApp({ onOpenAdmin }) {
                       onStopLoading={handleStopLoading}
                     />
                     <ChatMessage
-                      message={{ id: "pending-ai", role: "loading" }}
+                      message={{ id: "pending-ai", role: "loading", label: pendingTurn.label }}
+                      docMap={docMap}
                       elapsedSec={elapsedSec}
                       activeCiteId={activeCiteId}
                       refOpen={refOpen}

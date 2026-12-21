@@ -209,6 +209,109 @@ def build_edu_rag_graph(
     return workflow.compile()
 
 
+def build_downstream_graph(
+    node2_llm_runner: Callable[..., Any] | None = None,
+    node3_qdrant_client: Any = None,
+    node3_embed_fn: Callable[..., Any] | None = None,
+    node6_llm_runner: Callable[..., Any] | None = None,
+    node10a_llm_runner: Callable[..., Any] | None = None,
+):
+    """Dựng StateGraph phần sau cổng duyệt UI1: 2 -> 3 -> 6 -> 10c -> (nếu xong hết) -> 10a."""
+    from langgraph.graph import END, START, StateGraph
+
+    mods = load_pipeline_modules()
+
+    def _node2_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 2: Chuẩn hóa Task List đã duyệt từ UI1 và viết lại q_policy cho từng Qi."""
+        return mods["node2"].run_node(dict(state), llm_runner=node2_llm_runner)
+
+    def _node3_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 3: Truy xuất lai Qdrant RRF (5 Parent) + Cosine BGE-M3 (+2 Parent) độc lập từng Qi."""
+        return mods["node3"].run_node(
+            dict(state),
+            qdrant_client=node3_qdrant_client,
+            embed_fn=node3_embed_fn,
+        )
+
+    def _node6_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 6: Main LLM + Kiểm duyệt trích dẫn 6b2 (rewrite tối đa 1 lần) + tổng hợp lượt."""
+        return mods["node6"].run_node(dict(state), llm_runner=node6_llm_runner)
+
+    def _node10c_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 10c: Agent Checklist xác nhận 100% câu trong List đã hoàn tất."""
+        return mods["node10c"].run_node(dict(state))
+
+    def _node10a_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 10a: Tóm tắt tích lũy toàn bộ hội thoại để lưu lại vào phiên."""
+        return mods["node10a"].run_node(dict(state), llm_runner=node10a_llm_runner)
+
+    workflow = StateGraph(EduRagState)
+    workflow.add_node("2_nodeTaskOrchestrator", _node2_step)
+    workflow.add_node("3_nodeHybridRetrieve", _node3_step)
+    workflow.add_node("6_nodeMainAnswer", _node6_step)
+    workflow.add_node("10c_nodeDoneTaskList", _node10c_step)
+    workflow.add_node("10a_nodeChatHistory", _node10a_step)
+
+    workflow.add_edge(START, "2_nodeTaskOrchestrator")
+    workflow.add_edge("2_nodeTaskOrchestrator", "3_nodeHybridRetrieve")
+    workflow.add_edge("3_nodeHybridRetrieve", "6_nodeMainAnswer")
+    workflow.add_edge("6_nodeMainAnswer", "10c_nodeDoneTaskList")
+    workflow.add_conditional_edges(
+        "10c_nodeDoneTaskList",
+        _dinh_tuyen_sau_checklist,
+        {
+            "tom_tat_hoi_thoai": "10a_nodeChatHistory",
+            "ket_thuc": END,
+        },
+    )
+    workflow.add_edge("10a_nodeChatHistory", END)
+    return workflow.compile()
+
+
+def chay_sau_duyet_list(
+    user_query: str,
+    review_result: dict[str, Any],
+    session_id: str = "",
+    turn_id: str = "",
+    conversation_summary: str = "",
+    conversation_history: list[dict[str, Any]] | None = None,
+    node2_llm_runner: Callable[..., Any] | None = None,
+    node3_qdrant_client: Any = None,
+    node3_embed_fn: Callable[..., Any] | None = None,
+    node6_llm_runner: Callable[..., Any] | None = None,
+    node10a_llm_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Chạy thật luồng 2 -> 3 -> 6 -> 10c -> 10a sau khi người dùng xác nhận danh sách ở UI1."""
+    graph = build_downstream_graph(
+        node2_llm_runner=node2_llm_runner,
+        node3_qdrant_client=node3_qdrant_client,
+        node3_embed_fn=node3_embed_fn,
+        node6_llm_runner=node6_llm_runner,
+        node10a_llm_runner=node10a_llm_runner,
+    )
+    input_state: EduRagState = {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "user_query": user_query,
+        "review_action": str(review_result.get("review_action") or "confirm"),
+        "query_items": list(review_result.get("query_items") or []),
+        "sub_queries": list(review_result.get("sub_queries") or []),
+        "user_note": str(review_result.get("user_note") or ""),
+        "conversation_summary": str(conversation_summary or ""),
+        "conversation_history": list(conversation_history or []),
+        "validated_tasks": [],
+        "task_packages": [],
+        "task_retrieval_results": [],
+        "answer_items": [],
+        "summary": None,
+        "checklist_items": [],
+        "completed_tasks": [],
+        "all_list_done": False,
+        "history_saved": False,
+    }
+    return graph.invoke(input_state)
+
+
 def chay_luot_hoi(
     app: Any,
     user_query: str,

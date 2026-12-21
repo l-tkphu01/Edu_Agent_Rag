@@ -5,6 +5,7 @@ import { BrandBookIcon, NotebookCiteIcon, PlusIcon } from "./Icons";
 export function Sidebar({
   sessions,
   activeSession,
+  docMap = LAW_DOCS,
   onSelectSession,
   onNewChat,
   onOpenCite,
@@ -48,7 +49,7 @@ export function Sidebar({
             {contextDocs.length ? (
               <div className="ctx-chips">
                 {contextDocs.map((cid) => {
-                  const doc = LAW_DOCS[cid];
+                  const doc = docMap[cid];
                   if (!doc) return null;
                   return (
                     <button

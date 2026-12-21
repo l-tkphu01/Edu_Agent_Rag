@@ -89,7 +89,7 @@ def _tao_mock_node3_client_va_embed():
         """Giả lập QdrantClient tối thiểu cung cấp 7 Parent khác nhau."""
 
         def _ds_mau(self) -> list[_MockPoint]:
-            """Sinh 7 Parent giả lập có vector trực giao 4 chiều để test RRF + Cosine."""
+            """Sinh 7 Parent giả lập có vector trực giao 1024 chiều chuẩn BGE-M3 để test RRF + Cosine."""
             pts: list[_MockPoint] = []
             for idx in range(7):
                 p = dict(chunk_mau)
@@ -98,8 +98,8 @@ def _tao_mock_node3_client_va_embed():
                     p["article_ref"] = f"Điều {idx}"
                     p["content_sha256"] = f"hash-{idx}"
                     p["text"] = f"Điều {idx}. Quy định bổ trợ số {idx} về giáo dục."
-                # Vector đơn vị trực giao 4 chiều đơn giản giúp tinh_cosine chạy xác định
-                vec = [1.0 if j == (idx % 4) else 0.0 for j in range(4)]
+                # List comprehension tạo vector đơn vị 1024 chiều giúp Node 3 qua kiểm tra số chiều BGE-M3
+                vec = [1.0 if j == idx else 0.0 for j in range(1024)]
                 # Đặt score giảm dần để thứ tự RRF cố định
                 pts.append(_MockPoint(f"pid-{idx}", p, score=1.0 - idx * 0.05, vector={"dense": vec}))
             return pts
@@ -124,9 +124,9 @@ def _tao_mock_node3_client_va_embed():
             return None
 
     def _mock_embed(texts: list[str], cfg: dict[str, Any]) -> list[list[float]]:
-        """Trả vector 4 chiều khớp với _MockQdrant (mỗi chuỗi 1 vector)."""
-        # List comprehension tạo 1 vector đơn vị 4 chiều cho từng chuỗi đầu vào
-        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+        """Trả vector 1024 chiều khớp với _MockQdrant và chuẩn BGE-M3."""
+        # List comprehension tạo 1 vector đơn vị 1024 chiều (trùng chiều 0 với Điều 85) cho từng chuỗi đầu vào
+        return [[1.0 if j == 0 else 0.0 for j in range(1024)] for _ in texts]
 
     return (_MockQdrant(), _mock_embed)
 
@@ -329,8 +329,8 @@ def test_tc04_full_pipeline_3_turns_memory() -> None:
         """Giả lập LLM Node 6 cho cả Main (6b) và Verifier (6b2)."""
         call_counts["n6"] += 1
         sys_txt = messages[0][1]
-        # Nhận diện vai trò Kiểm duyệt (6b2) theo từ khóa đặc trưng trong system prompt
-        if "phán quyết" in sys_txt.lower() or "verdict" in sys_txt.lower() or "kiểm duyệt" in sys_txt.lower():
+        # Nhận diện đúng vai trò Kiểm duyệt (6b2) theo câu mở đầu riêng của SECTION:VERIFIER
+        if "bạn là **agent kiểm duyệt trích dẫn pháp luật việt nam**" in sys_txt.lower():
             return {
                 "content": json.dumps(
                     {
@@ -391,6 +391,8 @@ def test_tc04_full_pipeline_3_turns_memory() -> None:
     assert "<conversation_context>" not in n1_humans[0]
     assert st1["all_list_done"] is True
     assert st1["history_saved"] is True
+    assert len(st1["answer_items"][0]["citations"]) == 1
+    assert st1["answer_items"][0]["citations"][0]["quote_char_start"] >= 0
     assert st1["conversation_summary"].startswith("SUM-TURN-1")
     assert len(st1["conversation_history"]) == 1
 
