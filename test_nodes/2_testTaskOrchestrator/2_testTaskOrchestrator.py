@@ -85,7 +85,19 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             assert pkg["status"] == "ok"
             assert pkg["meta"]["policy_fallback_used"] is False
             assert pkg["meta"]["missing_facts"] == []
-            assert set(pkg.keys()) == {"task_id", "order", "q_main", "q_policy", "origin", "status", "meta"}
+            assert set(pkg.keys()) == {
+                "task_id",
+                "order",
+                "q_main",
+                "q_policy",
+                "intent",
+                "route",
+                "origin",
+                "status",
+                "meta",
+            }
+            assert pkg["intent"] == "law"
+            assert pkg["route"] == "law_hybrid"
         return res
 
     def run_tc02_single_policy_rewrite(self) -> dict[str, Any]:

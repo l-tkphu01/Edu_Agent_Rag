@@ -31,8 +31,10 @@ class UpdateAgentState(TypedDict, total=False):
     preparsed_semantic_chunks: list[dict[str, Any]]
 
     # --- 2. Dữ liệu sau Node 1 (1_parse_new_doc) ---
-    new_parent_chunks: list[dict[str, Any]]    # Toàn bộ Parent Chunk (13 field) của văn bản mới
-    new_semantic_chunks: list[dict[str, Any]]  # Toàn bộ Semantic Chunk (5 field) của văn bản mới
+    new_parent_chunks: list[dict[str, Any]]    # Toàn bộ Parent Chunk luật (13 field) của văn bản mới
+    new_semantic_chunks: list[dict[str, Any]]  # Toàn bộ Semantic Chunk luật (5 field) của văn bản mới
+    new_form_chunks: list[dict[str, Any]]      # Toàn bộ Biểu mẫu / Mẫu đơn đã trích nguyên vẹn (tách khỏi kho luật)
+    form_classifier_meta: dict[str, Any]       # Thống kê phân loại biểu mẫu của Agent DeepSeek
     amendment_candidate_ids: list[str]         # Danh sách chunk_id Nhóm A có tín hiệu sửa đổi/bãi bỏ đưa cho DeepSeek
     direct_new_ids: list[str]                  # Danh sách chunk_id Nhóm B quy định mới thuần túy (không cần gọi DeepSeek)
     duplicate_chunks: list[dict[str, Any]]     # Danh sách chunk trùng content_sha256 với kho hiện tại (nhóm SKIPPED)

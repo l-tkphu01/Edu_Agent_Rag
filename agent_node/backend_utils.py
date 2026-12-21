@@ -371,3 +371,89 @@ def trim_at_word_boundary(text: str, max_chars: int, ellipsis: str = "...") -> s
     if last_space >= int(budget * 0.4):
         return head[:last_space].rstrip(" ,;:-") + ellipsis
     return head.rstrip() + ellipsis
+
+
+# --- Phân loại ý định truy vấn: tra cứu luật ("law") hay tìm biểu mẫu / mẫu đơn ("form_template") ---
+INTENT_LAW = "law"
+INTENT_FORM_TEMPLATE = "form_template"
+VALID_QUERY_INTENTS: frozenset[str] = frozenset({INTENT_LAW, INTENT_FORM_TEMPLATE})
+
+# Các cụm từ gọi thẳng mẫu đơn / biểu mẫu (tín hiệu mạnh, không nhầm với câu hỏi quy định luật)
+_FORM_EXPLICIT_RE = re.compile(
+    r"(?i)"
+    r"(?:\bmẫu\s+(?:đơn|biểu|tờ\s+trình|tờ\s+khai|báo\s+cáo|giấy|phiếu|đề\s+án|quyết\s+định|"
+    r"văn\s+bản|học\s+bạ|công\s+khai|dự\s+toán|thông\s+báo|cam\s+kết|biên\s+bản|hợp\s+đồng|"
+    r"số\s+\d+[a-zđ]?|ai\d+[a-zđ]?)\b"
+    r"|\bbiểu\s+mẫu\b"
+    r"|\bđơn\s+mẫu\b"
+    r"|\b(?:cho\s+(?:tôi|mình|em|anh|chị|bạn)?\s*(?:xin|xem|lấy)|xin|tải|tìm|cung\s+cấp|"
+    r"trích\s+xuất|gửi|hiển\s+thị|xem\s+(?:toàn\s+văn|chi\s+tiết)|soạn|viết|lấy)\s+"
+    r"(?:lại\s+|giúp\s+|hộ\s+)?(?:file\s+|tệp\s+|bản\s+)?"
+    r"(?:mẫu\b|biểu\s+mẫu\b|tờ\s+khai\b|phiếu\s+đánh\s+giá\b|giấy\s+xác\s+nhận\b|tờ\s+trình\b|"
+    r"đơn\s+(?:xin|đề\s+nghị|đăng\s+k[ýí]|thuyên\s+chuyển|chuyển\s+trường|miễn|giảm|"
+    r"học\s+lại|nghỉ|bảo\s+lưu|rút\s+hồ\s+sơ|khiếu\s+nại|tố\s+cáo|kiến\s+nghị|cấp\s+học\s+bổng))"
+    r"|\bđơn\s+(?:xin|đề\s+nghị|đăng\s+k[ýí])[^\n\?\.,;]{0,80}\b(?:mẫu|biểu\s+mẫu|tải\s+về|điền\s+mẫu)\b)"
+)
+
+# Các tên đơn/biểu mẫu đứng ngay đầu câu (VD: "Đơn đề nghị miễn, giảm học phí", "Đơn đăng ký học thêm")
+_FORM_TITLE_HEAD_RE = re.compile(
+    r"(?i)^\s*(?:file\s+|tệp\s+|bản\s+)?(?:đơn\s+(?:xin|đề\s+nghị|đăng\s+k[ýí])|"
+    r"tờ\s+khai|phiếu\s+đánh\s+giá|giấy\s+xác\s+nhận|tờ\s+trình\s+đề\s+nghị)\b"
+)
+
+# Dấu hiệu câu đang hỏi QUY ĐỊNH PHÁP LUẬT về thủ tục/hồ sơ chứ không xin biểu mẫu điền sẵn
+_LAW_RULE_QUESTION_RE = re.compile(
+    r"(?i)(?:nộp\s+ở\s+đâu|nộp\s+cho\s+ai|thời\s+hạn\s+giải\s+quyết|bao\s+lâu\s+(?:được|có|giải\s+quyết)|"
+    r"điều\s+kiện\s+(?:gì|nào|để)|thủ\s+tục\s+(?:như\s+thế\s+nào|ra\s+sao|gồm)|"
+    r"hồ\s+sơ\s+(?:gồm|cần|bao\s+gồm)|có\s+phải\s+(?:nộp|làm|đóng)|có\s+được\s+(?:miễn|giảm|hưởng)|"
+    r"mức\s+(?:hỗ\s+trợ|phụ\s+cấp|học\s+phí|phạt)|bị\s+xử\s+phạt|trách\s+nhiệm\s+của|quyền\s+của)"
+)
+
+# Từ khóa chứng tỏ câu thực sự có nhắc tới đơn/mẫu/biểu mẫu (dùng hậu kiểm khi LLM gắn nhãn form_template)
+_FORM_SOFT_SIGNAL_RE = re.compile(
+    r"(?i)(?:\bmẫu\b|\bbiểu\s+mẫu\b|\bđơn\s+(?:xin|đề\s+nghị|đăng\s+k[ýí]|thuyên\s+chuyển|"
+    r"chuyển|miễn|giảm|học\s+lại|nghỉ|bảo\s+lưu|khiếu\s+nại|tố\s+cáo|kiến\s+nghị)\b|"
+    r"\btờ\s+khai\b|\btờ\s+trình\b|\bphiếu\s+(?:đăng\s+k[ýí]|đánh\s+giá|kê\s+khai)\b|"
+    r"\bgiấy\s+(?:xác\s+nhận|đề\s+nghị)\b|\bhọc\s+bạ\b|\bđề\s+án\b|\bdự\s+toán\s+kinh\s+phí\b|"
+    r"\bbản\s+cam\s+kết\b|\bsơ\s+yếu\s+lý\s+lịch\b)"
+)
+
+
+def chuan_hoa_intent_label(raw_intent: Any) -> str | None:
+    """Chuẩn hóa nhãn intent từ LLM/state về 'law' hoặc 'form_template' (trả None nếu không nhận diện)."""
+    if not isinstance(raw_intent, str):
+        return None
+    val = normalize_vn_text(raw_intent, collapse_ws=True).lower()
+    if val in ("form_template", "form", "mau_don", "bieu_mau", "template"):
+        return INTENT_FORM_TEMPLATE
+    if val in ("law", "legal", "luat", "policy"):
+        return INTENT_LAW
+    return None
+
+
+def phan_loai_intent_cau_hoi(text: Any, llm_intent: Any = None) -> str:
+    """Phân loại ý định của 1 câu hỏi con: 'form_template' (tìm mẫu đơn/biểu mẫu) hay 'law' (tra cứu luật).
+
+    Kết hợp chặt chẽ tín hiệu tường minh bằng Python (chống nhầm 'đơn vị', 'đơn phương', 'thủ tục hồ sơ')
+    và nhãn gợi ý từ LLM để đảm bảo cả câu do AI tách lẫn câu người dùng tự sửa ở UI1 đều định tuyến đúng.
+    """
+    clean = normalize_vn_text(text, collapse_ws=True)
+    if not clean:
+        return INTENT_LAW
+
+    # Bước 1: Kiểm tra tín hiệu gọi thẳng mẫu đơn / biểu mẫu (độ chính xác rất cao)
+    if _FORM_EXPLICIT_RE.search(clean):
+        return INTENT_FORM_TEMPLATE
+
+    # Bước 2: Nếu câu bắt đầu trực tiếp bằng tên đơn/tờ khai/giấy xác nhận và KHÔNG phải câu hỏi quy định luật
+    if _FORM_TITLE_HEAD_RE.search(clean) and not _LAW_RULE_QUESTION_RE.search(clean):
+        return INTENT_FORM_TEMPLATE
+
+    # Bước 3: Nếu LLM phân loại là 'form_template', chỉ chấp nhận khi câu có từ khóa mềm liên quan đơn/mẫu
+    # và không phải câu hỏi thuần về quy định/điều kiện/mức hỗ trợ
+    norm_llm = chuan_hoa_intent_label(llm_intent)
+    if norm_llm == INTENT_FORM_TEMPLATE and _FORM_SOFT_SIGNAL_RE.search(clean):
+        if not _LAW_RULE_QUESTION_RE.search(clean):
+            return INTENT_FORM_TEMPLATE
+
+    return INTENT_LAW

@@ -31,6 +31,7 @@ for _duong_dan in (str(_PROJECT_ROOT), str(_INGESTION_DIR)):
         sys.path.insert(0, _duong_dan)
 
 from agent_node.backend_utils import parse_iso_date_strict
+from form_extractor import kiem_tra_hop_dong_form_chunks
 from legal_chunker import (
     PARENT_REQUIRED_KEYS,
     SEMANTIC_REQUIRED_KEYS,
@@ -254,9 +255,13 @@ def build_review_batch(
     store: Any,
     max_ref_hops: int = 3,
     ocr_results: dict[str, dict[str, Any]] | None = None,
+    new_form_chunks: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Kiểm định toàn bộ UpdateAction và đóng gói ReviewBatch (NEW / UPDATE_REPLACE / EXPIRE / OCR_REVIEW / SKIPPED)."""
+    """Kiểm định toàn bộ UpdateAction và đóng gói ReviewBatch (NEW / FORM_TEMPLATE / UPDATE_REPLACE / EXPIRE / OCR_REVIEW / SKIPPED)."""
     cac_loi = kiem_tra_schema_chunk_moi(new_parent_chunks, new_semantic_chunks)
+    ds_form_moi = list(new_form_chunks or [])
+    if ds_form_moi:
+        cac_loi.extend(kiem_tra_hop_dong_form_chunks(ds_form_moi))
     ban_do_ocr = ocr_results or {}  # Toán tử 'or {}' tránh None khi không bật kiểm tra OCR
 
     # Kiểm tra nghiêm ngặt today_iso bằng parse_iso_date_strict (ghi lỗi nếu sai, dùng ngày hiện tại làm mốc an toàn)
@@ -629,6 +634,36 @@ def build_review_batch(
             }
         )
 
+    # Nhóm riêng FORM_TEMPLATE: Biểu mẫu / Mẫu đơn đã trích nguyên vẹn (KHÔNG nạp vào kho luật edu_law_bge_m3)
+    nhom_form: list[dict[str, Any]] = []
+    for form in ds_form_moi:
+        if not isinstance(form, dict):
+            continue
+        fcid = str(form.get("chunk_id") or "").strip()
+        if not fcid or fcid in tap_trung_id:
+            continue
+        ten_don = str(form.get("form_title") or form.get("law_clause_title") or fcid).strip()
+        nhom_form.append(
+            {
+                "review_id": f"rev-form-{len(nhom_form) + 1:02d}",
+                "selected": True,
+                "chunk_kind": "form_template",
+                "is_form_template": True,
+                "new_chunk_id": fcid,
+                "form_code": str(form.get("form_code") or ""),
+                "form_title": ten_don,
+                "law_clause_title": f"[BIỂU MẪU] {ten_don}",
+                "original_law_name": str(form.get("original_law_name") or ""),
+                "issue_date": str(form.get("issue_date") or ""),
+                "form_summary": str(form.get("form_summary") or ""),
+                "extracted_form_path": str(form.get("extracted_form_path") or ""),
+                "semantic_children_count": 0,
+                "est_bge_tokens": uoc_luong_token_bge_m3(str(form.get("text") or "")),
+                "classification_source": "form_template_extractor",
+                "text_preview": _cat_xem_truoc(str(form.get("text") or ""), 300),
+            }
+        )
+
     # Tạo mã batch_id duy nhất theo ngày + slug số hiệu + giờ phút giây + 4 ký tự hex ngẫu nhiên (chống trùng trong cùng ngày)
     ngay_ngan = today_iso_hop_le.replace("-", "")
     gio_ngan = datetime.now(_VN_TZ).strftime("%H%M%S")
@@ -648,6 +683,7 @@ def build_review_batch(
         },
         "summary_counts": {
             "new_count": len(nhom_new),
+            "form_template_count": len(nhom_form),
             "update_replace_count": len(nhom_update_replace),
             "expire_count": len(nhom_expire),
             "ocr_review_count": len(nhom_ocr_review),
@@ -655,6 +691,7 @@ def build_review_batch(
         },
         "groups": {
             "NEW": nhom_new,
+            "FORM_TEMPLATE": nhom_form,
             "UPDATE_REPLACE": nhom_update_replace,
             "EXPIRE": nhom_expire,
             "OCR_REVIEW": nhom_ocr_review,

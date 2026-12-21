@@ -67,7 +67,12 @@ def main() -> None:
 
     parents = doc_jsonl_streaming(out_dir / "parent_chunks.jsonl")
     semantics = doc_jsonl_streaming(out_dir / "semantic_chunks.jsonl")
-    print(f"[OCR-Audit] Bắt đầu quét {len(parents)} Parent Chunk (batch_size={args.batch_size}, workers={args.workers})...")
+    forms_path = out_dir / "form_templates.jsonl"
+    forms = doc_jsonl_streaming(forms_path) if forms_path.exists() else []
+    print(
+        f"[OCR-Audit] Bắt đầu quét {len(parents)} Parent Chunk luật (+ {len(forms)} Biểu mẫu tách riêng) "
+        f"(batch_size={args.batch_size}, workers={args.workers})..."
+    )
 
     t0 = time.perf_counter()
     buoc_in_cuoi = {"val": -1}
@@ -216,24 +221,26 @@ def main() -> None:
     if args.audit_only:
         return
 
-    # Nạp lại (recreate) Qdrant CHỈ gồm các chunk sạch lỗi OCR (tái dùng 100% cache bge-m3)
+    # Nạp lại (recreate) Qdrant CHỈ gồm các chunk luật sạch lỗi OCR + collection biểu mẫu riêng (tái dùng cache bge-m3)
     kq_nap = chay_nhung_va_nap_qdrant(
         thu_muc_goc_du_an=PROJECT_ROOT,
         cau_hinh=cfg,
         parent_chunks=parents_sach,
         semantic_chunks=semantics_sach,
+        form_chunks=forms,
         recreate=True,
     )
     print("[QDRANT_REINGEST_CLEAN]", json.dumps(kq_nap, ensure_ascii=False, indent=2))
 
-    # Ghi log Admin minh bạch kết quả nạp lại sạch OCR
+    # Ghi log Admin minh bạch kết quả nạp lại sạch OCR & tách biểu mẫu
     ghi_su_kien_admin(
         admin_events_path=out_dir / "admin_events.jsonl",
         event_type="INITIAL_INGEST",
-        title="Nạp lại kho sạch sau rà soát OCR DeepSeek",
+        title="Nạp lại kho luật sạch OCR và tách riêng kho Biểu mẫu",
         summary=(
-            f"Đã quét {len(parents)} Parent: nạp {len(parents_sach)} Parent + {len(semantics_sach)} Semantic "
-            f"({kq_nap['collection_points_count']} điểm) vào {kq_nap['collection_name']}. "
+            f"Đã quét {len(parents)} Parent luật: nạp {len(parents_sach)} Parent + {len(semantics_sach)} Semantic "
+            f"({kq_nap['collection_points_count']} điểm) vào {kq_nap['collection_name']}; "
+            f"tách riêng {kq_nap.get('form_collection_points_count', 0)} Biểu mẫu vào {kq_nap.get('form_collection_name', 'edu_form_templates_bge_m3')}. "
             f"Cách ly {len(parents_loi_ocr)} Parent + {len(semantics_loi_ocr)} Semantic lỗi OCR vào Hàng chờ duyệt."
         ),
         batch_id=batch_id,
@@ -242,10 +249,12 @@ def main() -> None:
             "total_scanned_parents": len(parents),
             "inserted_parents": len(parents_sach),
             "inserted_semantics": len(semantics_sach),
+            "inserted_forms": kq_nap.get("upserted_form_points", 0),
             "quarantined_ocr_parents": len(parents_loi_ocr),
             "quarantined_ocr_semantics": len(semantics_loi_ocr),
             "cleared_dangling_links": so_link_go,
             "qdrant_points_count": kq_nap["collection_points_count"],
+            "form_collection_points_count": kq_nap.get("form_collection_points_count", 0),
         },
     )
 

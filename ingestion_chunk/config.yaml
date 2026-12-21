@@ -12,6 +12,8 @@ paths:
   public_manifest_file: ingestion_chunk/output/public_manifest.json
   parents_jsonl_file: ingestion_chunk/output/parent_chunks.jsonl
   semantics_jsonl_file: ingestion_chunk/output/semantic_chunks.jsonl
+  forms_jsonl_file: ingestion_chunk/output/form_templates.jsonl
+  extracted_forms_dir: ingestion_chunk/output/extracted_forms
   sentence_cache_file: ingestion_chunk/output/sentence_emb_cache.jsonl
   embedding_cache_file: ingestion_chunk/output/embedding_cache.jsonl
   audit_report_file: ingestion_chunk/output/chunk_audit_report.json
@@ -63,6 +65,7 @@ qdrant:
   url_env: QDRANT_URL
   default_url: http://127.0.0.1:6333
   collection_name: edu_law_bge_m3
+  form_collection_name: edu_form_templates_bge_m3
   dense_vector_name: dense
   sparse_vector_name: bm25
   upsert_batch_size: 64

@@ -31,6 +31,7 @@ from backend_utils import (
     is_timeout_error,
     is_transient_network_error,
     normalize_vn_text,
+    phan_loai_intent_cau_hoi,
     validate_safe_url,
 )
 
@@ -368,11 +369,13 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     sub_queries: list[str] = []
     seen_keys: set[str] = set()
     valid_raw_count = 0
-    # Duyệt từng phần tử AI sinh ra, kiểm tra đúng kiểu str, lọc rác dấu câu và khử trùng lặp
+    # Duyệt từng phần tử AI sinh ra, kiểm tra đúng kiểu str, lọc rác dấu câu, khử trùng lặp và gắn intent chuẩn
     for entry in raw_items:
+        raw_intent = None
         # Chỉ chấp nhận chuỗi thuần hoặc dict có khóa "text" kiểu str (không ép int/bool/list sang str)
         if isinstance(entry, dict):
             raw_text = entry.get("text")
+            raw_intent = entry.get("intent")
         elif isinstance(entry, str):
             raw_text = entry
         else:
@@ -398,7 +401,15 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
         if len(query_items) < max_items:
             # Cú pháp [:max_item_chars] cắt từ ký tự đầu (0) đến trước vị trí max_item_chars
             text_cat = text[:max_item_chars].strip()
-            query_items.append({"id": f"q{len(query_items) + 1}", "text": text_cat, "origin": "ai"})
+            item_intent = phan_loai_intent_cau_hoi(text_cat, llm_intent=raw_intent)
+            query_items.append(
+                {
+                    "id": f"q{len(query_items) + 1}",
+                    "text": text_cat,
+                    "origin": "ai",
+                    "intent": item_intent,
+                }
+            )
             sub_queries.append(text_cat)
 
     # Nếu không thu được câu hỏi pháp luật hợp lệ nào thì trả no_legal_query thay vì lỗi kỹ thuật
@@ -481,8 +492,9 @@ def ap_dung_chinh_sua_nguoi_dung(
     if not isinstance(ai_items, list):
         raise ValueError("Danh sách ai_items phải là kiểu list.")
 
-    # Tạo dict tra cứu nhanh id -> text gốc của AI để đánh dấu dòng user giữ nguyên, sửa hay tự thêm
+    # Tạo dict tra cứu nhanh id -> text và id -> intent gốc của AI để đánh dấu dòng giữ nguyên, sửa hay tự thêm
     ai_map: dict[str, str] = {}
+    ai_intent_map: dict[str, str] = {}
     # Duyệt kiểm tra từng phần tử gốc từ AI
     for item in ai_items:
         # Chặn phần tử không phải dict trong ai_items
@@ -495,7 +507,10 @@ def ap_dung_chinh_sua_nguoi_dung(
             raise ValueError("Mỗi phần tử trong ai_items phải có khóa 'id' kiểu chuỗi hợp lệ.")
         if not isinstance(ai_text_raw, str):
             raise ValueError("Mỗi phần tử trong ai_items phải có khóa 'text' kiểu chuỗi hợp lệ.")
-        ai_map[ai_id_raw.strip()] = normalize_vn_text(ai_text_raw).strip()
+        clean_id = ai_id_raw.strip()
+        clean_text = normalize_vn_text(ai_text_raw).strip()
+        ai_map[clean_id] = clean_text
+        ai_intent_map[clean_id] = phan_loai_intent_cau_hoi(clean_text, llm_intent=item.get("intent"))
 
     # Phân biệt rõ items=None (kế thừa ai_items) với items=[] (người dùng chủ động xóa sạch list)
     payload_items = user_payload.get("items")
@@ -557,7 +572,10 @@ def ap_dung_chinh_sua_nguoi_dung(
             )
         # Cú pháp [:max_item_chars] cắt an toàn theo giới hạn câu AI tối đa
         text = raw_text[:max_item_chars]
-        updated_items.append({"id": item_id, "text": text, "origin": origin})
+        # Giữ intent gốc của AI nếu user không sửa chữ; ngược lại tự phân loại lại theo nội dung mới nhất
+        hint_intent = ai_intent_map.get(item_id) if origin == "ai" else entry.get("intent")
+        item_intent = phan_loai_intent_cau_hoi(text, llm_intent=hint_intent)
+        updated_items.append({"id": item_id, "text": text, "origin": origin, "intent": item_intent})
         sub_queries.append(text)
 
     raw_note = user_payload.get("user_note")

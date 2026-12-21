@@ -39,6 +39,8 @@ if _AGENT_NODE_DIR not in sys.path:
     sys.path.insert(0, _AGENT_NODE_DIR)
 
 from backend_utils import (
+    INTENT_FORM_TEMPLATE,
+    INTENT_LAW,
     LEGAL_DOC_CODE_RE,
     SECRET_PATTERN,
     coerce_str_list,
@@ -121,15 +123,15 @@ def load_config() -> dict[str, Any]:
 
 
 def load_prompts() -> dict[str, str]:
-    """Đọc và tách 3 system prompt (MAIN, VERIFIER, SUMMARIZE) từ 6_nodeMainAnswer.prompt.md."""
+    """Đọc và tách các system prompt (MAIN, VERIFIER, SUMMARIZE, FORM_SELECT) từ 6_nodeMainAnswer.prompt.md."""
     prompt_path = NODE_DIR / f"{NODE_STEM}.prompt.md"
     if not prompt_path.exists():
         raise FileNotFoundError(f"Thiếu file {prompt_path.name} trong thư mục node.")
 
     raw_text = prompt_path.read_text(encoding="utf-8")
     sections: dict[str, str] = {}
-    # Tách theo thẻ đánh dấu <!-- SECTION:TEN --> giữ nguyên nội dung từng prompt
-    parts = re.split(r"<!--\s*SECTION:([A-Z]+)\s*-->", raw_text)
+    # Tách theo thẻ đánh dấu <!-- SECTION:TEN --> (hỗ trợ cả chữ in hoa có gạch dưới như FORM_SELECT)
+    parts = re.split(r"<!--\s*SECTION:([A-Z_]+)\s*-->", raw_text)
     for idx in range(1, len(parts) - 1, 2):
         ten = parts[idx].strip().upper()
         noi_dung = parts[idx + 1].strip()
@@ -872,6 +874,13 @@ def _tao_answer_khong_goi_llm(
         chunk_count = len(raw_chunks) if isinstance(raw_chunks, list) else 0  # Đếm số chunk gốc nếu là list
     else:
         chunk_count = input_chunk_count
+    # Bảo toàn intent/route cho cả nhánh luật lẫn nhánh mẫu đơn (kể cả khi low_relevance/skipped/error)
+    is_form = (
+        str(safe_task.get("intent") or "").strip().lower() == INTENT_FORM_TEMPLATE
+        or str(safe_task.get("route") or "").strip().lower() == "form_template"
+    )
+    intent_val = INTENT_FORM_TEMPLATE if is_form else INTENT_LAW
+    route_val = "form_template" if is_form else "law_hybrid"
     # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
@@ -879,6 +888,8 @@ def _tao_answer_khong_goi_llm(
         "order": parse_int_safe(safe_task.get("order"), 1),
         "q_main": str(safe_task.get("q_main") or ""),
         "q_policy": str(safe_task.get("q_policy") or ""),
+        "intent": intent_val,
+        "route": route_val,
         "status": status,
         "answer_status": answer_status,
         "answer_text": answer_text,
@@ -912,13 +923,280 @@ def _tao_answer_khong_goi_llm(
     }
 
 
+def _tao_citation_bieu_mau(task_id: str, thu_tu: int, cand: dict[str, Any]) -> dict[str, Any]:
+    """Đóng gói 1 citation Biểu mẫu chứa NGUYÊN VẸN toàn văn mẫu đơn để ReferenceDrawer hiển thị trọn vẹn."""
+    payload = cand.get("payload") or {}
+    cid = str(cand.get("chunk_id") or payload.get("chunk_id") or "")
+    form_title = _chuan_hoa_khoang_trang(
+        str(payload.get("form_title") or payload.get("law_clause_title") or cid)
+    )
+    orig_law_name = str(payload.get("original_law_name") or "").strip()
+    doc_code = _trich_doc_code(orig_law_name)
+    full_form_text = str(payload.get("text") or "")
+    char_start = parse_int_safe(payload.get("char_start"), 0)
+
+    # Nhãn pill ngắn gọn: ưu tiên tên biểu mẫu cắt gọn <= 54 ký tự theo ranh giới từ
+    nhan_ngan = trim_at_word_boundary(form_title, 54)
+    if doc_code and doc_code.lower() not in nhan_ngan.lower():
+        short_label = f"{nhan_ngan} · {doc_code}"
+    else:
+        short_label = nhan_ngan
+
+    return {
+        "citation_id": f"{task_id}-f{thu_tu}",
+        "chunk_id": cid,
+        "short_label": short_label,
+        "law_name": orig_law_name or form_title,
+        "doc_code": doc_code,
+        "article": form_title,
+        "clause": "",
+        "point": "",
+        "original_law_name": orig_law_name or form_title,
+        "law_clause_title": form_title,
+        "status": str(payload.get("status") or "active"),
+        "issue_date": str(payload.get("issue_date") or ""),
+        "public_source_path": str(payload.get("public_source_path") or ""),
+        "source_url": str(payload.get("source_url") or ""),
+        "char_start": char_start,
+        "char_end": char_start + len(full_form_text),
+        "replaced_from_chunk_id": None,
+        "source_stage": "form_template",
+        # Để quote_snippet rỗng & quote_verified=False để ReferenceDrawer hiển thị NGUYÊN VẸN toàn bộ mẫu đơn
+        "quote_snippet": "",
+        "quote_verified": False,
+        "quote_char_start": -1,
+        "quote_char_end": -1,
+        "parent_text": full_form_text,
+        "is_form_template": True,
+        "form_code": str(payload.get("form_code") or ""),
+        "extracted_form_path": str(payload.get("extracted_form_path") or ""),
+    }
+
+
+def _dung_khung_form_candidates(form_chunks: list[dict[str, Any]], max_preview_chars: int = 700) -> str:
+    """Đóng gói tối đa 5 ứng viên biểu mẫu từ `edu_form_templates_bge_m3` thành XML an toàn gửi DeepSeek đối chiếu."""
+    dong: list[str] = ["<form_candidates>"]
+    for idx, muc in enumerate(form_chunks, start=1):
+        payload = muc.get("payload") or {}
+        cid = escape_xml_attr(muc.get("chunk_id") or "")
+        code = escape_xml_attr(payload.get("form_code") or "")
+        title = escape_xml_attr(payload.get("form_title") or payload.get("law_clause_title") or "")
+        law = escape_xml_attr(payload.get("original_law_name") or "")
+        summary = escape_xml_attr(payload.get("form_summary") or "")
+        cos_sc = float(muc.get("cosine_score_q_main") or 0.0)
+        # Cú pháp [:max_preview_chars] chỉ lấy đoạn mở đầu biểu mẫu để đối chiếu nhanh, không tốn token thừa
+        preview = escape_xml_tags(str(payload.get("text") or "")[:max_preview_chars])
+        dong.append(
+            f'<form_candidate index="{idx}" chunk_id="{cid}" form_code="{code}" '
+            f'form_title="{title}" source_doc="{law}" cosine="{cos_sc:.3f}" summary="{summary}">'
+        )
+        dong.append(preview)
+        dong.append("</form_candidate>")
+    dong.append("</form_candidates>")
+    return "\n".join(dong)
+
+
+def _tra_loi_task_mau_don(
+    task_res: dict[str, Any],
+    cfg: dict[str, Any],
+    prompts: dict[str, str],
+    llm_runner: Callable[..., Any] | None,
+    start: float,
+) -> dict[str, Any]:
+    """Xử lý riêng 1 task có intent == 'form_template': trích nguyên mẫu đơn vào reference hoặc báo chưa tìm được."""
+    task_id = str(task_res.get("task_id") or "t1")
+    order = parse_int_safe(task_res.get("order"), 1)
+    q_main = str(task_res.get("q_main") or "").strip()
+    q_policy = str(task_res.get("q_policy") or "")
+    t_status = str(task_res.get("status") or "ok")
+    t_meta = task_res.get("meta") if isinstance(task_res.get("meta"), dict) else {}
+    low_rel = bool(t_meta.get("low_relevance", False))
+    raw_chunks = task_res.get("parent_chunks") or []
+    # Cú pháp [:5] lấy tối đa 5 ứng viên biểu mẫu từ Node 3f
+    form_candidates = list(raw_chunks)[:5] if isinstance(raw_chunks, list) else []
+
+    thong_bao_khong_thay = (
+        "Hiện tại hệ thống chưa tìm được mẫu đơn này trong kho dữ liệu. "
+        "Bạn có thể mô tả rõ hơn tên biểu mẫu hoặc chọn Tra cứu sâu Internet."
+    )
+
+    # Nhánh 1: Bỏ qua nếu task bị chặn từ Node 2/3f hoặc rỗng
+    if t_status == "skipped" or not q_main:
+        return _tao_answer_khong_goi_llm(
+            task_res, "skipped", "skipped", "", False, low_rel, "skipped", start,
+            input_chunk_count=len(form_candidates),
+        )
+
+    # Nhánh 2: Lỗi kết nối khi truy xuất kho biểu mẫu
+    if t_status == "error":
+        return _tao_answer_khong_goi_llm(
+            task_res, "error", "error",
+            "Không truy xuất được kho biểu mẫu cho yêu cầu này, vui lòng thử lại hoặc chọn Tra cứu sâu Internet.",
+            True, low_rel, "skipped_error", start,
+            error_msg=str(t_meta.get("error") or "Lỗi truy xuất kho biểu mẫu từ Node 3f."),
+            input_chunk_count=len(form_candidates),
+        )
+
+    # Nhánh 3: Không có ứng viên biểu mẫu nào đạt ngưỡng tối thiểu -> báo thẳng chưa tìm được (0 token LLM)
+    if low_rel or not form_candidates:
+        return _tao_answer_khong_goi_llm(
+            task_res, "ok", "insufficient",
+            thong_bao_khong_thay,
+            True, True, "form_not_found", start,
+            error_msg="Chưa tìm thấy biểu mẫu phù hợp trong kho biểu mẫu hiện có.",
+            input_chunk_count=len(form_candidates),
+        )
+
+    # Nhánh 4: Gọi DeepSeek đối chiếu nghiêm ngặt chọn ĐÚNG mẫu đơn (chống chọn nhầm mẫu gần giống)
+    form_xml = _dung_khung_form_candidates(form_candidates)
+    sys_prompt = prompts.get("FORM_SELECT") or (
+        "Đối chiếu yêu cầu tìm mẫu đơn trong <user_form_request> với <form_candidates>. "
+        'Chỉ trả JSON: {"matched": bool, "matched_chunk_ids": [...], "answer_text": "...", "missing_info_note": ""}.'
+    )
+    human_msg = f"<user_form_request>\n{_thoat_the_xml_gia(q_main)}\n</user_form_request>\n\n{form_xml}"
+    parsed, provider, model_name, used_fb = _goi_model_json(
+        stage_name="form_select",
+        model_cfg=cfg["model"],
+        fallback_cfg=cfg.get("fallback_model") or {},
+        messages=[("system", sys_prompt), ("human", human_msg)],
+        llm_runner=llm_runner,
+    )
+
+    allowed_map = {str(c["chunk_id"]): c for c in form_candidates if isinstance(c, dict) and c.get("chunk_id")}
+    matched_flag = bool(parsed.get("matched", False))
+    raw_matched_ids = coerce_str_list(parsed.get("matched_chunk_ids"))
+    # Khóa chặt chunk_id hợp lệ nằm trong tập ứng viên từ edu_form_templates_bge_m3 (tối đa 3 mẫu)
+    valid_cands: list[dict[str, Any]] = []
+    dropped_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for cid in raw_matched_ids:
+        if cid in allowed_map and cid not in seen_ids:
+            seen_ids.add(cid)
+            valid_cands.append(allowed_map[cid])
+            if len(valid_cands) >= 3:
+                break
+        elif cid not in allowed_map:
+            dropped_ids.append(cid)
+
+    elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
+
+    # Nếu AI đối chiếu kết luận KHÔNG có mẫu đơn khớp đúng yêu cầu -> báo rõ chưa tìm được mẫu đơn này!
+    if not matched_flag or not valid_cands:
+        ly_do_thieu = str(parsed.get("missing_info_note") or "").strip()
+        return {
+            "task_id": task_id,
+            "order": order,
+            "q_main": q_main,
+            "q_policy": q_policy,
+            "intent": INTENT_FORM_TEMPLATE,
+            "route": "form_template",
+            "status": "ok",
+            "answer_status": "insufficient",
+            "answer_text": thong_bao_khong_thay,
+            "needs_web_search": True,
+            "missing_info_note": ly_do_thieu or "Hiện tại chưa tìm được mẫu đơn khớp chính xác trong kho biểu mẫu.",
+            "citations": [],
+            "verification": {
+                "status": "form_not_found",
+                "rewrite_attempts": 0,
+                "initial_verdict": "form_not_found",
+                "removed_claims": [],
+                "issues": [],
+                "provider": provider,
+                "model": model_name,
+                "fallback": used_fb,
+                "elapsed_ms": elapsed_ms,
+                "error": "",
+            },
+            "meta": {
+                "provider": provider,
+                "model": model_name,
+                "fallback": used_fb,
+                "low_relevance": True,
+                "input_chunk_count": len(form_candidates),
+                "valid_citation_count": 0,
+                "dropped_hallucinated_citations": dropped_ids,
+                "unverified_quote_count": 0,
+                "elapsed_ms": elapsed_ms,
+                "error": "",
+            },
+        }
+
+    # Đóng gói citation chứa NGUYÊN VẸN toàn bộ mẫu đơn đã trích xuất cho từng mẫu khớp
+    citations = [_tao_citation_bieu_mau(task_id, idx, cand) for idx, cand in enumerate(valid_cands, start=1)]
+
+    # Bảo đảm answer_text luôn nêu đích danh tên mẫu đơn & số hiệu để InlineCitation gắn pill bấm mở nguyên đơn
+    ans_llm = str(parsed.get("answer_text") or "").strip()
+    cac_ten_mau = [
+        f"**{c['article']}**" + (f" ({c['doc_code']})" if c.get("doc_code") else "")
+        for c in citations
+    ]
+    can_dinh_dang_lai = not ans_llm or not any(
+        c["article"].lower() in ans_llm.lower() or (c["doc_code"] and c["doc_code"].lower() in ans_llm.lower())
+        for c in citations
+    )
+    if can_dinh_dang_lai:
+        if len(cac_ten_mau) == 1:
+            final_answer = (
+                f"Đã tìm thấy mẫu đơn phù hợp trong kho biểu mẫu: {cac_ten_mau[0]}. "
+                "Bạn bấm vào thẻ trích dẫn đi kèm để xem toàn văn mẫu đơn và sao chép sử dụng."
+            )
+        else:
+            ds_noi = "; ".join(cac_ten_mau)
+            final_answer = (
+                f"Đã tìm thấy {len(cac_ten_mau)} biểu mẫu phù hợp: {ds_noi}. "
+                "Bạn bấm vào từng thẻ trích dẫn đi kèm để xem toàn văn mẫu đơn và sao chép sử dụng."
+            )
+    else:
+        final_answer = ans_llm
+
+    return {
+        "task_id": task_id,
+        "order": order,
+        "q_main": q_main,
+        "q_policy": q_policy,
+        "intent": INTENT_FORM_TEMPLATE,
+        "route": "form_template",
+        "status": "ok",
+        "answer_status": "sufficient",
+        "answer_text": final_answer,
+        "needs_web_search": False,
+        "missing_info_note": str(parsed.get("missing_info_note") or "").strip(),
+        "citations": citations,
+        "verification": {
+            "status": "pass_form_template",
+            "rewrite_attempts": 0,
+            "initial_verdict": "pass_form_template",
+            "removed_claims": [],
+            "issues": [],
+            "provider": provider,
+            "model": model_name,
+            "fallback": used_fb,
+            "elapsed_ms": elapsed_ms,
+            "error": "",
+        },
+        "meta": {
+            "provider": provider,
+            "model": model_name,
+            "fallback": used_fb,
+            "low_relevance": False,
+            "input_chunk_count": len(form_candidates),
+            "valid_citation_count": len(citations),
+            "dropped_hallucinated_citations": dropped_ids,
+            "unverified_quote_count": 0,
+            "elapsed_ms": elapsed_ms,
+            "error": "",
+        },
+    }
+
+
 def tra_loi_va_kiem_duyet_mot_task(
     task_res: dict[str, Any],
     cfg: dict[str, Any] | None = None,
     prompts: dict[str, str] | None = None,
     llm_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Chạy độc lập Main LLM (6b) -> Hậu kiểm Python -> Kiểm duyệt (6b2) (+ viết lại tối đa 1 lần) cho 1 Qi."""
+    """Chạy độc lập nhánh Biểu mẫu (nếu intent=='form_template') hoặc Main LLM + Kiểm duyệt 6b2 (luật) cho 1 Qi."""
     start = time.perf_counter()
     try:
         if cfg is None:
@@ -929,6 +1207,13 @@ def tra_loi_va_kiem_duyet_mot_task(
         # Kiểm tra task_res đúng kiểu dict trước khi đọc trường để cô lập hoàn toàn lỗi dữ liệu xấu
         if not isinstance(task_res, dict):
             raise TypeError(f"task_res phải là dict, nhận được {type(task_res).__name__}.")
+
+        # Nhánh riêng Biểu mẫu / Mẫu đơn: trích nguyên văn mẫu đơn vào reference hoặc báo chưa tìm được mẫu đơn này
+        if (
+            str(task_res.get("intent") or "").strip().lower() == INTENT_FORM_TEMPLATE
+            or str(task_res.get("route") or "").strip().lower() == "form_template"
+        ):
+            return _tra_loi_task_mau_don(task_res, cfg=cfg, prompts=prompts, llm_runner=llm_runner, start=start)
 
         limits = cfg.get("limits") or {}
         task_id = str(task_res.get("task_id") or "t1")
@@ -1117,6 +1402,8 @@ def tra_loi_va_kiem_duyet_mot_task(
             "order": order,
             "q_main": q_main,
             "q_policy": q_policy,
+            "intent": INTENT_LAW,
+            "route": "law_hybrid",
             "status": "ok",
             "answer_status": final_status,
             "answer_text": final_text,

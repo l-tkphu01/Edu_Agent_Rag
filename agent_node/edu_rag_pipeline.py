@@ -25,7 +25,7 @@ AGENT_NODE_DIR = Path(__file__).resolve().parent
 if str(AGENT_NODE_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_NODE_DIR))
 
-from backend_utils import normalize_vn_text, trim_at_word_boundary
+from backend_utils import INTENT_FORM_TEMPLATE, normalize_vn_text, trim_at_word_boundary
 
 # Bộ nhớ đệm singleton cho các module node (giúp dùng chung _EMBEDDING_BUFFER và tránh nạp lại mỗi request)
 _MODULE_CACHE: dict[str, Any] = {}
@@ -54,9 +54,10 @@ class EduRagState(TypedDict, total=False):
     task_packages: list[dict[str, Any]]
     node2_meta: dict[str, Any]
 
-    # Dữ liệu Node 3
+    # Dữ liệu Node 3 (truy xuất luật) & Node 3f (truy xuất mẫu đơn riêng)
     task_retrieval_results: list[dict[str, Any]]
     node3_meta: dict[str, Any]
+    node3f_meta: dict[str, Any]
 
     # Dữ liệu Node 6
     answer_items: list[dict[str, Any]]
@@ -120,11 +121,12 @@ def load_node_module(node_folder: str):
 
 
 def load_pipeline_modules() -> dict[str, Any]:
-    """Nạp đồng bộ cả 6 module node thật của toàn bộ pipeline (dùng chung cache & _EMBEDDING_BUFFER)."""
+    """Nạp đồng bộ toàn bộ 7 module node thật của pipeline (dùng chung cache & _EMBEDDING_BUFFER)."""
     return {
         "node1": _nap_module_node("1_nodeQueryRewrite"),
         "node2": _nap_module_node("2_nodeTaskOrchestrator"),
         "node3": _nap_module_node("3_nodeHybridRetrieve"),
+        "node3f": _nap_module_node("3f_nodeFormRetrieve"),
         "node6": _nap_module_node("6_nodeMainAnswer"),
         "node10c": _nap_module_node("10c_nodeDoneTaskList"),
         "node10a": _nap_module_node("10a_nodeChatHistory"),
@@ -147,19 +149,39 @@ def _dinh_tuyen_sau_node1(state: EduRagState) -> str:
 
 
 def _dinh_tuyen_sau_node2(state: EduRagState) -> str:
-    """Rẽ nhánh sau Node 2: dừng sớm nếu hủy truy vấn, đầu vào rỗng hoặc không có task_packages."""
+    """Router sau Node 2: dừng khi hủy/rỗng; rẽ thẳng nhánh mẫu đơn nếu 100% form_template; ngược lại qua Node 3."""
     # Toán tử 'or ""' tránh lỗi khi review_action chưa được set (None)
     if str(state.get("review_action") or "").strip().lower() == "cancel":
         return "dung_luong"
     # Toán tử 'or {}' tránh lỗi khi node2_meta chưa có trong state
     meta2 = state.get("node2_meta") or {}
-    # Dừng sớm nếu Node 2 đã hủy hoặc báo không có câu hỏi hợp lệ để không chạy thừa Node 3/6/10c
+    # Dừng sớm nếu Node 2 đã hủy hoặc báo không có câu hỏi hợp lệ để không chạy thừa Node 3/3f/6/10c
     if str(meta2.get("status") or "").strip().lower() in ("cancelled", "empty_input"):
         return "dung_luong"
+    packages = state.get("task_packages") or []
     # Nếu không tạo được task_packages hợp lệ thì kết thúc sớm
-    if not (state.get("task_packages") or []):
+    if not packages:
         return "dung_luong"
+    # Kiểm tra xem có bất kỳ câu hỏi tra cứu luật nào không; nếu 100% là mẫu đơn -> đi thẳng 3f_nodeFormRetrieve
+    co_task_luat = any(
+        isinstance(pkg, dict) and pkg.get("intent") != INTENT_FORM_TEMPLATE
+        for pkg in packages
+    )
+    if not co_task_luat:
+        return "nhanh_mau_don"
     return "tiep_tuc_node3"
+
+
+def _dinh_tuyen_sau_node3(state: EduRagState) -> str:
+    """Router sau Node 3: nếu danh sách hỗn hợp còn task mẫu đơn -> sang 3f_nodeFormRetrieve; ngược lại sang Node 6."""
+    packages = state.get("task_packages") or []
+    co_task_mau_don = any(
+        isinstance(pkg, dict) and pkg.get("intent") == INTENT_FORM_TEMPLATE
+        for pkg in packages
+    )
+    if co_task_mau_don:
+        return "nhanh_mau_don"
+    return "tiep_tuc_node6"
 
 
 def _dinh_tuyen_sau_checklist(state: EduRagState) -> str:
@@ -250,10 +272,12 @@ def build_edu_rag_graph(
     node2_llm_runner: Callable[..., Any] | None = None,
     node3_qdrant_client: Any = None,
     node3_embed_fn: Callable[..., Any] | None = None,
+    node3f_qdrant_client: Any = None,
+    node3f_embed_fn: Callable[..., Any] | None = None,
     node6_llm_runner: Callable[..., Any] | None = None,
     node10a_llm_runner: Callable[..., Any] | None = None,
 ):
-    """Dựng và compile StateGraph toàn luồng 1 -> 2 -> 3 -> 6 -> 10c -> 10a kèm MemorySaver."""
+    """Dựng và compile StateGraph toàn luồng 1 -> 2 -> Router(3 luật / 3f mẫu đơn) -> 6 -> 10c -> 10a kèm MemorySaver."""
     from langgraph.checkpoint.memory import MemorySaver
     from langgraph.graph import END, START, StateGraph
 
@@ -280,19 +304,37 @@ def build_edu_rag_graph(
         return mods["node1"].run_node(dict(state), llm_runner=node1_llm_runner)
 
     def _node2_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 2: Chuẩn hóa Task List và viết lại 1 câu q_policy cho từng Qi."""
-        return mods["node2"].run_node(dict(state), llm_runner=node2_llm_runner)
+        """Bước 2: Chuẩn hóa Task List, phân loại intent (law / form_template) và viết lại q_policy cho task luật."""
+        kq2 = mods["node2"].run_node(dict(state), llm_runner=node2_llm_runner)
+        # Reset kết quả truy xuất lượt trước ngay tại Node 2 chống rò rỉ dữ liệu cũ khi chạy nhánh thuần mẫu đơn
+        return {**kq2, "task_retrieval_results": [], "node3_meta": {}, "node3f_meta": {}}
 
     def _node3_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 3: Truy xuất lai Qdrant RRF (5 Parent) + Cosine BGE-M3 (+2 Parent) độc lập từng Qi."""
+        """Bước 3 (Nhánh Luật): Chỉ truy xuất kho luật `edu_law_bge_m3` cho các task có intent != 'form_template'."""
+        # List comprehension lọc đúng các câu hỏi quy phạm pháp luật
+        law_tasks = [
+            pkg
+            for pkg in (state.get("task_packages") or [])
+            if isinstance(pkg, dict) and pkg.get("intent") != INTENT_FORM_TEMPLATE
+        ]
         return mods["node3"].run_node(
-            dict(state),
+            {"task_packages": law_tasks},
             qdrant_client=node3_qdrant_client,
             embed_fn=node3_embed_fn,
         )
 
+    def _node3f_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 3f (Nhánh Biểu mẫu): Chỉ truy xuất kho mẫu đơn riêng `edu_form_templates_bge_m3` cho task mẫu đơn."""
+        form_client = node3f_qdrant_client if node3f_qdrant_client is not None else node3_qdrant_client
+        form_embed = node3f_embed_fn if node3f_embed_fn is not None else node3_embed_fn
+        return mods["node3f"].run_node(
+            dict(state),
+            qdrant_client=form_client,
+            embed_fn=form_embed,
+        )
+
     def _node6_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 6: Main LLM + Kiểm duyệt 6b2 (rewrite tối đa 1 lần) + tổng hợp lượt hiện tại."""
+        """Bước 6: Main LLM + Kiểm duyệt 6b2 cho luật và Trích xuất nguyên mẫu đơn cho form_template."""
         return mods["node6"].run_node(dict(state), llm_runner=node6_llm_runner)
 
     def _node10c_step(state: EduRagState) -> dict[str, Any]:
@@ -307,6 +349,7 @@ def build_edu_rag_graph(
     workflow.add_node("1_nodeQueryRewrite", _node1_step)
     workflow.add_node("2_nodeTaskOrchestrator", _node2_step)
     workflow.add_node("3_nodeHybridRetrieve", _node3_step)
+    workflow.add_node("3f_nodeFormRetrieve", _node3f_step)
     workflow.add_node("6_nodeMainAnswer", _node6_step)
     workflow.add_node("10c_nodeDoneTaskList", _node10c_step)
     workflow.add_node("10a_nodeChatHistory", _node10a_step)
@@ -325,10 +368,19 @@ def build_edu_rag_graph(
         _dinh_tuyen_sau_node2,
         {
             "dung_luong": END,
+            "nhanh_mau_don": "3f_nodeFormRetrieve",
             "tiep_tuc_node3": "3_nodeHybridRetrieve",
         },
     )
-    workflow.add_edge("3_nodeHybridRetrieve", "6_nodeMainAnswer")
+    workflow.add_conditional_edges(
+        "3_nodeHybridRetrieve",
+        _dinh_tuyen_sau_node3,
+        {
+            "nhanh_mau_don": "3f_nodeFormRetrieve",
+            "tiep_tuc_node6": "6_nodeMainAnswer",
+        },
+    )
+    workflow.add_edge("3f_nodeFormRetrieve", "6_nodeMainAnswer")
     workflow.add_edge("6_nodeMainAnswer", "10c_nodeDoneTaskList")
     workflow.add_conditional_edges(
         "10c_nodeDoneTaskList",
@@ -353,10 +405,12 @@ def build_downstream_graph(
     node2_llm_runner: Callable[..., Any] | None = None,
     node3_qdrant_client: Any = None,
     node3_embed_fn: Callable[..., Any] | None = None,
+    node3f_qdrant_client: Any = None,
+    node3f_embed_fn: Callable[..., Any] | None = None,
     node6_llm_runner: Callable[..., Any] | None = None,
     node10a_llm_runner: Callable[..., Any] | None = None,
 ):
-    """Dựng StateGraph phần sau cổng duyệt UI1: 2 -> (dừng nếu hủy/rỗng) -> 3 -> 6 -> 10c -> (nếu xong hết) -> 10a.
+    """Dựng StateGraph phần sau cổng duyệt UI1: 2 -> Router(3 luật / 3f mẫu đơn) -> 6 -> 10c -> 10a.
 
     Khi truyền `checkpointer` (VD: PostgresSaver của Supabase), graph chỉ cần compile 1 lần
     và dùng chung cho mọi phiên; từng phiên chỉ khác nhau ở `config={"configurable": {"thread_id": ...}}`.
@@ -366,19 +420,35 @@ def build_downstream_graph(
     mods = load_pipeline_modules()
 
     def _node2_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 2: Chuẩn hóa Task List đã duyệt từ UI1 và viết lại q_policy cho từng Qi."""
-        return mods["node2"].run_node(dict(state), llm_runner=node2_llm_runner)
+        """Bước 2: Chuẩn hóa Task List đã duyệt từ UI1, phân loại intent và viết lại q_policy cho task luật."""
+        kq2 = mods["node2"].run_node(dict(state), llm_runner=node2_llm_runner)
+        return {**kq2, "task_retrieval_results": [], "node3_meta": {}, "node3f_meta": {}}
 
     def _node3_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 3: Truy xuất lai Qdrant RRF (5 Parent) + Cosine BGE-M3 (+2 Parent) độc lập từng Qi."""
+        """Bước 3 (Nhánh Luật): Chỉ truy xuất kho luật `edu_law_bge_m3` cho các task quy phạm pháp luật."""
+        law_tasks = [
+            pkg
+            for pkg in (state.get("task_packages") or [])
+            if isinstance(pkg, dict) and pkg.get("intent") != INTENT_FORM_TEMPLATE
+        ]
         return mods["node3"].run_node(
-            dict(state),
+            {"task_packages": law_tasks},
             qdrant_client=node3_qdrant_client,
             embed_fn=node3_embed_fn,
         )
 
+    def _node3f_step(state: EduRagState) -> dict[str, Any]:
+        """Bước 3f (Nhánh Biểu mẫu): Chỉ truy xuất kho mẫu đơn riêng `edu_form_templates_bge_m3`."""
+        form_client = node3f_qdrant_client if node3f_qdrant_client is not None else node3_qdrant_client
+        form_embed = node3f_embed_fn if node3f_embed_fn is not None else node3_embed_fn
+        return mods["node3f"].run_node(
+            dict(state),
+            qdrant_client=form_client,
+            embed_fn=form_embed,
+        )
+
     def _node6_step(state: EduRagState) -> dict[str, Any]:
-        """Bước 6: Main LLM + Kiểm duyệt trích dẫn 6b2 (rewrite tối đa 1 lần) + tổng hợp lượt."""
+        """Bước 6: Main LLM + Kiểm duyệt trích dẫn 6b2 (luật) và Trích xuất đúng mẫu đơn (form_template)."""
         return mods["node6"].run_node(dict(state), llm_runner=node6_llm_runner)
 
     def _node10c_step(state: EduRagState) -> dict[str, Any]:
@@ -392,21 +462,31 @@ def build_downstream_graph(
     workflow = StateGraph(EduRagState)
     workflow.add_node("2_nodeTaskOrchestrator", _node2_step)
     workflow.add_node("3_nodeHybridRetrieve", _node3_step)
+    workflow.add_node("3f_nodeFormRetrieve", _node3f_step)
     workflow.add_node("6_nodeMainAnswer", _node6_step)
     workflow.add_node("10c_nodeDoneTaskList", _node10c_step)
     workflow.add_node("10a_nodeChatHistory", _node10a_step)
 
     workflow.add_edge(START, "2_nodeTaskOrchestrator")
-    # Dừng sớm sau Node 2 khi người dùng hủy hoặc danh sách rỗng để không chạy thừa Node 3/6/10c
+    # Router sau Node 2: dừng sớm nếu hủy/rỗng, rẽ thẳng 3f nếu 100% mẫu đơn, ngược lại sang Node 3 luật
     workflow.add_conditional_edges(
         "2_nodeTaskOrchestrator",
         _dinh_tuyen_sau_node2,
         {
             "dung_luong": END,
+            "nhanh_mau_don": "3f_nodeFormRetrieve",
             "tiep_tuc_node3": "3_nodeHybridRetrieve",
         },
     )
-    workflow.add_edge("3_nodeHybridRetrieve", "6_nodeMainAnswer")
+    workflow.add_conditional_edges(
+        "3_nodeHybridRetrieve",
+        _dinh_tuyen_sau_node3,
+        {
+            "nhanh_mau_don": "3f_nodeFormRetrieve",
+            "tiep_tuc_node6": "6_nodeMainAnswer",
+        },
+    )
+    workflow.add_edge("3f_nodeFormRetrieve", "6_nodeMainAnswer")
     workflow.add_edge("6_nodeMainAnswer", "10c_nodeDoneTaskList")
     workflow.add_conditional_edges(
         "10c_nodeDoneTaskList",
@@ -433,10 +513,12 @@ def chay_sau_duyet_list(
     node2_llm_runner: Callable[..., Any] | None = None,
     node3_qdrant_client: Any = None,
     node3_embed_fn: Callable[..., Any] | None = None,
+    node3f_qdrant_client: Any = None,
+    node3f_embed_fn: Callable[..., Any] | None = None,
     node6_llm_runner: Callable[..., Any] | None = None,
     node10a_llm_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Chạy thật luồng 2 -> 3 -> 6 -> 10c -> 10a (tái sử dụng shared_graph theo thread_id, bảo toàn trí nhớ khi cancel)."""
+    """Chạy thật luồng 2 -> Router(3/3f) -> 6 -> 10c -> 10a (tái sử dụng shared_graph theo thread_id)."""
     # Nếu caller truyền sẵn shared_graph (compile 1 lần dùng chung mọi phiên) thì chạy thẳng trên đó
     if shared_graph is not None:
         graph = shared_graph
@@ -445,6 +527,8 @@ def chay_sau_duyet_list(
             node2_llm_runner=node2_llm_runner,
             node3_qdrant_client=node3_qdrant_client,
             node3_embed_fn=node3_embed_fn,
+            node3f_qdrant_client=node3f_qdrant_client,
+            node3f_embed_fn=node3f_embed_fn,
             node6_llm_runner=node6_llm_runner,
             node10a_llm_runner=node10a_llm_runner,
         )
@@ -486,6 +570,7 @@ def chay_sau_duyet_list(
         "node2_meta": {},
         "task_retrieval_results": [],
         "node3_meta": {},
+        "node3f_meta": {},
         "answer_items": [],
         "summary": None,
         "node6_meta": {},
@@ -544,6 +629,7 @@ def chay_luot_hoi(
         "node2_meta": {},
         "task_retrieval_results": [],
         "node3_meta": {},
+        "node3f_meta": {},
         "answer_items": [],
         "summary": None,
         "node6_meta": {},
