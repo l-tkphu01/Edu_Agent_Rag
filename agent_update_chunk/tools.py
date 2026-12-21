@@ -12,10 +12,19 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from pathlib import Path
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
+
+# Thêm thư mục gốc dự án vào sys.path để tái sử dụng helper parse_iso_date_strict dùng chung
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from agent_node.backend_utils import parse_iso_date_strict
 
 
 # Danh sách 6 loại hành động duy nhất được phép trong hợp đồng đặc tả Mục 5
@@ -143,9 +152,11 @@ class SubmitUpdateActionsArgs(BaseModel):
     )
 
 
-def _cat_xem_truoc(van_ban: str, do_dai: int = 280) -> str:
-    """Cắt ngắn nội dung chunk để kết quả trả về cho LLM gọn, tiết kiệm token."""
-    sach = re.sub(r"\s+", " ", van_ban).strip()
+def _cat_xem_truoc(van_ban: str | None, do_dai: int = 280) -> str:
+    """Cắt ngắn nội dung chunk để kết quả trả về cho LLM gọn, tiết kiệm token (an toàn cả khi None)."""
+    # Toán tử 'or ""' chuyển None thành chuỗi rỗng trước khi chuẩn hóa khoảng trắng
+    sach = re.sub(r"\s+", " ", str(van_ban or "")).strip()
+    # Nếu chuỗi đã ngắn hơn hoặc bằng giới hạn thì trả nguyên văn
     if len(sach) <= do_dai:
         return sach
     # Cú pháp [:do_dai] lấy từ ký tự đầu tiên (vị trí 0) đến trước vị trí do_dai
@@ -154,7 +165,7 @@ def _cat_xem_truoc(van_ban: str, do_dai: int = 280) -> str:
 
 def tao_bo_tools_cho_deepseek(
     store: Any,
-    kho_ket_qua_tam: dict[str, Any],
+    kho_ket_qua_tam: dict[str, Any] | None = None,
 ) -> list[StructuredTool]:
     """Khởi tạo đúng 4 Tool LangChain gắn với một instance kho (Mock RAM hoặc Qdrant thật).
 
@@ -290,11 +301,22 @@ def tao_bo_tools_cho_deepseek(
                                 f"Action #{chi_so}: target_old_chunk_id '{oid}' KHÔNG tồn tại trong kho!"
                             )
 
-            # Kiểm tra định dạng ngày hiệu lực nếu có cung cấp
+            # Kiểm tra nghiêm ngặt ngày hiệu lực trên lịch thật (YYYY-MM-DD); bắt buộc có với DEFER_PENDING_EFFECTIVE
             ngay_hl = muc_dict.get("effective_date")
-            if ngay_hl is not None and str(ngay_hl).strip():
-                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ngay_hl).strip()):
-                    loi_so_bo.append(f"Action #{chi_so}: effective_date '{ngay_hl}' phải có định dạng YYYY-MM-DD.")
+            # Toán tử 'or ""' tránh None trước khi cắt khoảng trắng
+            ngay_hl_str = str(ngay_hl or "").strip() if ngay_hl is not None else ""
+            if loai == "DEFER_PENDING_EFFECTIVE" and not ngay_hl_str:
+                loi_so_bo.append(
+                    f"Action #{chi_so} (DEFER_PENDING_EFFECTIVE): bắt buộc phải có effective_date hợp lệ dạng YYYY-MM-DD."
+                )
+            elif ngay_hl_str:
+                # Dùng parse_iso_date_strict chặn cả sai format lẫn ngày không có thật trên lịch (VD: 2026-13-45)
+                try:
+                    parse_iso_date_strict(ngay_hl_str)
+                except ValueError:
+                    loi_so_bo.append(
+                        f"Action #{chi_so}: effective_date '{ngay_hl}' không hợp lệ (bắt buộc YYYY-MM-DD trên lịch thật)."
+                    )
 
             danh_sach_da_chuan.append(muc_dict)
 
@@ -309,9 +331,10 @@ def tao_bo_tools_cho_deepseek(
                 ensure_ascii=False,
             )
 
-        # Lưu kết quả hợp lệ vào kho tạm của phiên chạy hiện tại
-        kho_ket_qua_tam["submitted_actions"] = danh_sach_da_chuan
-        kho_ket_qua_tam["submitted_ok"] = True
+        # Lưu kết quả hợp lệ vào kho tạm cục bộ nếu caller có truyền dict hứng kết quả
+        if kho_ket_qua_tam is not None:
+            kho_ket_qua_tam["submitted_actions"] = danh_sach_da_chuan
+            kho_ket_qua_tam["submitted_ok"] = True
         return json.dumps(
             {
                 "accepted": True,

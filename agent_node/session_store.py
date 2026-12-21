@@ -21,6 +21,12 @@ import sqlite3
 import threading
 import time
 
+# Hỗ trợ cả import trực tiếp khi agent_node nằm trong sys.path lẫn import gói agent_node.*
+try:
+    from backend_utils import validate_safe_url
+except ImportError:
+    from agent_node.backend_utils import validate_safe_url
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SQLITE_PATH = PROJECT_ROOT / "ingestion_chunk" / "output" / "chat_sessions.sqlite3"
 DEFAULT_TTL_DAYS = 30
@@ -65,13 +71,13 @@ def strip_user_thread_prefix(user_id: str, thread_id: str) -> str:
 
 
 def _kiem_tra_url_an_toan(url: str, ten_bien: str) -> str:
-    """Kiểm tra URL Supabase an toàn theo RULES.md (https://, http://localhost, http://127.0.0.1)."""
+    """Kiểm tra URL Supabase an toàn bằng validate_safe_url dùng chung (chống SSRF bypass)."""
+    # Toán tử 'or ""' tránh None trước khi cắt khoảng trắng và dấu '/' cuối
     chuoi = str(url or "").strip().rstrip("/")
+    # Cho phép chuỗi rỗng khi chưa cấu hình Supabase Auth
     if not chuoi:
         return ""
-    if not chuoi.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-        raise ValueError(f"{ten_bien} không an toàn: {chuoi}")
-    return chuoi
+    return validate_safe_url(chuoi, field_name=ten_bien).rstrip("/")
 
 
 class SupabaseAuthClient:
@@ -425,7 +431,8 @@ class SessionStore:
         """Cập nhật ngữ cảnh tóm tắt (10a) và làm mới mốc last_activity_at (+30 ngày kể từ lượt chat này)."""
         sid = sanitize_thread_id(session_id)
         self.cleanup_expired_sessions()
-        hist_list = list(history or [])
+        # Toán tử if/else chỉ chấp nhận kiểu list để tránh tách chuỗi thành mảng ký tự
+        hist_list = list(history) if isinstance(history, list) else []
 
         if self.backend_name == "supabase_postgres":
             with self._pg_pool.connection() as conn:
@@ -460,22 +467,33 @@ class SessionStore:
                 )
 
     def upsert_session(self, session_id: str, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Lưu toàn bộ nội dung giao diện của 1 phiên (title, messages, context_docs, real_docs) cho user đã đăng nhập."""
+        """Lưu toàn bộ nội dung giao diện của 1 phiên (nguyên tử trên SQL, không đọc trước ngoài khóa)."""
         sid = sanitize_thread_id(session_id)
-        title = str(payload.get("title") or "Cuộc trò chuyện mới").strip()[:120]  # Cắt gọn tiêu đề tối đa 120 ký tự
-        context_docs = list(payload.get("contextDocs") or payload.get("context_docs") or [])
-        messages = list(payload.get("messages") or [])
-        real_docs = dict(payload.get("realDocs") or payload.get("real_docs") or {})
+        # Toán tử 'or ""' chuẩn hóa tiêu đề, fallback tên mặc định nếu toàn khoảng trắng và [:120] cắt gọn 120 ký tự
+        title = (str(payload.get("title") or "").strip() or "Cuộc trò chuyện mới")[:120]
+        # Toán tử if/else ưu tiên khóa camelCase từ React rồi fallback snake_case
+        raw_context_docs = payload.get("contextDocs") if payload.get("contextDocs") is not None else payload.get("context_docs")
+        # Chỉ chấp nhận kiểu list cho context_docs để không tách chuỗi thành mảng ký tự
+        context_docs = list(raw_context_docs) if isinstance(raw_context_docs, list) else []
+        raw_messages = payload.get("messages")
+        # Chỉ chấp nhận kiểu list cho messages để không tách chuỗi thành mảng ký tự
+        messages = list(raw_messages) if isinstance(raw_messages, list) else []
+        # Toán tử if/else ưu tiên khóa camelCase từ React rồi fallback snake_case
+        raw_real_docs = payload.get("realDocs") if payload.get("realDocs") is not None else payload.get("real_docs")
+        # Chỉ chấp nhận kiểu dict cho real_docs
+        real_docs = dict(raw_real_docs) if isinstance(raw_real_docs, dict) else {}
         conv_summary = payload.get("conversation_summary")
         conv_history = payload.get("conversation_history")
+        has_summary = conv_summary is not None
+        has_history = conv_history is not None
+        # Toán tử if/else chuẩn hóa chuỗi tóm tắt khi caller chủ động gửi kèm
+        summary_val = str(conv_summary) if has_summary else ""
+        # Toán tử if/else chỉ giữ list hợp lệ cho lịch sử hội thoại khi caller gửi kèm
+        history_val = list(conv_history) if (has_history and isinstance(conv_history, list)) else []
         self.cleanup_expired_sessions()
 
+        # Cập nhật nguyên tử trên Supabase PostgreSQL (tránh TOCTOU lost-update với save_context song song)
         if self.backend_name == "supabase_postgres":
-            existing = self.get_context(sid, user_id)
-            # Toán tử if/else giữ lại tóm tắt backend nếu UI không gửi đè
-            final_sum = existing["conversation_summary"] if conv_summary is None else str(conv_summary)
-            # Toán tử if/else giữ lại lịch sử backend nếu UI không gửi đè
-            final_hist = existing["conversation_history"] if conv_history is None else list(conv_history)
             with self._pg_pool.connection() as conn:
                 row = conn.execute(
                     """
@@ -489,8 +507,16 @@ class SessionStore:
                         context_docs = EXCLUDED.context_docs,
                         messages = EXCLUDED.messages,
                         real_docs = EXCLUDED.real_docs,
-                        conversation_summary = EXCLUDED.conversation_summary,
-                        conversation_history = EXCLUDED.conversation_history,
+                        conversation_summary = CASE
+                            WHEN %s OR public.chat_sessions.last_activity_at < NOW() - make_interval(days => %s)
+                            THEN EXCLUDED.conversation_summary
+                            ELSE public.chat_sessions.conversation_summary
+                        END,
+                        conversation_history = CASE
+                            WHEN %s OR public.chat_sessions.last_activity_at < NOW() - make_interval(days => %s)
+                            THEN EXCLUDED.conversation_history
+                            ELSE public.chat_sessions.conversation_history
+                        END,
                         last_activity_at = NOW()
                     WHERE public.chat_sessions.user_id = EXCLUDED.user_id
                     RETURNING session_id
@@ -502,8 +528,12 @@ class SessionStore:
                         json.dumps(context_docs, ensure_ascii=False),
                         json.dumps(messages, ensure_ascii=False),
                         json.dumps(real_docs, ensure_ascii=False),
-                        final_sum,
-                        json.dumps(final_hist, ensure_ascii=False),
+                        summary_val,
+                        json.dumps(history_val, ensure_ascii=False),
+                        has_summary,
+                        self.ttl_days,
+                        has_history,
+                        self.ttl_days,
                     ),
                 ).fetchone()
             # Nếu RETURNING không có dòng nào tức là session_id đang thuộc người dùng khác
@@ -511,12 +541,11 @@ class SessionStore:
                 raise PermissionError("Không có quyền ghi đè phiên chat của người dùng khác.")
             return {"session_id": sid, "title": title, "retention_days": self.ttl_days}
 
-        existing = self.get_context(sid, user_id)
-        # Toán tử if/else giữ lại tóm tắt cũ nếu UI không gửi đè
-        final_sum = existing["conversation_summary"] if conv_summary is None else str(conv_summary)
-        # Toán tử if/else giữ lại lịch sử cũ nếu UI không gửi đè
-        final_hist = existing["conversation_history"] if conv_history is None else list(conv_history)
         now_ts = time.time()
+        cutoff = now_ts - self.ttl_sec
+        # Toán tử if/else chuyển cờ bool sang số nguyên 1/0 cho biểu thức CASE trên SQLite
+        sum_flag = 1 if has_summary else 0
+        hist_flag = 1 if has_history else 0
         with self._lock:
             with self._mo_sqlite() as conn:
                 cur = conn.execute(
@@ -531,8 +560,16 @@ class SessionStore:
                         context_docs = excluded.context_docs,
                         messages = excluded.messages,
                         real_docs = excluded.real_docs,
-                        conversation_summary = excluded.conversation_summary,
-                        conversation_history = excluded.conversation_history,
+                        conversation_summary = CASE
+                            WHEN ? OR chat_sessions.updated_ts < ?
+                            THEN excluded.conversation_summary
+                            ELSE chat_sessions.conversation_summary
+                        END,
+                        conversation_history = CASE
+                            WHEN ? OR chat_sessions.updated_ts < ?
+                            THEN excluded.conversation_history
+                            ELSE chat_sessions.conversation_history
+                        END,
                         updated_ts = excluded.updated_ts
                     WHERE chat_sessions.user_id = excluded.user_id
                     """,
@@ -543,9 +580,13 @@ class SessionStore:
                         json.dumps(context_docs, ensure_ascii=False),
                         json.dumps(messages, ensure_ascii=False),
                         json.dumps(real_docs, ensure_ascii=False),
-                        final_sum,
-                        json.dumps(final_hist, ensure_ascii=False),
+                        summary_val,
+                        json.dumps(history_val, ensure_ascii=False),
                         now_ts,
+                        sum_flag,
+                        cutoff,
+                        hist_flag,
+                        cutoff,
                     ),
                 )
         # Nếu rowcount == 0 nghĩa là session_id đã thuộc user khác, chặn trả 200 OK giả

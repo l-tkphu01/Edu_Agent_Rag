@@ -21,8 +21,10 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
+import unicodedata
 import yaml
 
 NODE_DIR = Path(__file__).parent
@@ -31,14 +33,56 @@ NODE_STEM = NODE_DIR.name  # Tiền tố chuẩn theo thư mục: "6_nodeMainAns
 PROJECT_ROOT = NODE_DIR.parent.parent
 _VN_TZ = timezone(timedelta(hours=7))
 
-# Biểu thức chính quy trích số hiệu văn bản (VD: 43/2019/QH14, 238/2025/NĐ-CP, 72/VBHN-VPQH)
-_DOC_CODE_RE = re.compile(r"\b\d+/(?:\d{4}/[A-Za-zÀ-ỹĐđ\-]+|VBHN-[A-Za-zÀ-ỹĐđ\-]+)\b")
-# Biểu thức chính quy dò thẻ XML nguồn để thoát thẻ giả, chặn Indirect Prompt Injection
-_INJECTION_TAGS_RE = re.compile(
-    r"(?i)(</?(?:law_chunk|legal_context|user_question|review_feedback|previous_draft|draft_answer|verified_answers)(?:\s[^>]*)?>)"
+# Bảo đảm nạp được backend_utils dùng chung khi module được import động qua importlib
+_AGENT_NODE_DIR = str(NODE_DIR.parent)
+if _AGENT_NODE_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_NODE_DIR)
+
+from backend_utils import (
+    LEGAL_DOC_CODE_RE,
+    SECRET_PATTERN,
+    coerce_str_list,
+    escape_xml_attr,
+    escape_xml_tags,
+    extract_ai_content,
+    extract_json_object,
+    is_timeout_error,
+    is_transient_network_error,
+    normalize_vn_text,
+    parse_int_safe,
+    safe_log_filename,
+    trim_at_word_boundary,
+    validate_safe_url,
 )
+
+# Dùng biểu thức số hiệu văn bản pháp luật chuẩn từ backend_utils (bao phủ 100% QH14/QH15 & VBHN)
+_DOC_CODE_RE = LEGAL_DOC_CODE_RE
+# Biểu thức trích số hiệu văn bản nằm trong ngoặc đơn (ưu tiên số hiệu chính ở cuối tên văn bản)
+_PARENS_DOC_CODE_RE = re.compile(r"\((" + LEGAL_DOC_CODE_RE.pattern + r")\)")
+# Biểu thức chính quy dò comment phân trang Markdown (VD: <!-- Trang 41 -->) trong văn bản nguồn
+_PAGE_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
 # Biểu thức chính quy dò số lượng ký tự khoảng trắng để ánh xạ vị trí quote về nguyên văn gốc
 _NON_WS_RE = re.compile(r"\S+")
+# Tập ký tự vô hình / soft-hyphen thường sót lại trong PDF chuyển sang Markdown
+_INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\u00ad\ufeff")
+# Bảng đồng nhất dấu gạch nối và ngoặc kép/đơn về ký tự ASCII cơ bản (giữ độ dài 1-1)
+_PUNCT_NORM_MAP = str.maketrans({
+    "\u2013": "-",  # en-dash
+    "\u2014": "-",  # em-dash
+    "\u2212": "-",  # minus sign
+    "\u2010": "-",  # hyphen
+    "\u2011": "-",  # non-breaking hyphen
+    "\u201c": '"',  # ngoặc kép mở cong
+    "\u201d": '"',  # ngoặc kép đóng cong
+    "\u2018": "'",  # ngoặc đơn mở cong
+    "\u2019": "'",  # ngoặc đơn đóng cong
+})
+# Bảng đồng nhất vị trí dấu thanh kiểu cũ <-> mới tiếng Việt (2 ký tự -> 2 ký tự để giữ nguyên map_spans)
+_VN_TONE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("oà", "òa"), ("oá", "óa"), ("oả", "ỏa"), ("oã", "õa"), ("oạ", "ọa"),
+    ("oè", "òe"), ("oé", "óe"), ("oẻ", "ỏe"), ("oẽ", "õe"), ("oẹ", "ọe"),
+    ("uỳ", "ùy"), ("uý", "úy"), ("uỷ", "ủy"), ("uỹ", "ũy"), ("uỵ", "ụy"),
+)
 
 
 def gop_answer_co_reset(
@@ -67,9 +111,13 @@ class Node6State(TypedDict, total=False):
 
 
 def load_config() -> dict[str, Any]:
-    """Đọc cấu hình riêng của Node 6 từ file 6_nodeMainAnswer.config.yaml."""
+    """Đọc cấu hình riêng của Node 6 từ file 6_nodeMainAnswer.config.yaml và chặn lộ API key."""
     config_path = NODE_DIR / f"{NODE_STEM}.config.yaml"
-    return yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw_text = config_path.read_text(encoding="utf-8")
+    # Chặn tuyệt đối việc dán API key thật vào file YAML
+    if SECRET_PATTERN.search(raw_text):
+        raise ValueError(f"Phát hiện khả năng lộ API key trong {config_path.name}. Chỉ dùng api_key_env!")
+    return yaml.safe_load(raw_text)
 
 
 def load_prompts() -> dict[str, str]:
@@ -99,12 +147,8 @@ def _chuan_hoa_khoang_trang(van_ban: str) -> str:
 
 
 def _thoat_the_xml_gia(van_ban: str) -> str:
-    """Vô hiệu hóa các thẻ XML nguồn giả để phòng thủ Indirect Prompt Injection."""
-    return _INJECTION_TAGS_RE.sub(
-        # lambda đổi dấu < > sang thực thể HTML an toàn ngay tại thẻ bị khớp
-        lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),
-        str(van_ban or ""),
-    )
+    """Vô hiệu hóa mọi biến thể thẻ XML nhạy cảm để phòng thủ Indirect Prompt Injection."""
+    return escape_xml_tags(van_ban)
 
 
 def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
@@ -112,6 +156,7 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
     hop: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def _chay() -> None:
+        """Thực thi lời gọi hàm trong luồng nền và đẩy kết quả hoặc ngoại lệ vào hàng đợi."""
         try:
             hop.put((True, fn()))
         except BaseException as err:
@@ -129,18 +174,14 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
 
 
 def _la_loi_timeout(err: BaseException) -> bool:
-    """Kiểm tra lỗi có phải timeout không (chỉ fallback sang DeepSeek Platform khi True)."""
-    if isinstance(err, TimeoutError):
-        return True
-    ten_va_msg = f"{type(err).__name__} {err}".lower()
-    return "timeout" in ten_va_msg or "timed out" in ten_va_msg
+    """Kiểm tra lỗi timeout thật bằng bộ phân loại chuẩn dùng chung từ backend_utils."""
+    return is_timeout_error(err)
 
 
 def _tao_client(cfg: dict[str, Any], max_tokens: int):
-    """Khởi tạo client LangChain theo provider YAML (có kiểm tra api_address an toàn theo RULES.md)."""
-    api_address = str(cfg.get("api_address") or "").strip()
-    if not api_address.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-        raise ValueError(f"api_address không an toàn: {api_address}")
+    """Khởi tạo client LangChain theo provider YAML (kiểm tra api_address an toàn qua validate_safe_url)."""
+    # Kiểm tra an toàn URL bằng urllib.parse chống SSRF bypass (localhost.evil.com, @, IP metadata)
+    api_address = validate_safe_url(str(cfg.get("api_address") or ""), field_name="api_address")
 
     # Toán tử 'or ""' chuyển None thành chuỗi rỗng trước khi strip()
     api_key = (os.getenv(cfg.get("api_key_env") or "") or "").strip()
@@ -184,31 +225,27 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
 
 
 def _lay_text_va_reason(res: Any) -> tuple[str, str]:
-    """Đọc nội dung JSON và finish_reason từ AIMessage hoặc dict mock."""
-    if isinstance(res, dict):
-        meta = res.get("response_metadata") or {}
-        content = str(res.get("content") or "")
-        reason = str(res.get("finish_reason") or meta.get("finish_reason") or "").lower()
-        return (content, reason)
-    meta = getattr(res, "response_metadata", None) or {}
-    return (str(getattr(res, "content", "") or ""), str(meta.get("finish_reason") or "").lower())
+    """Đọc nội dung JSON và finish_reason từ AIMessage/dict mock (hỗ trợ cả content dạng list block)."""
+    return extract_ai_content(res)
 
 
 def _boc_json_an_toan(raw_text: str) -> dict[str, Any]:
-    """Giải mã JSON từ phản hồi LLM (xử lý an toàn cả khi model bọc markdown ```json ... ```)."""
-    chuoi = str(raw_text or "").strip()
+    """Giải mã JSON object đầu tiên từ phản hồi LLM (chặn mảng/null gốc, chịu markdown fence)."""
+    chuoi = normalize_vn_text(raw_text).strip()
+    # Từ chối ngay chuỗi phản hồi rỗng
     if not chuoi:
         raise ValueError("Phản hồi LLM rỗng.")
+    # Nếu toàn bộ chuỗi là JSON hợp lệ nhưng không phải dict (VD: null, [1, 2], [{"a": 1}]) -> từ chối
     try:
-        du_lieu = json.loads(chuoi)
+        truc_tiep = json.loads(chuoi)
     except json.JSONDecodeError:
-        khop = re.search(r"\{.*\}", chuoi, flags=re.DOTALL)
-        if not khop:
-            raise
-        du_lieu = json.loads(khop.group(0))
-    if not isinstance(du_lieu, dict):
+        truc_tiep = None
+    else:
+        # Chỉ chấp nhận đối tượng JSON dict hợp lệ
+        if isinstance(truc_tiep, dict):
+            return truc_tiep
         raise ValueError("Phản hồi JSON không phải object.")
-    return du_lieu
+    return extract_json_object(chuoi)
 
 
 def _goi_model_json(
@@ -218,35 +255,66 @@ def _goi_model_json(
     messages: list[tuple[str, str]],
     llm_runner: Callable[..., Any] | None = None,
 ) -> tuple[dict[str, Any], str, str, bool]:
-    """Gọi model OpenRouter DeepSeek chế độ JSON, tự nâng max_tokens 1 lần nếu 'length', fallback timeout-only."""
+    """Gọi model OpenRouter DeepSeek chế độ JSON: retry 1 lần khi đứt mạng, fallback timeout, nâng max_tokens khi 'length'."""
     max_tokens = int(model_cfg.get("max_tokens", 1536))
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", max_tokens * 2))
 
     def _invoke(role: str, cfg_use: dict[str, Any], tok: int):
+        """Thực thi lời gọi LLM thật hoặc llm_runner giả lập gắn nhãn bước _stage."""
+        # Nếu caller truyền llm_runner giả lập (unit test) thì ưu tiên chạy runner đó
         if llm_runner is not None:
             # Gắn tên bước (_stage) vào bản sao cfg để test mock dễ phân biệt main/verifier/summary
             # Unpacking **cfg_use tạo bản sao mới không sửa config gốc
             return llm_runner(role, {**cfg_use, "_stage": stage_name}, messages, tok)
         return _tao_client(cfg_use, tok).invoke(messages)
 
-    used_fb = False
-    provider = str(model_cfg.get("provider") or "openrouter")
-    model_name = str(model_cfg.get("model_name") or "")
+    primary_timeout = float(model_cfg.get("timeout_sec", 25))
+    fb_timeout = float(fallback_cfg.get("timeout_sec", 35))
 
+    # Tối đa 2 lượt để tự nâng max_tokens 1 lần nếu gặp finish_reason == "length"
     for attempt in range(2):
+        # Reset cờ provider/fallback ở đầu mỗi attempt để phản ánh chính xác lần gọi thành công cuối cùng
+        used_fb = False
+        # Toán tử 'or "openrouter"' dùng tên provider mặc định nếu config thiếu
+        provider = str(model_cfg.get("provider") or "openrouter")
+        # Toán tử 'or ""' tránh None khi đọc tên model chính
+        model_name = str(model_cfg.get("model_name") or "")
+
         try:
             # lambda bọc lời gọi hàm không tham số cho daemon thread
-            res = _goi_co_timeout(lambda: _invoke("primary", model_cfg, max_tokens), float(model_cfg.get("timeout_sec", 25)))
+            res = _goi_co_timeout(lambda: _invoke("primary", model_cfg, max_tokens), primary_timeout)
         except Exception as err:
-            if not fallback_cfg.get("enabled") or not _la_loi_timeout(err):
+            # Nếu gặp lỗi đứt kết nối mạng thoáng qua (RemoteProtocolError / ConnectionError) -> thử lại 1 lần sau 0.3s
+            if is_transient_network_error(err):
+                time.sleep(0.3)
+                try:
+                    # lambda bọc lượt retry nhanh trên primary khi đường truyền tự phục hồi
+                    res = _goi_co_timeout(lambda: _invoke("primary", model_cfg, max_tokens), primary_timeout)
+                except Exception as retry_err:
+                    # Nếu lượt retry primary vẫn lỗi timeout hoặc đứt mạng và có bật fallback -> chuyển DeepSeek Platform
+                    if not fallback_cfg.get("enabled") or not (
+                        is_timeout_error(retry_err) or is_transient_network_error(retry_err)
+                    ):
+                        raise
+                    # lambda bọc lời gọi fallback cho daemon thread
+                    res = _goi_co_timeout(lambda: _invoke("fallback", fallback_cfg, max_tokens), fb_timeout)
+                    used_fb = True
+                    provider = "deepseek_fallback"
+                    # Toán tử 'or "deepseek-chat"' đặt tên model dự phòng mặc định
+                    model_name = str(fallback_cfg.get("model_name") or "deepseek-chat")
+            elif fallback_cfg.get("enabled") and is_timeout_error(err):
+                # Nếu primary quá thời gian timeout -> chuyển sang model dự phòng DeepSeek Platform
+                # lambda bọc lời gọi fallback cho daemon thread
+                res = _goi_co_timeout(lambda: _invoke("fallback", fallback_cfg, max_tokens), fb_timeout)
+                used_fb = True
+                provider = "deepseek_fallback"
+                # Toán tử 'or "deepseek-chat"' đặt tên model dự phòng mặc định
+                model_name = str(fallback_cfg.get("model_name") or "deepseek-chat")
+            else:
                 raise
-            # lambda bọc lời gọi fallback cho daemon thread
-            res = _goi_co_timeout(lambda: _invoke("fallback", fallback_cfg, max_tokens), float(fallback_cfg.get("timeout_sec", 35)))
-            used_fb = True
-            provider = "deepseek_fallback"
-            model_name = str(fallback_cfg.get("model_name") or "deepseek-chat")
 
         content, finish_reason = _lay_text_va_reason(res)
+        # Nếu phản hồi bị cắt giữa chừng do chạm trần max_tokens -> nâng gấp đôi (tối đa retry_cap) ở lần đầu
         if finish_reason == "length":
             if attempt == 0 and max_tokens < retry_cap:
                 max_tokens = min(max_tokens * 2, retry_cap)
@@ -260,115 +328,203 @@ def _goi_model_json(
 
 
 def _trich_doc_code(ten_van_ban: str) -> str:
-    """Trích số hiệu chính của văn bản (ưu tiên số hiệu trong ngoặc cuối tên để tránh nhầm văn bản bị sửa đổi)."""
-    chuoi = str(ten_van_ban or "").strip()
+    """Trích số hiệu chính của văn bản (khớp đủ QH14/QH15, VBHN, NĐ-CP; ưu tiên số hiệu trong ngoặc cuối tên)."""
+    chuoi = normalize_vn_text(ten_van_ban).strip()
     # Ưu tiên số hiệu chính đặt trong dấu ngoặc ở cuối tên (VD: "... Thông tư 29/2024 ... (19/2026/TT-BGDĐT)")
-    trong_ngoac = re.findall(r"\((\d+/(?:\d{4}/[A-Za-zÀ-ỹĐđ\-]+|VBHN-[A-Za-zÀ-ỹĐđ\-]+))\)", chuoi)
+    trong_ngoac = _PARENS_DOC_CODE_RE.findall(chuoi)
     if trong_ngoac:
         # Cú pháp [-1] lấy số hiệu cuối cùng (số hiệu chính của văn bản hiện hành)
         return trong_ngoac[-1]
-    khop = _DOC_CODE_RE.search(chuoi)
+    khop = LEGAL_DOC_CODE_RE.search(chuoi)
     # Toán tử if/else rút gọn: có khớp số hiệu thì trả chuỗi khớp, ngược lại trả rỗng
     return khop.group(0) if khop else ""
 
 
-def _tim_vi_tri_trich_dan(parent_text: str, quote_snippet: str) -> tuple[bool, int, int]:
-    """Đối chiếu quote_snippet nguyên văn với parent_text (chấp nhận khác biệt khoảng trắng/xuống dòng).
+def _dong_nhat_dau_thanh_vn(van_ban: str) -> str:
+    """Đồng nhất cách đặt dấu thanh kiểu cũ/mới tiếng Việt (2 ký tự -> 2 ký tự để giữ nguyên ánh xạ chỉ số)."""
+    kq = van_ban
+    # Duyệt từng cặp nguyên âm đôi (oa/oe/uy) để chuyển đồng nhất về 1 chuẩn duy nhất
+    for cu, moi in _VN_TONE_PAIRS:
+        if cu in kq:
+            kq = kq.replace(cu, moi)
+    return kq
 
-    Trả về `(quote_verified, quote_char_start, quote_char_end)` tính trên chuỗi `parent_text` gốc.
+
+def _tim_vi_tri_trich_dan(
+    parent_text: str,
+    quote_snippet: str,
+    *,
+    allow_end_truncation: bool = False,
+) -> tuple[bool, int, int]:
+    """Đối chiếu quote_snippet nguyên văn với parent_text (chịu xuống dòng, NFD, ZWSP, <!-- Trang -->, dấu gạch nối).
+
+    Trả về `(quote_verified, quote_char_start, quote_char_end)` tính chính xác trên chuỗi `parent_text` gốc.
     """
     snippet_sach = _chuan_hoa_khoang_trang(quote_snippet)
+    # Từ chối nếu quote hoặc văn bản gốc rỗng
     if not snippet_sach or not parent_text:
         return (False, -1, -1)
 
     # Tách các từ không chứa khoảng trắng kèm vị trí bắt đầu/kết thúc thật trong parent_text
     cac_tu_goc = list(_NON_WS_RE.finditer(parent_text))
     cac_tu_quote = snippet_sach.lower().split(" ")
-    if not cac_tu_goc or not cac_tu_quote or len(cac_tu_quote) > len(cac_tu_goc):
+    if not cac_tu_goc or not cac_tu_quote:
         return (False, -1, -1)
 
-    # List comprehension lấy danh sách từ gốc chữ thường để trượt cửa sổ so khớp nhanh
-    tu_goc_lower = [m.group(0).lower() for m in cac_tu_goc]
     so_tu_q = len(cac_tu_quote)
-    tu_dau_q = cac_tu_quote[0]
-
-    # Vòng 1: So khớp chính xác từng từ (giữ nguyên cả dấu câu)
-    for i in range(len(tu_goc_lower) - so_tu_q + 1):
-        if tu_goc_lower[i] != tu_dau_q:
-            continue
-        # Cú pháp [i : i + so_tu_q] lấy đúng cửa sổ số từ bằng quote_snippet
-        if tu_goc_lower[i : i + so_tu_q] == cac_tu_quote:
-            vi_tri_dau = cac_tu_goc[i].start()
-            # Cú pháp [i + so_tu_q - 1] lấy từ cuối cùng của đoạn khớp
-            vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
-            return (True, vi_tri_dau, vi_tri_cuoi)
-
-    # Vòng 2: Bỏ dấu câu ở biên từng từ (sửa lỗi 'đi học,' không khớp 'đi học' gây offset -1:-1)
     dau_cau_bien = ".,;:!?()[]{}\"'“”‘’"
-    # List comprehension làm sạch dấu câu biên cho từng từ gốc
-    tu_goc_sach = [t.strip(dau_cau_bien) for t in tu_goc_lower]
-    # List comprehension làm sạch dấu câu biên cho từng từ quote
-    tu_quote_sach = [t.strip(dau_cau_bien) for t in cac_tu_quote]
-    if any(tu_quote_sach):
-        for i in range(len(tu_goc_sach) - so_tu_q + 1):
-            if tu_goc_sach[i] != tu_quote_sach[0]:
-                continue
-            # Cú pháp [i : i + so_tu_q] trượt cửa sổ so khớp sau khi bỏ dấu câu biên
-            if tu_goc_sach[i : i + so_tu_q] == tu_quote_sach:
-                token_dau = cac_tu_goc[i].group(0)
-                token_cuoi = cac_tu_goc[i + so_tu_q - 1].group(0)
-                # Tính độ dịch đầu/cuối để lát cắt parent_text[start:end] khớp sạch đúng chữ quote
-                bo_dau = len(token_dau) - len(token_dau.lstrip(dau_cau_bien))
-                bo_cuoi = len(token_cuoi) - len(token_cuoi.rstrip(dau_cau_bien))
-                vi_tri_dau = cac_tu_goc[i].start() + bo_dau
-                vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end() - bo_cuoi
-                # Bảo đảm giữ nguyên nếu chính quote có dấu câu biên khớp sát ký tự
-                if cac_tu_quote[0].startswith(token_dau[:bo_dau].lower()):
-                    vi_tri_dau = cac_tu_goc[i].start()
-                if bo_cuoi > 0 and cac_tu_quote[-1].endswith(token_cuoi[-bo_cuoi:].lower()):  # Cú pháp [-bo_cuoi:] lấy phần dấu câu cuối
-                    vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
-                if vi_tri_cuoi > vi_tri_dau:
-                    return (True, vi_tri_dau, vi_tri_cuoi)
 
-    # Vòng 3: Dự phòng cuối — chuẩn hóa khoảng trắng toàn văn KÈM bảng ánh xạ vị trí về parent_text gốc
+    # Chỉ chạy Vòng 1 và Vòng 2 khi số từ quote không vượt quá số từ trong parent_text
+    if so_tu_q <= len(cac_tu_goc):
+        # List comprehension lấy danh sách từ gốc chữ thường để trượt cửa sổ so khớp nhanh
+        tu_goc_lower = [m.group(0).lower() for m in cac_tu_goc]
+        tu_dau_q = cac_tu_quote[0]
+
+        # Vòng 1: So khớp chính xác từng từ (giữ nguyên cả dấu câu)
+        for i in range(len(tu_goc_lower) - so_tu_q + 1):
+            if tu_goc_lower[i] != tu_dau_q:
+                continue
+            # Cú pháp [i : i + so_tu_q] lấy đúng cửa sổ số từ bằng quote_snippet
+            if tu_goc_lower[i : i + so_tu_q] == cac_tu_quote:
+                vi_tri_dau = cac_tu_goc[i].start()
+                # Cú pháp [i + so_tu_q - 1] lấy từ cuối cùng của đoạn khớp
+                vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
+                return (True, vi_tri_dau, vi_tri_cuoi)
+
+        # Vòng 2: Bỏ dấu câu ở biên từng từ (sửa lỗi 'đi học,' không khớp 'đi học' gây offset -1:-1)
+        # List comprehension làm sạch dấu câu biên cho từng từ gốc
+        tu_goc_sach = [t.strip(dau_cau_bien) for t in tu_goc_lower]
+        # List comprehension làm sạch dấu câu biên cho từng từ quote
+        tu_quote_sach = [t.strip(dau_cau_bien) for t in cac_tu_quote]
+        if any(tu_quote_sach):
+            for i in range(len(tu_goc_sach) - so_tu_q + 1):
+                if tu_goc_sach[i] != tu_quote_sach[0]:
+                    continue
+                # Cú pháp [i : i + so_tu_q] trượt cửa sổ so khớp sau khi bỏ dấu câu biên
+                if tu_goc_sach[i : i + so_tu_q] == tu_quote_sach:
+                    token_dau = cac_tu_goc[i].group(0)
+                    token_cuoi = cac_tu_goc[i + so_tu_q - 1].group(0)
+                    # Tính độ dịch đầu/cuối để lát cắt parent_text[start:end] khớp sạch đúng chữ quote
+                    bo_dau = len(token_dau) - len(token_dau.lstrip(dau_cau_bien))
+                    bo_cuoi = len(token_cuoi) - len(token_cuoi.rstrip(dau_cau_bien))
+                    vi_tri_dau = cac_tu_goc[i].start() + bo_dau
+                    vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end() - bo_cuoi
+                    # Bảo đảm giữ nguyên nếu chính quote có dấu câu biên khớp sát ký tự
+                    if cac_tu_quote[0].startswith(token_dau[:bo_dau].lower()):
+                        vi_tri_dau = cac_tu_goc[i].start()
+                    if bo_cuoi > 0 and cac_tu_quote[-1].endswith(token_cuoi[-bo_cuoi:].lower()):  # Cú pháp [-bo_cuoi:] lấy phần dấu câu cuối
+                        vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
+                    if vi_tri_cuoi > vi_tri_dau:
+                        return (True, vi_tri_dau, vi_tri_cuoi)
+
+    # Vòng 3: Dự phòng chuẩn hóa Unicode NFC, bỏ <!-- Trang N -->, bỏ ZWSP/soft-hyphen, đồng nhất gạch nối/ngoặc/dấu thanh
+    # Gom các đoạn comment phân trang <!-- ... --> để bỏ qua như khoảng trắng
+    comment_spans: list[tuple[int, int]] = [(m.start(), m.end()) for m in _PAGE_COMMENT_RE.finditer(parent_text)]  # Danh sách cặp vị trí comment phân trang
+    c_idx = 0
     chars_phang: list[str] = []
-    map_idx: list[int] = []
+    # Lưu cặp (start, end) trên parent_text gốc cho TỪNG ký tự trong chars_phang (bất biến len 1-1 kể cả với 'İ')
+    map_spans: list[tuple[int, int]] = []
     truoc_la_ws = False
-    for idx_goc, ch in enumerate(parent_text):
+    n_goc = len(parent_text)
+    idx_goc = 0
+
+    # Duyệt từng cụm ký tự (base + combining marks) của parent_text để ghép NFD -> NFC chuẩn xác
+    while idx_goc < n_goc:
+        # Nếu đang đứng ngay đầu một comment <!-- ... --> thì nhảy qua toàn bộ comment và xem như 1 dấu cách
+        if c_idx < len(comment_spans) and idx_goc == comment_spans[c_idx][0]:
+            end_c = comment_spans[c_idx][1]
+            c_idx += 1
+            if not truoc_la_ws and chars_phang:
+                chars_phang.append(" ")
+                map_spans.append((idx_goc, end_c))
+            truoc_la_ws = True
+            idx_goc = end_c
+            continue
+
+        ch = parent_text[idx_goc]
+        # Bỏ qua ký tự vô hình (\u200b, \u00ad, \ufeff...) mà không chèn thêm khoảng trắng thừa
+        if ch in _INVISIBLE_CHARS:
+            idx_goc += 1
+            continue
+
+        # Gộp các khoảng trắng liên tiếp thành đúng 1 dấu cách
         if ch.isspace():
             if not truoc_la_ws and chars_phang:
                 chars_phang.append(" ")
-                map_idx.append(idx_goc)
+                map_spans.append((idx_goc, idx_goc + 1))
             truoc_la_ws = True
-        else:
-            chars_phang.append(ch.lower())
-            map_idx.append(idx_goc)
-            truoc_la_ws = False
-    goc_phang = "".join(chars_phang)
+            idx_goc += 1
+            continue
+
+        # Gom ký tự gốc kèm toàn bộ dấu tổ hợp NFD đứng liền sau thành 1 cụm hoàn chỉnh
+        cum_cuoi = idx_goc + 1
+        while cum_cuoi < n_goc and unicodedata.combining(parent_text[cum_cuoi]) > 0:
+            cum_cuoi += 1
+        # Cú pháp [idx_goc:cum_cuoi] trích trọn 1 cụm ký tự gốc (kể cả chuỗi tổ hợp NFD)
+        cum_nfc = unicodedata.normalize("NFC", parent_text[idx_goc:cum_cuoi])
+        cum_chuan = cum_nfc.translate(_PUNCT_NORM_MAP).lower()
+        # Duyệt từng ký tự sau .lower() để map_spans luôn khớp 1-1 ngay cả khi ký tự mở rộng độ dài (VD: 'İ' -> 'i\u0307')
+        for ky_tu_thuong in cum_chuan:
+            chars_phang.append(ky_tu_thuong)
+            map_spans.append((idx_goc, cum_cuoi))
+        truoc_la_ws = False
+        idx_goc = cum_cuoi
+
+    goc_phang = _dong_nhat_dau_thanh_vn("".join(chars_phang))
+
+    # Chuẩn hóa chuỗi quote theo đúng bộ quy tắc Vòng 3 (bỏ comment, ZWSP, NFC, dấu gạch nối, dấu thanh)
+    q_khong_comment = _PAGE_COMMENT_RE.sub(" ", quote_snippet)
+    # Generator lọc bỏ ký tự vô hình trước khi chuẩn hóa NFC và gộp khoảng trắng
+    q_khong_zw = "".join(ch for ch in q_khong_comment if ch not in _INVISIBLE_CHARS)
+    q_chuan = _chuan_hoa_khoang_trang(unicodedata.normalize("NFC", q_khong_zw)).translate(_PUNCT_NORM_MAP).lower()
     # Cắt dấu câu biên rộng hơn để khớp cả trường hợp quote bắt đầu bằng gạch nối / chấm phẩy
-    kim_tim = snippet_sach.lower().strip(dau_cau_bien + " -–—")
+    kim_tim = _dong_nhat_dau_thanh_vn(q_chuan.strip(dau_cau_bien + " -–—"))
+
     if kim_tim:
-        pos = goc_phang.find(kim_tim)
-        if pos >= 0:
+        bat_dau_tim = 0
+        # Lặp quét mọi vị trí khớp để bỏ qua khớp giả bên trong số/từ (VD: '2 năm' trong '12 năm')
+        while True:
+            pos = goc_phang.find(kim_tim, bat_dau_tim)
+            if pos < 0:
+                break
             end_pos = pos + len(kim_tim) - 1
-            if end_pos < len(map_idx):
-                return (True, map_idx[pos], map_idx[end_pos] + 1)
+            # Kiểm tra ranh giới chữ/số ở 2 đầu để không bao giờ xác thực nhầm '2 năm' trong '12 năm' hay '10' trong '100'
+            prev_ok = (pos == 0) or (not kim_tim[0].isalnum()) or (not goc_phang[pos - 1].isalnum())
+            next_ok = (
+                allow_end_truncation
+                or (end_pos + 1 >= len(goc_phang))
+                or (not kim_tim[-1].isalnum())
+                or (not goc_phang[end_pos + 1].isalnum())
+            )
+            if prev_ok and next_ok and end_pos < len(map_spans):
+                return (True, map_spans[pos][0], map_spans[end_pos][1])
+            bat_dau_tim = pos + 1
+
     return (False, -1, -1)
 
 
+def _chua_cum_tu_doc_lap(van_ban: str, cum_tu: str) -> bool:
+    """Kiểm tra cụm từ xuất hiện độc lập theo ranh giới chữ/số (tránh nuốt clause='1' trong 'Điều 14')."""
+    # Dùng lookbehind/lookahead phủ định \w để đảm bảo không khớp cắt ngang số hoặc từ
+    mau = re.compile(rf"(?<!\w){re.escape(cum_tu)}(?!\w)", flags=re.IGNORECASE)
+    return bool(mau.search(van_ban))
+
+
 def _tao_short_label(article: str, clause: str, point: str, doc_code: str, fallback_title: str) -> str:
-    """Tạo nhãn trích dẫn ngắn gọn chuẩn hiển thị chip UI (không lặp doc_code nếu đã có sẵn)."""
+    """Tạo nhãn trích dẫn ngắn gọn chuẩn hiển thị chip UI (dùng biên từ tránh nuốt số khoản/điểm)."""
     thanh_phan: list[str] = []
     tieu_de_chinh = article if article else fallback_title  # Toán tử if/else rút gọn chọn tên điều khoản chính
     if tieu_de_chinh:
         thanh_phan.append(tieu_de_chinh)
-    if clause and clause.lower() not in tieu_de_chinh.lower():
+    # Chỉ bỏ qua clause nếu clause thực sự đã xuất hiện độc lập trong tieu_de_chinh
+    if clause and not _chua_cum_tu_doc_lap(tieu_de_chinh, clause):
         thanh_phan.append(clause)
-    if point and point.lower() not in tieu_de_chinh.lower():
+    # Chỉ bỏ qua point nếu point thực sự đã xuất hiện độc lập trong tieu_de_chinh
+    if point and not _chua_cum_tu_doc_lap(tieu_de_chinh, point):
         thanh_phan.append(point)
     # Chỉ ghép doc_code nếu chưa có sẵn trong các thành phần trước đó để tránh lặp 2 lần
-    ghep_truoc = " ".join(thanh_phan).lower()
-    if doc_code and doc_code.lower() not in ghep_truoc:
+    ghep_truoc = " ".join(thanh_phan)
+    if doc_code and not _chua_cum_tu_doc_lap(ghep_truoc, doc_code):
         thanh_phan.append(doc_code)
     # Toán tử if/else rút gọn: có thành phần thì nối bằng ' · ', ngược lại dùng nhãn mặc định
     return " · ".join(thanh_phan) if thanh_phan else "Trích dẫn luật"
@@ -380,9 +536,9 @@ def kiem_chung_va_lam_giau_citations(
     parent_chunks: list[dict[str, Any]],
     max_quote_chars: int = 250,
 ) -> tuple[list[dict[str, Any]], list[str], int]:
-    """Lớp hậu kiểm Python: khóa chunk_id thật, điền metadata 13 field từ Qdrant & xác thực quote_snippet."""
+    """Lớp hậu kiểm Python: khóa chunk_id thật, khử trùng sau fallback article & xác thực quote_snippet."""
     # Dict comprehension tạo bảng tra cứu O(1) các chunk_id được phép trích dẫn
-    allowed_map = {str(c["chunk_id"]): c for c in parent_chunks if c.get("chunk_id")}
+    allowed_map = {str(c["chunk_id"]): c for c in parent_chunks if isinstance(c, dict) and c.get("chunk_id")}
     hop_le: list[dict[str, Any]] = []
     bi_loai: list[str] = []
     da_gap: set[tuple[str, str, str, str]] = set()
@@ -400,38 +556,47 @@ def kiem_chung_va_lam_giau_citations(
             bi_loai.append(cid or "<empty>")
             continue
 
-        article = _chuan_hoa_khoang_trang(str(muc.get("article") or ""))
-        clause = _chuan_hoa_khoang_trang(str(muc.get("clause") or ""))
-        point = _chuan_hoa_khoang_trang(str(muc.get("point") or ""))
-        khoa_trung = (cid, article.lower(), clause.lower(), point.lower())
-        if khoa_trung in da_gap:
-            continue
-        da_gap.add(khoa_trung)
-
         nguon = allowed_map[cid]
         payload = nguon.get("payload") or {}
         parent_text = str(payload.get("text") or "")
         orig_law_name = str(payload.get("original_law_name") or "")
-        clause_title = str(payload.get("law_clause_title") or "")
+        clause_title = _chuan_hoa_khoang_trang(str(payload.get("law_clause_title") or ""))
+
+        article = _chuan_hoa_khoang_trang(str(muc.get("article") or ""))
+        clause = _chuan_hoa_khoang_trang(str(muc.get("clause") or ""))
+        point = _chuan_hoa_khoang_trang(str(muc.get("point") or ""))
+        # Toán tử 'or' lấy tiêu đề điều khoản gốc nếu LLM bỏ trống article, rồi mới khử trùng
+        final_article = article or clause_title
+        khoa_trung = (cid, final_article.lower(), clause.lower(), point.lower())
+        if khoa_trung in da_gap:
+            continue
+        da_gap.add(khoa_trung)
+
         # Toán tử 'or' ưu tiên số hiệu trích trực tiếp từ metadata gốc trước khi dùng giá trị LLM
         doc_code = _trich_doc_code(orig_law_name) or _chuan_hoa_khoang_trang(str(muc.get("doc_code") or ""))
         law_name = _chuan_hoa_khoang_trang(str(muc.get("law_name") or "")) or orig_law_name
+        quote_raw_sach = _chuan_hoa_khoang_trang(str(muc.get("quote_snippet") or ""))
+        # Ghi nhận nếu quote bị cắt cứng bởi max_quote_chars để Vòng 3 vẫn cho phép khớp biên cuối bị cắt giữa từ
+        bi_cat_do_dai = len(quote_raw_sach) > max_quote_chars
         # Cú pháp [:max_quote_chars] cắt an toàn đoạn trích nguyên văn tối đa max_quote_chars ký tự
-        quote_snippet = _chuan_hoa_khoang_trang(str(muc.get("quote_snippet") or ""))[:max_quote_chars]
-        quote_ok, q_start, q_end = _tim_vi_tri_trich_dan(parent_text, quote_snippet)
+        quote_snippet = quote_raw_sach[:max_quote_chars]
+        quote_ok, q_start, q_end = _tim_vi_tri_trich_dan(
+            parent_text,
+            quote_snippet,
+            allow_end_truncation=bi_cat_do_dai,
+        )
         if not quote_ok:
             unverified_quote_count += 1
 
-        char_start = int(payload.get("char_start") or 0)
+        char_start = parse_int_safe(payload.get("char_start"), 0)
         hop_le.append(
             {
                 "citation_id": f"{task_id}-c{len(hop_le) + 1}",
                 "chunk_id": cid,
-                "short_label": _tao_short_label(article, clause, point, doc_code, clause_title),
+                "short_label": _tao_short_label(final_article, clause, point, doc_code, clause_title),
                 "law_name": law_name,
                 "doc_code": doc_code,
-                # Toán tử 'or' lấy tiêu đề điều khoản gốc nếu LLM bỏ trống article
-                "article": article or clause_title,
+                "article": final_article,
                 "clause": clause,
                 "point": point,
                 "original_law_name": orig_law_name,
@@ -456,21 +621,22 @@ def kiem_chung_va_lam_giau_citations(
 
 
 def _dung_khung_legal_context(parent_chunks: list[dict[str, Any]], max_chunk_chars: int = 4000) -> str:
-    """Đóng gói tối đa 7 Parent Chunk thành XML <legal_context> an toàn chống Prompt Injection."""
+    """Đóng gói tối đa 7 Parent Chunk thành XML <legal_context> thoát sạch thuộc tính & thẻ giả."""
     dong: list[str] = ["<legal_context>"]
     for idx, muc in enumerate(parent_chunks, start=1):
         payload = muc.get("payload") or {}
-        cid = _thoat_the_xml_gia(str(muc.get("chunk_id") or ""))
-        law = _thoat_the_xml_gia(str(payload.get("original_law_name") or ""))
-        clause = _thoat_the_xml_gia(str(payload.get("law_clause_title") or ""))
-        status = _thoat_the_xml_gia(str(payload.get("status") or ""))
-        issue_date = _thoat_the_xml_gia(str(payload.get("issue_date") or ""))
-        stage = _thoat_the_xml_gia(str(muc.get("source_stage") or ""))
+        # Thoát toàn bộ giá trị thuộc tính XML bằng escape_xml_attr để chống phá dấu ngoặc kép/thẻ mở
+        cid = escape_xml_attr(muc.get("chunk_id") or "")
+        law = escape_xml_attr(payload.get("original_law_name") or "")
+        clause = escape_xml_attr(payload.get("law_clause_title") or "")
+        status = escape_xml_attr(payload.get("status") or "")
+        issue_date = escape_xml_attr(payload.get("issue_date") or "")
+        stage = escape_xml_attr(muc.get("source_stage") or "")
         replaced_from = muc.get("replaced_from_chunk_id")
         # Toán tử if/else rút gọn: chỉ gắn thuộc tính replaces khi chunk này thay thế bản cũ
-        replaces_attr = f' replaces="{_thoat_the_xml_gia(str(replaced_from))}"' if replaced_from else ""
+        replaces_attr = f' replaces="{escape_xml_attr(replaced_from)}"' if replaced_from else ""
 
-        raw_text = _thoat_the_xml_gia(str(payload.get("text") or ""))
+        raw_text = escape_xml_tags(payload.get("text") or "")
         if len(raw_text) > max_chunk_chars:
             # Cú pháp [:max_chunk_chars] giới hạn độ dài từng chunk trong prompt
             raw_text = raw_text[:max_chunk_chars] + "\n...[đã cắt bớt phần cuối quá dài]"
@@ -518,6 +684,10 @@ def _goi_main_llm(
     )
 
     answer_text = str(parsed.get("answer_text") or "").strip()
+    # Cấm tuyệt đối trả chuỗi rỗng từ Main LLM (tránh lọt answer_status='sufficient' với nội dung rỗng)
+    if not answer_text:
+        raise ValueError("Main LLM trả về answer_text rỗng.")
+
     raw_status = str(parsed.get("answer_status") or "sufficient").strip().lower()
     if raw_status not in ("sufficient", "partial", "insufficient"):
         raw_status = "partial"
@@ -603,13 +773,11 @@ def _goi_verifier_agent(
         if final_pass and verdict == "rewrite":
             verdict = "prune"
 
-        raw_kept = parsed.get("kept_citation_chunk_ids")
+        # Chuẩn hóa kept_citation_chunk_ids an toàn (chịu được cả chuỗi đơn lẫn danh sách) và khóa trong allowed_ids
         kept_ids: list[str] = []
-        if isinstance(raw_kept, list):
-            for cid in raw_kept:
-                cid_s = str(cid or "").strip()
-                if cid_s in allowed_ids and cid_s not in kept_ids:
-                    kept_ids.append(cid_s)
+        for cid_s in coerce_str_list(parsed.get("kept_citation_chunk_ids")):
+            if cid_s in allowed_ids and cid_s not in kept_ids:
+                kept_ids.append(cid_s)
 
         # Cú pháp :.1f làm tròn thời gian kiểm duyệt còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
@@ -618,8 +786,8 @@ def _goi_verifier_agent(
             "verdict": verdict,
             "cleaned_answer_text": str(parsed.get("cleaned_answer_text") or "").strip(),
             "kept_citation_chunk_ids": kept_ids,
-            "removed_claims": [str(x).strip() for x in (parsed.get("removed_claims") or []) if str(x).strip()],  # Lọc các ý đã bị loại
-            "issues": [str(x).strip() for x in (parsed.get("issues") or []) if str(x).strip()],  # Lọc danh sách vấn đề
+            "removed_claims": coerce_str_list(parsed.get("removed_claims")),
+            "issues": coerce_str_list(parsed.get("issues")),
             "rewrite_feedback": str(parsed.get("rewrite_feedback") or "").strip(),
             "provider": provider,
             "model": model_name,
@@ -651,7 +819,7 @@ def _ap_dung_cat_bo_kiem_duyet(
     verifier_res: dict[str, Any],
 ) -> tuple[str, list[dict[str, Any]], str, bool]:
     """Áp dụng phán quyết 'prune': giữ duy nhất phần nội dung & citation đã được xác thực căn cứ."""
-    kept_set = set(verifier_res.get("kept_citation_chunk_ids") or [])
+    kept_set = set(coerce_str_list(verifier_res.get("kept_citation_chunk_ids")))
     if kept_set:
         # List comprehension chỉ giữ lại các citation có chunk_id được Verifier xác nhận
         kept_cites = [c for c in draft_result["citations"] if c["chunk_id"] in kept_set]
@@ -669,7 +837,14 @@ def _ap_dung_cat_bo_kiem_duyet(
         )
 
     ans_status = draft_result["answer_status"]
-    if ans_status == "sufficient" and verifier_res.get("removed_claims"):
+    draft_text = str(draft_result.get("answer_text") or "").strip()
+    # Nếu prune loại bỏ claim, giảm số citation hoặc sửa nội dung bản nháp -> hạ sufficient xuống partial
+    da_cat_noi_dung = (
+        bool(verifier_res.get("removed_claims"))
+        or len(kept_cites) < len(draft_result["citations"])
+        or cleaned_text != draft_text
+    )
+    if ans_status == "sufficient" and da_cat_noi_dung:
         ans_status = "partial"
     # Toán tử if/else rút gọn: chỉ cần web search nếu không còn đủ ý trả lời trọn vẹn
     needs_web = ans_status != "sufficient"
@@ -677,7 +852,7 @@ def _ap_dung_cat_bo_kiem_duyet(
 
 
 def _tao_answer_khong_goi_llm(
-    task_res: dict[str, Any],
+    task_res: Any,
     status: str,
     answer_status: str,
     answer_text: str,
@@ -686,15 +861,24 @@ def _tao_answer_khong_goi_llm(
     verify_status: str,
     start: float,
     error_msg: str = "",
+    input_chunk_count: int | None = None,
 ) -> dict[str, Any]:
-    """Tạo JSON chuẩn cho các ca skipped, low_relevance hoặc lỗi nhánh riêng."""
+    """Tạo JSON chuẩn cho các ca skipped, low_relevance hoặc lỗi nhánh riêng (chịu được task_res sai kiểu)."""
+    # Toán tử if/else phòng thủ nếu task_res không phải dict
+    safe_task = task_res if isinstance(task_res, dict) else {}
+    # Nếu caller không truyền số chunk đã cắt thì tính an toàn từ parent_chunks của task_res
+    if input_chunk_count is None:
+        raw_chunks = safe_task.get("parent_chunks")
+        chunk_count = len(raw_chunks) if isinstance(raw_chunks, list) else 0  # Đếm số chunk gốc nếu là list
+    else:
+        chunk_count = input_chunk_count
     # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
-        "task_id": str(task_res.get("task_id") or "t1"),
-        "order": int(task_res.get("order") or 1),
-        "q_main": str(task_res.get("q_main") or ""),
-        "q_policy": str(task_res.get("q_policy") or ""),
+        "task_id": str(safe_task.get("task_id") or "t1"),
+        "order": parse_int_safe(safe_task.get("order"), 1),
+        "q_main": str(safe_task.get("q_main") or ""),
+        "q_policy": str(safe_task.get("q_policy") or ""),
         "status": status,
         "answer_status": answer_status,
         "answer_text": answer_text,
@@ -718,7 +902,7 @@ def _tao_answer_khong_goi_llm(
             "model": "",
             "fallback": False,
             "low_relevance": low_relevance,
-            "input_chunk_count": len(task_res.get("parent_chunks") or []),
+            "input_chunk_count": chunk_count,
             "valid_citation_count": 0,
             "dropped_hallucinated_citations": [],
             "unverified_quote_count": 0,
@@ -736,64 +920,83 @@ def tra_loi_va_kiem_duyet_mot_task(
 ) -> dict[str, Any]:
     """Chạy độc lập Main LLM (6b) -> Hậu kiểm Python -> Kiểm duyệt (6b2) (+ viết lại tối đa 1 lần) cho 1 Qi."""
     start = time.perf_counter()
-    if cfg is None:
-        cfg = load_config()
-    if prompts is None:
-        prompts = load_prompts()
-
-    limits = cfg.get("limits") or {}
-    task_id = str(task_res.get("task_id") or "t1")
-    order = int(task_res.get("order") or 1)
-    q_main = str(task_res.get("q_main") or "").strip()
-    q_policy = str(task_res.get("q_policy") or "")
-    t_status = str(task_res.get("status") or "ok")
-    t_meta = task_res.get("meta") or {}
-    low_rel = bool(t_meta.get("low_relevance", False))
-
-    # Cắt tối đa 7 Parent Chunk của riêng task này
-    max_chunks = int(limits.get("max_chunks_per_task", 7))
-    # Cú pháp [:max_chunks] giữ đúng tối đa max_chunks (7) Parent đầu vào
-    parent_chunks = list(task_res.get("parent_chunks") or [])[:max_chunks]
-
-    # Nhánh 1: task bị chặn từ Node 2/3 -> bỏ qua sạch, 0 tốn token
-    if t_status == "skipped" or not q_main:
-        return _tao_answer_khong_goi_llm(
-            task_res, "skipped", "skipped", "", False, low_rel, "skipped", start
-        )
-
-    # Nhánh 2: Node 3 gắn lỗi kết nối hoặc không có chunk -> cô lập lỗi riêng câu này
-    if t_status == "error" or not parent_chunks:
-        return _tao_answer_khong_goi_llm(
-            task_res, "error", "error",
-            "Không truy xuất được văn bản luật cho câu hỏi này, vui lòng thử lại hoặc chọn Tra cứu sâu Internet.",
-            True, low_rel, "skipped_error", start,
-            error_msg=str(t_meta.get("error") or "Không có Parent Chunk nào từ Node 3."),
-        )
-
-    # Nhánh 3: Câu hỏi ngoài phạm vi kho luật (Cosine < 0.55) -> không ép Main LLM bịa luật
-    if low_rel:
-        return _tao_answer_khong_goi_llm(
-            task_res, "ok", "insufficient",
-            "Chưa tìm thấy căn cứ pháp lý phù hợp trong kho văn bản Luật Giáo dục hiện có. Bạn có thể chọn Tra cứu sâu Internet cho câu hỏi này.",
-            True, True, "skipped_low_relevance", start,
-            error_msg="Độ tương đồng Cosine thấp hơn ngưỡng liên quan.",
-        )
-
-    legal_xml = _dung_khung_legal_context(
-        parent_chunks, max_chunk_chars=int(limits.get("max_chunk_chars_in_prompt", 4000))
-    )
-    # Set comprehension khóa tập chunk_id thật để hậu kiểm cả Main lẫn Verifier
-    allowed_ids = {str(c["chunk_id"]) for c in parent_chunks if c.get("chunk_id")}
-    max_rewrites = max(0, int(limits.get("max_rewrite_attempts", 1)))
-    verifier_enabled = bool((cfg.get("verifier_model") or {}).get("enabled", True))
-
     try:
+        if cfg is None:
+            cfg = load_config()
+        if prompts is None:
+            prompts = load_prompts()
+
+        # Kiểm tra task_res đúng kiểu dict trước khi đọc trường để cô lập hoàn toàn lỗi dữ liệu xấu
+        if not isinstance(task_res, dict):
+            raise TypeError(f"task_res phải là dict, nhận được {type(task_res).__name__}.")
+
+        limits = cfg.get("limits") or {}
+        task_id = str(task_res.get("task_id") or "t1")
+        order = parse_int_safe(task_res.get("order"), 1)
+        q_main = str(task_res.get("q_main") or "").strip()
+        q_policy = str(task_res.get("q_policy") or "")
+        t_status = str(task_res.get("status") or "ok")
+        raw_meta = task_res.get("meta")
+        # Toán tử if/else phòng thủ nếu trường meta không phải dict
+        t_meta = raw_meta if isinstance(raw_meta, dict) else {}
+        low_rel = bool(t_meta.get("low_relevance", False))
+
+        # Cắt tối đa 7 Parent Chunk của riêng task này
+        max_chunks = max(1, parse_int_safe(limits.get("max_chunks_per_task"), 7))
+        raw_chunks = task_res.get("parent_chunks") or []
+        # Cú pháp [:max_chunks] giữ đúng tối đa max_chunks (7) Parent đầu vào
+        parent_chunks = list(raw_chunks)[:max_chunks] if isinstance(raw_chunks, list) else []
+
+        # Nhánh 1: task bị chặn từ Node 2/3 hoặc câu hỏi rỗng -> bỏ qua sạch, 0 tốn token
+        if t_status == "skipped" or not q_main:
+            return _tao_answer_khong_goi_llm(
+                task_res, "skipped", "skipped", "", False, low_rel, "skipped", start,
+                input_chunk_count=len(parent_chunks),
+            )
+
+        # Nhánh 2: Node 3 gắn lỗi kết nối -> cô lập lỗi riêng câu này
+        if t_status == "error":
+            return _tao_answer_khong_goi_llm(
+                task_res, "error", "error",
+                "Không truy xuất được văn bản luật cho câu hỏi này, vui lòng thử lại hoặc chọn Tra cứu sâu Internet.",
+                True, low_rel, "skipped_error", start,
+                error_msg=str(t_meta.get("error") or "Lỗi truy xuất từ Node 3."),
+                input_chunk_count=len(parent_chunks),
+            )
+
+        # Nhánh 3: Câu hỏi ngoài phạm vi kho luật (Cosine < 0.55) -> kiểm tra trước parent_chunks rỗng để không báo nhầm error
+        if low_rel:
+            return _tao_answer_khong_goi_llm(
+                task_res, "ok", "insufficient",
+                "Chưa tìm thấy căn cứ pháp lý phù hợp trong kho văn bản Luật Giáo dục hiện có. Bạn có thể chọn Tra cứu sâu Internet cho câu hỏi này.",
+                True, True, "skipped_low_relevance", start,
+                error_msg="Độ tương đồng Cosine thấp hơn ngưỡng liên quan.",
+                input_chunk_count=len(parent_chunks),
+            )
+
+        # Nhánh 4: Không có Parent Chunk nào từ Node 3 -> cô lập lỗi riêng câu này
+        if not parent_chunks:
+            return _tao_answer_khong_goi_llm(
+                task_res, "error", "error",
+                "Không truy xuất được văn bản luật cho câu hỏi này, vui lòng thử lại hoặc chọn Tra cứu sâu Internet.",
+                True, low_rel, "skipped_error", start,
+                error_msg=str(t_meta.get("error") or "Không có Parent Chunk nào từ Node 3."),
+                input_chunk_count=0,
+            )
+
+        legal_xml = _dung_khung_legal_context(
+            parent_chunks, max_chunk_chars=parse_int_safe(limits.get("max_chunk_chars_in_prompt"), 4000)
+        )
+        # Set comprehension khóa tập chunk_id thật để hậu kiểm cả Main lẫn Verifier
+        allowed_ids = {str(c["chunk_id"]) for c in parent_chunks if isinstance(c, dict) and c.get("chunk_id")}
+        max_rewrites = max(0, parse_int_safe(limits.get("max_rewrite_attempts"), 1))
+        verifier_enabled = bool((cfg.get("verifier_model") or {}).get("enabled", True))
+
         # Bước 6b: Gọi Main LLM lần đầu
         draft = _goi_main_llm(
             task_id, q_main, parent_chunks, legal_xml, prompts, cfg, llm_runner=llm_runner
         )
         all_dropped = list(draft["dropped_ids"])
-        unverified_quotes = draft["unverified_quotes"]
         main_fallback = draft["fallback"]
 
         final_text = draft["answer_text"]
@@ -838,7 +1041,11 @@ def tra_loi_va_kiem_duyet_mot_task(
             })
 
             if not v1["ok"]:
+                # Khi Verifier v1 lỗi -> fail-safe hạ sufficient xuống partial và bật đề xuất tra cứu web
                 verify_info["status"] = "verifier_error"
+                if final_status == "sufficient":
+                    final_status = "partial"
+                needs_web = True
             elif v1["verdict"] == "pass":
                 verify_info["status"] = "pass"
             elif v1["verdict"] == "prune":
@@ -855,42 +1062,54 @@ def tra_loi_va_kiem_duyet_mot_task(
                     llm_runner=llm_runner,
                 )
                 all_dropped.extend(draft_2["dropped_ids"])
-                unverified_quotes = draft_2["unverified_quotes"]
                 main_fallback = main_fallback or draft_2["fallback"]
                 draft = draft_2
                 final_text = draft_2["answer_text"]
                 final_cites = draft_2["citations"]
                 final_status = draft_2["answer_status"]
                 needs_web = final_status != "sufficient"
-
-                # Vòng kiểm duyệt chốt cuối (final_pass=True -> cấm gọi viết lại lần 2)
-                v2 = _goi_verifier_agent(
-                    q_main, legal_xml, draft_2, allowed_ids,
-                    final_pass=True,
-                    prompts=prompts, cfg=cfg, llm_runner=llm_runner,
-                )
                 verify_info["rewrite_attempts"] = rewrite_attempts
-                verify_info["elapsed_ms"] = float(f"{verify_info['elapsed_ms'] + v2['elapsed_ms']:.1f}")  # Cộng tổng thời gian 2 lần kiểm duyệt
-                verify_info["provider"] = v2["provider"]
-                verify_info["model"] = v2["model"]
-                verify_info["fallback"] = verify_info["fallback"] or v2["fallback"]
-                verify_info["removed_claims"] = list(v2["removed_claims"])
-                verify_info["issues"] = list(v2["issues"])
-                verify_info["error"] = v2["error"]
 
-                if not v2["ok"]:
-                    verify_info["status"] = "verifier_error"
-                elif v2["verdict"] == "pass":
-                    verify_info["status"] = "pass_after_rewrite"
+                # Nếu bản viết lại đã trung thực báo insufficient không kèm citation -> bỏ qua gọi Verifier v2
+                if final_status == "insufficient" and not final_cites:
+                    verify_info["status"] = "skipped_insufficient_after_rewrite"
+                    needs_web = True
                 else:
-                    final_text, final_cites, final_status, needs_web = _ap_dung_cat_bo_kiem_duyet(draft_2, v2)
-                    verify_info["status"] = "pruned_after_rewrite"
+                    # Vòng kiểm duyệt chốt cuối (final_pass=True -> cấm gọi viết lại lần 2)
+                    v2 = _goi_verifier_agent(
+                        q_main, legal_xml, draft_2, allowed_ids,
+                        final_pass=True,
+                        prompts=prompts, cfg=cfg, llm_runner=llm_runner,
+                    )
+                    verify_info["elapsed_ms"] = float(f"{verify_info['elapsed_ms'] + v2['elapsed_ms']:.1f}")  # Cộng tổng thời gian 2 lần kiểm duyệt
+                    verify_info["provider"] = v2["provider"]
+                    verify_info["model"] = v2["model"]
+                    verify_info["fallback"] = verify_info["fallback"] or v2["fallback"]
+                    verify_info["error"] = v2["error"]
+
+                    if not v2["ok"]:
+                        # Khi v2 lỗi: giữ nguyên issues của v1 (không ghi đè thành []), hạ sufficient -> partial & bật web search
+                        verify_info["status"] = "verifier_error"
+                        if final_status == "sufficient":
+                            final_status = "partial"
+                        needs_web = True
+                    elif v2["verdict"] == "pass":
+                        verify_info["removed_claims"] = list(v2["removed_claims"])
+                        verify_info["issues"] = list(v2["issues"])
+                        verify_info["status"] = "pass_after_rewrite"
+                    else:
+                        verify_info["removed_claims"] = list(v2["removed_claims"])
+                        verify_info["issues"] = list(v2["issues"])
+                        final_text, final_cites, final_status, needs_web = _ap_dung_cat_bo_kiem_duyet(draft_2, v2)
+                        verify_info["status"] = "pruned_after_rewrite"
 
         # Bảo đảm cuối: không bao giờ để 'sufficient' khi không có bất kỳ citation hợp lệ nào
         if final_status == "sufficient" and not final_cites:
             final_status = "partial"
             needs_web = True
 
+        # Tính lại số trích dẫn chưa khớp nguyên văn từ danh sách final_cites thực tế sau khi prune
+        unverified_quotes = sum(1 for c in final_cites if not c.get("quote_verified"))
         # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
         return {
@@ -953,23 +1172,31 @@ def _tao_summary(
             "error": "",
         }
 
-    # Tùy chọn bỏ qua gọi thêm LLM khi chỉ có 1 câu (tiết kiệm 1–2s và token)
+    # Tùy chọn bỏ qua gọi thêm LLM khi chỉ có 1 câu hoặc khi tắt summary_model (tránh Summarize kép với Node 10a)
     skip_single = bool((cfg.get("limits") or {}).get("skip_summarize_when_single_task", True))
     summary_cfg = cfg.get("summary_model") or {}
     if not summary_cfg.get("enabled", True) or (skip_single and len(active_items) == 1):
-        # List comprehension tạo điểm chính trực tiếp từ kết quả đã kiểm duyệt
+        # List comprehension tạo điểm chính trực tiếp từ kết quả đã kiểm duyệt, cắt gọn theo ranh giới từ
         key_points = [
             {
                 "task_id": str(a["task_id"]),
-                "headline": _chuan_hoa_khoang_trang(str(a.get("answer_text") or ""))[:160],  # Cắt gọn 160 ký tự đầu
+                "headline": trim_at_word_boundary(_chuan_hoa_khoang_trang(str(a.get("answer_text") or "")), 160),
                 "status": str(a.get("answer_status") or ""),
                 "citation_chunk_ids": [str(c["chunk_id"]) for c in (a.get("citations") or [])],  # Lấy đúng chunk_id gốc
             }
             for a in active_items
         ]
+        # Tạo overview_text tất định theo ranh giới từ (tối đa 220 ký tự, không cắt đứt giữa từ)
+        if len(active_items) == 1:
+            overview_raw = _chuan_hoa_khoang_trang(str(active_items[0].get("answer_text") or ""))
+        else:
+            # Generator nối các tiêu đề ngắn không rỗng của từng ý đã trả lời
+            overview_raw = " ".join(kp["headline"] for kp in key_points if kp["headline"])
+        overview_text = trim_at_word_boundary(overview_raw, 220)
         return {
+            # Toán tử if/else phân biệt nhánh skipped_single (1 câu) và nhánh disabled (tắt LLM Summarize)
             "status": "skipped_single" if len(active_items) == 1 else "disabled",
-            "overview_text": key_points[0]["headline"] if len(key_points) == 1 else "",  # Giữ tóm tắt dòng đầu khi chỉ có 1 câu
+            "overview_text": overview_text,
             "key_points": key_points,
             "needs_web_search_task_ids": needs_web_ids,
             "provider": "none",
@@ -1008,21 +1235,29 @@ def _tao_summary(
             str(a["task_id"]): {str(c["chunk_id"]) for c in (a.get("citations") or [])}
             for a in active_items
         }
+        # Dict comprehension khóa trạng thái gốc của từng task để Summarize LLM không ghi đè insufficient -> sufficient
+        status_by_task = {str(a["task_id"]): str(a.get("answer_status") or "") for a in active_items}
+
         key_points: list[dict[str, Any]] = []
-        for kp in (parsed.get("key_points") or []):
-            if not isinstance(kp, dict):
-                continue
-            tid = str(kp.get("task_id") or "").strip()
-            if tid not in allowed_by_task:
-                continue
-            # List comprehension chỉ giữ các chunk_id có thật trong câu trả lời đã kiểm duyệt
-            safe_ids = [str(cid) for cid in (kp.get("citation_chunk_ids") or []) if str(cid) in allowed_by_task[tid]]
-            key_points.append({
-                "task_id": tid,
-                "headline": _chuan_hoa_khoang_trang(str(kp.get("headline") or "")),
-                "status": str(kp.get("status") or ""),
-                "citation_chunk_ids": safe_ids,
-            })
+        raw_kps = parsed.get("key_points")
+        # Chỉ duyệt khi key_points trả về là danh sách hợp lệ
+        if isinstance(raw_kps, list):
+            for kp in raw_kps:
+                if not isinstance(kp, dict):
+                    continue
+                tid = str(kp.get("task_id") or "").strip()
+                if tid not in allowed_by_task:
+                    continue
+                # Chuẩn hóa citation_chunk_ids an toàn (chịu cả str đơn) và chỉ giữ ID có thật
+                raw_cids = coerce_str_list(kp.get("citation_chunk_ids"))
+                # List comprehension giữ đúng các chunk_id đã được kiểm duyệt của task này
+                safe_ids = [cid for cid in raw_cids if cid in allowed_by_task[tid]]
+                key_points.append({
+                    "task_id": tid,
+                    "headline": _chuan_hoa_khoang_trang(str(kp.get("headline") or "")),
+                    "status": status_by_task[tid],
+                    "citation_chunk_ids": safe_ids,
+                })
 
         # Cú pháp :.1f làm tròn thời gian Summarize còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
@@ -1059,12 +1294,27 @@ def _kiem_tra_gate_va_meta(
     start: float,
 ) -> dict[str, Any]:
     """Agentic Gate tất định (0 token): xác nhận đủ N/N câu trong List đã xong và tổng hợp node6_meta."""
-    # List comprehension gom danh sách task_id kỳ vọng từ Node 3
-    expected_ids = [str(t.get("task_id") or "") for t in expected_tasks if t.get("task_id")]
+    # Chuẩn hóa danh sách task_id kỳ vọng (tự điền mặc định 't{order}' nếu task thiếu task_id khớp tra_loi_va_kiem_duyet_mot_task)
+    expected_ids: list[str] = []
+    for idx, t in enumerate(expected_tasks, start=1):
+        if isinstance(t, dict):
+            raw_tid = str(t.get("task_id") or "").strip()
+            # Toán tử if/else tự sinh task_id dự phòng giống hệt tra_loi_va_kiem_duyet_mot_task
+            tid = raw_tid if raw_tid else f"t{parse_int_safe(t.get('order'), idx)}"
+            expected_ids.append(tid)
+        else:
+            expected_ids.append(f"t{idx}")
+
+    # Loại trùng expected_ids nhưng giữ nguyên thứ tự để tính pending_ids rõ ràng
+    unique_expected_ids: list[str] = []
+    for tid in expected_ids:
+        if tid not in unique_expected_ids:
+            unique_expected_ids.append(tid)
+
     # Set comprehension gom các task_id duy nhất đã có câu trả lời
-    completed_ids = {str(a.get("task_id") or "") for a in answer_items if a.get("task_id")}
-    # List comprehension tìm bất kỳ task_id nào còn thiếu
-    pending_ids = [tid for tid in expected_ids if tid not in completed_ids]
+    completed_ids = {str(a.get("task_id") or "") for a in answer_items if isinstance(a, dict) and a.get("task_id")}
+    # List comprehension tìm bất kỳ task_id kỳ vọng nào còn thiếu
+    pending_ids = [tid for tid in unique_expected_ids if tid not in completed_ids]
 
     suff = part = insuff = skip = err = web_n = total_cites = total_dropped = 0
     for a in answer_items:
@@ -1083,14 +1333,21 @@ def _kiem_tra_gate_va_meta(
         if a.get("needs_web_search"):
             web_n += 1
         m = a.get("meta") or {}
-        total_cites += int(m.get("valid_citation_count") or 0)
+        total_cites += parse_int_safe(m.get("valid_citation_count"), 0)
         total_dropped += len(m.get("dropped_hallucinated_citations") or [])
+
+    # Xác định hoàn tất toàn bộ chỉ khi không thiếu task_id nào VÀ đủ tổng số bản ghi kỳ vọng (kể cả ca trùng task_id)
+    all_done = (
+        len(pending_ids) == 0
+        and len(completed_ids & set(unique_expected_ids)) == len(unique_expected_ids)
+        and len(answer_items) >= len(expected_ids)
+    )
 
     if not expected_ids:
         status = "empty_input"
-    elif skip == len(answer_items):
+    elif answer_items and skip == len(answer_items) and all_done:
         status = "all_skipped"
-    elif err == 0 and not pending_ids:
+    elif err == 0 and all_done:
         status = "ok"
     elif (suff + part + insuff) > 0:
         status = "partial_ok"
@@ -1103,7 +1360,7 @@ def _kiem_tra_gate_va_meta(
         "status": status,
         "expected_task_count": len(expected_ids),
         "completed_task_count": len(completed_ids),
-        "all_tasks_done": len(pending_ids) == 0 and len(completed_ids) == len(expected_ids),
+        "all_tasks_done": all_done,
         "pending_task_ids": pending_ids,
         "sufficient_count": suff,
         "partial_count": part,
@@ -1123,23 +1380,38 @@ def luu_ket_qua_json(
     turn_id: str = "",
     cfg: dict[str, Any] | None = None,
 ) -> Path | None:
-    """Lưu JSON kết quả từng câu & summary theo phiên (khử ký tự nguy hiểm chống path traversal)."""
+    """Lưu JSON kết quả từng câu & summary theo phiên+lượt (chống path traversal, tên dài >255, va chạm và bỏ qua guest-)."""
     if cfg is None:
         cfg = load_config()
     limits = cfg.get("limits") or {}
     if not limits.get("save_json_log", True):
         return None
 
-    safe_sid = re.sub(r"[^A-Za-z0-9_\-]", "_", str(session_id or "").strip())
-    if not safe_sid:
+    raw_sid = normalize_vn_text(session_id).strip()
+    # Bỏ qua ghi log đĩa khi session_id rỗng hoặc phiên Khách (guest-)
+    if not raw_sid or raw_sid.lower().startswith("guest-"):
         return None
-    log_dir = PROJECT_ROOT / str(limits.get("json_log_dir") or "ingestion_chunk/output/answer_sessions")
+
+    # Toán tử 'or' dùng timestamp giờ VN làm turn_id mặc định nếu caller không truyền
+    resolved_turn = normalize_vn_text(turn_id).strip() or datetime.now(_VN_TZ).strftime("turn-%Y%m%d%H%M%S")
+    # Tạo tên tệp an toàn kèm turn_id và hash 8 ký tự chống tên dài >255, va chạm '../a' vs '..\a' và ghi đè lượt 1
+    ten_tep = safe_log_filename(f"{raw_sid}__{resolved_turn}", suffix=".json", max_prefix=64)
+
+    raw_log_dir = str(limits.get("json_log_dir") or "ingestion_chunk/output/answer_sessions")
+    log_dir_path = Path(raw_log_dir)
+    # Toán tử if/else giữ nguyên đường dẫn tuyệt đối (VD: tempdir khi test), nối PROJECT_ROOT với đường dẫn tương đối
+    log_dir = log_dir_path if log_dir_path.is_absolute() else (PROJECT_ROOT / log_dir_path)
     log_dir.mkdir(parents=True, exist_ok=True)
-    tep = log_dir / f"{safe_sid}.json"
+    log_dir_resolved = log_dir.resolve()
+    tep = log_dir / ten_tep
+    # Xác nhận tuyệt đối tệp đích nằm bên trong thư mục log_dir (chống path traversal)
+    if not tep.resolve().is_relative_to(log_dir_resolved):
+        raise ValueError(f"Đường dẫn tệp log nằm ngoài thư mục cho phép: {tep}")
+
+    safe_sid_label = re.sub(r"[^A-Za-z0-9_\-]", "_", raw_sid)[:64] or "session"  # Cắt gọn nhãn session_id trong bản ghi
     record = {
-        "session_id": safe_sid,
-        # Toán tử 'or' dùng timestamp giờ VN làm turn_id mặc định nếu caller không truyền
-        "turn_id": str(turn_id or datetime.now(_VN_TZ).strftime("turn-%Y%m%d%H%M%S")),
+        "session_id": safe_sid_label,
+        "turn_id": resolved_turn,
         "saved_at": datetime.now(_VN_TZ).isoformat(timespec="seconds"),
         "answer_items": output.get("answer_items") or [],
         "summary": output.get("summary"),
@@ -1155,14 +1427,15 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     cfg = load_config()
     prompts = load_prompts()
     tasks = list(state.get("task_retrieval_results") or [])
+    # Thống nhất contract summary khi đầu vào rỗng giống build_node6_graph
     if not tasks:
         return {
             "answer_items": [],
-            "summary": None,
+            "summary": _tao_summary([], cfg=cfg, prompts=prompts, llm_runner=llm_runner),
             "node6_meta": _kiem_tra_gate_va_meta([], [], start),
         }
 
-    max_workers = max(1, int((cfg.get("limits") or {}).get("max_workers", 5)))
+    max_workers = max(1, parse_int_safe((cfg.get("limits") or {}).get("max_workers"), 5))
     ket_qua: list[dict[str, Any]] = []
     if len(tasks) == 1:
         ket_qua.append(tra_loi_va_kiem_duyet_mot_task(tasks[0], cfg=cfg, prompts=prompts, llm_runner=llm_runner))
@@ -1174,17 +1447,21 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
             for fut in futures:
                 ket_qua.append(fut.result())
 
-    # Sắp xếp đúng thứ tự t1..tN (lambda lấy khóa "order")
-    ket_qua.sort(key=lambda muc: int(muc.get("order", 0)))
+    # Sắp xếp đúng thứ tự t1..tN (lambda dùng parse_int_safe cho khóa "order")
+    ket_qua.sort(key=lambda muc: parse_int_safe(muc.get("order"), 0))
     summary = _tao_summary(ket_qua, cfg=cfg, prompts=prompts, llm_runner=llm_runner)
     meta = _kiem_tra_gate_va_meta(tasks, ket_qua, start)
     out = {"answer_items": ket_qua, "summary": summary, "node6_meta": meta}
 
     session_id = str(state.get("session_id") or "").strip()
     if session_id:
-        saved = luu_ket_qua_json(out, session_id=session_id, turn_id=str(state.get("turn_id") or ""), cfg=cfg)
-        if saved is not None:
-            meta["saved_json_path"] = str(saved)
+        # Bọc try/except OSError để lỗi ghi log đĩa không bao giờ làm crash phản hồi sau khi đã tốn token LLM
+        try:
+            saved = luu_ket_qua_json(out, session_id=session_id, turn_id=str(state.get("turn_id") or ""), cfg=cfg)
+            if saved is not None:
+                meta["saved_json_path"] = str(saved)
+        except OSError as log_err:
+            meta["json_log_error"] = str(log_err)
     return out
 
 
@@ -1225,7 +1502,7 @@ def build_node6_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
         tasks = list(state.get("task_retrieval_results") or [])
         sorted_items = list(state.get("raw_answer_items") or [])
         # lambda sắp xếp danh sách câu trả lời theo đúng thứ tự order ban đầu
-        sorted_items.sort(key=lambda muc: int(muc.get("order", 0)))
+        sorted_items.sort(key=lambda muc: parse_int_safe(muc.get("order"), 0))
 
         summary = _tao_summary(sorted_items, cfg=cfg, prompts=prompts, llm_runner=llm_runner)
         meta = _kiem_tra_gate_va_meta(tasks, sorted_items, started_at)
@@ -1233,9 +1510,13 @@ def build_node6_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
 
         session_id = str(state.get("session_id") or "").strip()
         if session_id:
-            saved = luu_ket_qua_json(out, session_id=session_id, turn_id=str(state.get("turn_id") or ""), cfg=cfg)
-            if saved is not None:
-                meta["saved_json_path"] = str(saved)
+            # Bọc try/except OSError để lỗi ghi log đĩa không bao giờ làm crash graph sau khi đã tốn token LLM
+            try:
+                saved = luu_ket_qua_json(out, session_id=session_id, turn_id=str(state.get("turn_id") or ""), cfg=cfg)
+                if saved is not None:
+                    meta["saved_json_path"] = str(saved)
+            except OSError as log_err:
+                meta["json_log_error"] = str(log_err)
         return out
 
     workflow = StateGraph(Node6State)

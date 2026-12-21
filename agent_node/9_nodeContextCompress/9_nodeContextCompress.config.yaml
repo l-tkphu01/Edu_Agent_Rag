@@ -1,6 +1,6 @@
 node_name: 9_nodeContextCompress
 node_type: llm
-enabled: true
+enabled: false
 
 model:
   model_name: gpt-4o-mini

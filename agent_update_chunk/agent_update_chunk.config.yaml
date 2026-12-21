@@ -13,6 +13,7 @@ model:
   top_p: 1.0
   timeout_sec: 15                      # Quá 15 giây chưa phản hồi sẽ kích hoạt fallback
   max_retries: 0                       # Giữ 0 để không cộng dồn thời gian vượt quá 15 giây
+  reasoning_enabled: false             # Tắt reasoning trên OpenRouter để tránh đốt token gây cắt cụt JSON/tool_calls
 
 # Model dự phòng: DeepSeek Platform (CHỈ fallback khi primary quá timeout 15s)
 fallback_model:

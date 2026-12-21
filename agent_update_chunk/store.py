@@ -19,12 +19,15 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-# Thêm thư mục ingestion_chunk vào sys.path để tái sử dụng chuẩn UUIDv5, BM25 và schema 13/5 field
+# Thêm thư mục gốc và ingestion_chunk vào sys.path để tái sử dụng tiện ích dùng chung, UUIDv5, BM25 và schema 13/5 field
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _INGESTION_DIR = _PROJECT_ROOT / "ingestion_chunk"
-if str(_INGESTION_DIR) not in sys.path:
-    sys.path.insert(0, str(_INGESTION_DIR))
+# Duyệt từng đường dẫn cần thiết để bảo đảm import hoạt động dù chạy từ thư mục nào
+for _duong_dan in (str(_PROJECT_ROOT), str(_INGESTION_DIR)):
+    if _duong_dan not in sys.path:
+        sys.path.insert(0, _duong_dan)
 
+from agent_node.backend_utils import normalize_vn_text
 from bm25_vietnamese import ma_hoa_bm25_sparse, tao_chuoi_dau_vao_vector
 from legal_chunker import (
     PARENT_REQUIRED_KEYS,
@@ -61,43 +64,83 @@ def trich_so_hieu_tu_ten_luat(original_law_name: str) -> str:
 
 
 def _tach_so_dieu_khoan_tu_title(law_clause_title: str) -> tuple[str | None, str | None]:
-    """Tách số Điều và số Khoản (nếu có) từ law_clause_title (VD: 'Điều 35 - Khoản 4' -> ('35', '4'))."""
+    """Tách số Điều và số Khoản (nếu có) từ law_clause_title (hỗ trợ cả Unicode NFD/NFC và không dấu)."""
     dieu: str | None = None
     khoan: str | None = None
+    # Chuẩn hóa NFC rồi bỏ dấu tiếng Việt trước khi khớp regex để xử lý chuẩn cả tổ hợp NFD
+    tieu_de_khong_dau = bo_dau_tieng_viet(normalize_vn_text(law_clause_title))
 
-    khop_dieu = re.search(r"(?:Điều|Dieu)\s+(\d+[a-zđ]?)", law_clause_title, flags=re.IGNORECASE)
+    # Tìm số Điều theo ranh giới từ (VD: "dieu 6", "dieu 35a")
+    khop_dieu = re.search(r"\bdieu\s+(\d+[a-z]?)\b", tieu_de_khong_dau)
     if khop_dieu:
-        dieu = bo_dau_tieng_viet(khop_dieu.group(1))
+        dieu = khop_dieu.group(1)
 
-    khop_khoan = re.search(r"(?:Khoản|Khoan)\s+(\d+[a-zđ]?)", law_clause_title, flags=re.IGNORECASE)
+    # Tìm số Khoản theo ranh giới từ (VD: "khoan 2", "khoan 3a")
+    khop_khoan = re.search(r"\bkhoan\s+(\d+[a-z]?)\b", tieu_de_khong_dau)
     if khop_khoan:
-        khoan = bo_dau_tieng_viet(khop_khoan.group(1))
+        khoan = khop_khoan.group(1)
 
     return (dieu, khoan)
 
 
 def _chuan_hoa_so_dieu_input(article_no: str | None) -> str | None:
-    """Làm sạch tham số article_no từ DeepSeek (VD: 'Điều 66' hoặc '66' -> '66')."""
+    """Làm sạch tham số article_no từ DeepSeek (VD: 'Điều 6.' hoặc '66:' -> '6', '66')."""
+    # Nếu caller không truyền số Điều thì trả về None
     if article_no is None:
         return None
-    sach = bo_dau_tieng_viet(str(article_no))
+    sach = bo_dau_tieng_viet(normalize_vn_text(article_no))
     # Gỡ chữ "dieu " ở đầu nếu LLM truyền cả chữ "Điều 66" thay vì chỉ "66"
     sach = re.sub(r"^dieu\s+", "", sach).strip()
+    # Loại bỏ dấu chấm, hai chấm hoặc gạch ngang thừa ở cuối (VD: "6." -> "6")
+    sach = sach.rstrip(".:- ").strip()
+    # Nếu rỗng sau khi làm sạch thì trả về None
     if not sach:
         return None
     return sach
 
 
 def _chuan_hoa_so_khoan_input(clause_no: str | None) -> str | None:
-    """Làm sạch tham số clause_no từ DeepSeek (VD: 'Khoản 3' hoặc '3' -> '3')."""
+    """Làm sạch tham số clause_no từ DeepSeek (VD: 'Khoản 3.' hoặc '3:' -> '3')."""
+    # Nếu caller không truyền số Khoản thì trả về None
     if clause_no is None:
         return None
-    sach = bo_dau_tieng_viet(str(clause_no))
+    sach = bo_dau_tieng_viet(normalize_vn_text(clause_no))
     # Gỡ chữ "khoan " ở đầu nếu LLM truyền cả chữ "Khoản 3"
     sach = re.sub(r"^khoan\s+", "", sach).strip()
+    # Loại bỏ dấu chấm, hai chấm hoặc gạch ngang thừa ở cuối (VD: "3." -> "3")
+    sach = sach.rstrip(".:- ").strip()
+    # Nếu rỗng sau khi làm sạch thì trả về None
     if not sach:
         return None
     return sach
+
+
+def _chunk_thuoc_luat_chinh_xac(parent: dict[str, Any], law_slug: str) -> bool:
+    """Kiểm tra chính xác 1 Parent Chunk thuộc đúng văn bản law_slug (chống đụng độ tiền tố ngắn).
+
+    Ưu tiên so khớp chính xác số hiệu trong ngoặc đơn cuối original_law_name trước;
+    chỉ fallback sang chunk_id theo ranh giới cấu trúc khi không có số hiệu trong tên luật.
+    """
+    # Từ chối ngay law_slug rỗng để không bao giờ khớp nhầm văn bản lạ
+    if not law_slug:
+        return False
+
+    # Cách 1 (ưu tiên): Khớp chính xác số hiệu trong ngoặc đơn cuối original_law_name
+    # Toán tử 'or ""' tránh None khi đọc original_law_name
+    so_hieu_cuoi = trich_so_hieu_tu_ten_luat(str(parent.get("original_law_name") or ""))
+    if so_hieu_cuoi:
+        return chuan_hoa_so_hieu_thanh_slug(so_hieu_cuoi) == law_slug
+
+    # Cách 2 (fallback khi original_law_name không ghi số hiệu trong ngoặc):
+    # Bắt buộc khớp đúng ranh giới hậu tố điều/phụ lục/chương/mục/parent sau law_slug
+    cid = str(parent.get("chunk_id") or "").lower()
+    return bool(re.match(rf"^{re.escape(law_slug)}-(?:d\d+|pl|chuong|muc|parent)", cid))
+
+
+def _la_parent_payload(payload: dict[str, Any] | None) -> bool:
+    """Kiểm tra payload lấy từ Qdrant có đúng là Parent Chunk (không chứa parent_chunk_id) hay không."""
+    # Parent Chunk theo hợp đồng 13 field luôn KHÔNG có khóa parent_chunk_id (hoặc bằng None)
+    return bool(payload) and payload.get("parent_chunk_id") is None
 
 
 def _tach_token_khong_dau(van_ban: str) -> list[str]:
@@ -197,22 +240,8 @@ class MockInMemoryChunkStore:
         return cls(parent_chunks=cac_parent, semantic_chunks=cac_semantic)
 
     def _chunk_thuoc_luat(self, parent: dict[str, Any], law_slug: str) -> bool:
-        """Kiểm tra chính xác 1 Parent Chunk có đúng thuộc văn bản mang số hiệu law_slug hay không.
-
-        CỐ Ý KHÔNG tìm chuỗi con trong toàn bộ original_law_name để tránh nhầm
-        'Sửa đổi Thông tư 29/2024 (19/2026/TT-BGDĐT)' thành văn bản '29/2024/TT-BGDĐT'.
-        """
-        cid = str(parent.get("chunk_id") or "").lower()
-        # Cách 1: Khớp tiền tố chunk_id (VD: "29-2024-tt-bgddt-d6-parent" bắt đầu bằng "29-2024-tt-bgddt-")
-        if cid.startswith(f"{law_slug}-"):
-            return True
-
-        # Cách 2: Khớp chính xác số hiệu trong ngoặc đơn cuối original_law_name
-        so_hieu_cuoi = trich_so_hieu_tu_ten_luat(str(parent.get("original_law_name") or ""))
-        if so_hieu_cuoi and chuan_hoa_so_hieu_thanh_slug(so_hieu_cuoi) == law_slug:
-            return True
-
-        return False
+        """Kiểm tra chính xác 1 Parent Chunk có đúng thuộc văn bản mang số hiệu law_slug hay không."""
+        return _chunk_thuoc_luat_chinh_xac(parent, law_slug)
 
     def find_exact(
         self,
@@ -348,6 +377,10 @@ class MockInMemoryChunkStore:
         """Kiểm tra nhanh 1 Parent Chunk có tồn tại trong kho không (không ghi vào tool call_history)."""
         return chunk_id in self.parents
 
+    def point_exists(self, chunk_id: str) -> bool:
+        """Kiểm tra một điểm bất kỳ (Parent hoặc Semantic) có đang tồn tại trong kho RAM không."""
+        return (chunk_id in self.parents) or (chunk_id in self.semantics)
+
     def get_parent_silent(self, chunk_id: str) -> dict[str, Any] | None:
         """Đọc Parent Chunk nội bộ (cho validator/applier, không tính là lượt gọi tool của DeepSeek)."""
         tim_thay = self.parents.get(chunk_id)
@@ -445,7 +478,9 @@ class QdrantChunkStore:
         dense_vector_name: str = "dense",
         sparse_vector_name: str = "bm25",
         embedding_config: dict[str, Any] | None = None,
+        upsert_batch_size: int = 64,
     ):
+        """Khởi tạo kết nối QdrantChunkStore với cấu hình collection, vector và kích thước lô upsert."""
         from qdrant_client import QdrantClient
 
         self.is_mock = False
@@ -453,7 +488,8 @@ class QdrantChunkStore:
         self.collection_name = collection_name
         self.dense_vector_name = dense_vector_name
         self.sparse_vector_name = sparse_vector_name
-        self.embedding_config = embedding_config or {}  # Cấu hình nhúng OpenRouter bge-m3 khi upsert thật
+        self.embedding_config = embedding_config or {}  # Toán tử 'or {}' dùng dict rỗng khi chưa truyền cấu hình nhúng
+        self.upsert_batch_size = max(1, int(upsert_batch_size))
         self.client = QdrantClient(url=qdrant_url, timeout=30)
         self.call_history: list[dict[str, Any]] = []
 
@@ -490,13 +526,7 @@ class QdrantChunkStore:
 
     def _chunk_thuoc_luat(self, parent: dict[str, Any], law_slug: str) -> bool:
         """Kiểm tra chính xác 1 Parent Chunk có đúng thuộc văn bản mang số hiệu law_slug hay không."""
-        cid = str(parent.get("chunk_id") or "").lower()
-        if cid.startswith(f"{law_slug}-"):
-            return True
-        so_hieu_cuoi = trich_so_hieu_tu_ten_luat(str(parent.get("original_law_name") or ""))
-        if so_hieu_cuoi and chuan_hoa_so_hieu_thanh_slug(so_hieu_cuoi) == law_slug:
-            return True
-        return False
+        return _chunk_thuoc_luat_chinh_xac(parent, law_slug)
 
     def find_exact(
         self,
@@ -610,7 +640,7 @@ class QdrantChunkStore:
         return ket_qua
 
     def get_by_id(self, chunk_id: str) -> dict[str, Any] | None:
-        """Tra cứu O(1) trọn vẹn 13 field của 1 Parent Chunk trên Qdrant qua UUIDv5."""
+        """Tra cứu O(1) trọn vẹn 13 field của 1 Parent Chunk trên Qdrant qua UUIDv5 (loại trừ Semantic)."""
         point_id = tao_uuid5_tu_chunk_id(chunk_id)
         cac_diem = self.client.retrieve(
             collection_name=self.collection_name,
@@ -618,14 +648,27 @@ class QdrantChunkStore:
             with_payload=True,
             with_vectors=False,
         )
-        found = bool(cac_diem and cac_diem[0].payload)
+        # Kiểm tra đúng là Parent Chunk (không có parent_chunk_id) để không trả nhầm Semantic Chunk
+        found = bool(cac_diem and _la_parent_payload(cac_diem[0].payload))
         self.call_history.append({"tool": "get_chunk_full_text", "args": {"chunk_id": chunk_id}, "found": found})
+        # Nếu không tồn tại hoặc là Semantic Chunk thì trả về None
         if not found:
             return None
         return dict(cac_diem[0].payload)
 
     def has_parent(self, chunk_id: str) -> bool:
-        """Kiểm tra nhanh 1 Parent Chunk có tồn tại trên Qdrant không (không ghi tool call_history)."""
+        """Kiểm tra 1 Parent Chunk có tồn tại trên Qdrant không (đọc payload để không nhận nhầm Semantic)."""
+        point_id = tao_uuid5_tu_chunk_id(chunk_id)
+        cac_diem = self.client.retrieve(
+            collection_name=self.collection_name,
+            ids=[point_id],
+            with_payload=True,
+            with_vectors=False,
+        )
+        return bool(cac_diem and _la_parent_payload(cac_diem[0].payload))
+
+    def point_exists(self, chunk_id: str) -> bool:
+        """Kiểm tra điểm bất kỳ (Parent hoặc Semantic) có tồn tại trên Qdrant không (phục vụ rollback set_payload)."""
         point_id = tao_uuid5_tu_chunk_id(chunk_id)
         cac_diem = self.client.retrieve(
             collection_name=self.collection_name,
@@ -636,7 +679,7 @@ class QdrantChunkStore:
         return len(cac_diem) > 0
 
     def get_parent_silent(self, chunk_id: str) -> dict[str, Any] | None:
-        """Đọc Parent Chunk nội bộ từ Qdrant (cho validator/applier)."""
+        """Đọc Parent Chunk nội bộ từ Qdrant (loại trừ Semantic Chunk, không ghi call_history)."""
         point_id = tao_uuid5_tu_chunk_id(chunk_id)
         cac_diem = self.client.retrieve(
             collection_name=self.collection_name,
@@ -644,7 +687,8 @@ class QdrantChunkStore:
             with_payload=True,
             with_vectors=False,
         )
-        if not cac_diem or not cac_diem[0].payload:
+        # Chỉ trả về nếu điểm tồn tại và đúng là Parent Chunk (parent_chunk_id is None)
+        if not cac_diem or not _la_parent_payload(cac_diem[0].payload):
             return None
         return dict(cac_diem[0].payload)
 
@@ -765,7 +809,8 @@ class QdrantChunkStore:
                 )
 
         # Nhúng và upsert theo lô để an toàn khi nạp văn bản có nhiều điều khoản
-        batch_size = max(1, int(self.embedding_config.get("batch_size", 64)))
+        # Toán tử 'or' ưu tiên batch_size từ embedding_config, sau đó tới upsert_batch_size rồi mặc định 64
+        batch_size = max(1, int(self.embedding_config.get("batch_size") or getattr(self, "upsert_batch_size", 64) or 64))
         for chi_so in range(0, len(tat_ca), batch_size):
             # Cú pháp [chi_so : chi_so + batch_size] lấy đúng 1 lô phần tử liên tiếp
             lo_item = tat_ca[chi_so : chi_so + batch_size]

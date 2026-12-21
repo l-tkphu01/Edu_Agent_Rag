@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -89,11 +90,15 @@ def goi_openrouter_embedding_batch(
     cau_hinh_emb: dict[str, Any],
     api_key: str,
 ) -> list[list[float]]:
-    """Gọi OpenRouter Embeddings API (`baai/bge-m3`) cho 1 batch văn bản và kiểm tra đủ 1024 chiều."""
+    """Gọi OpenRouter Embeddings API (`baai/bge-m3`) cho 1 batch văn bản và kiểm tra đủ 1024 chiều hữu hạn."""
     url = str(cau_hinh_emb["api_address"])
     model_name = str(cau_hinh_emb["model_name"])
     so_chieu_ky_vong = int(cau_hinh_emb["dimensions"])
-    timeout_sec = int(cau_hinh_emb["timeout_sec"])
+    # Giữ kiểu float cho timeout để không làm tròn <1s (VD: 0.5s) thành 0
+    timeout_sec = float(cau_hinh_emb["timeout_sec"])
+    # Chặn timeout <= 0 trước khi gọi requests.post
+    if timeout_sec <= 0.0:
+        raise ValueError(f"timeout_sec phải lớn hơn 0, nhận được: {timeout_sec}")
     max_retries = int(cau_hinh_emb["max_retries"])
     backoff_sec = float(cau_hinh_emb["retry_backoff_sec"])
 
@@ -109,37 +114,59 @@ def goi_openrouter_embedding_batch(
     }
 
     loi_cuoi: Exception | None = None
+    # Lặp tối đa (max_retries + 1) lần đối với lỗi tạm thời (mạng, timeout, HTTP 429, HTTP >= 500)
     for lan_thu in range(1, max_retries + 2):
+        # Thực thi gọi HTTP và phân loại rõ lỗi client vĩnh viễn với lỗi mạng/server tạm thời
         try:
             phan_hoi = requests.post(url, headers=headers, json=payload, timeout=timeout_sec)
-            if phan_hoi.status_code != 200:
-                raise RuntimeError(
-                    f"OpenRouter Embeddings lỗi HTTP {phan_hoi.status_code}: {phan_hoi.text[:300]}"
-                )
+            ma_http = int(phan_hoi.status_code)
+            # Kiểm tra mã trạng thái HTTP khác 200
+            if ma_http != 200:
+                # Cú pháp [:300] cắt gọn nội dung phản hồi lỗi tránh log quá dài
+                thong_bao = f"OpenRouter Embeddings lỗi HTTP {ma_http}: {phan_hoi.text[:300]}"
+                # Không retry trên lỗi client vĩnh viễn (400/401/403/404...); chỉ retry 429 và >= 500
+                if ma_http != 429 and ma_http < 500:
+                    raise RuntimeError(thong_bao)
+                raise ConnectionError(thong_bao)
 
             du_lieu = phan_hoi.json()
+            # Toán tử 'or []' phòng trường hợp trường data bị thiếu hoặc None
             danh_sach_data = du_lieu.get("data") or []
+            # Đối chiếu số lượng vector trả về với số văn bản gửi lên
             if len(danh_sach_data) != len(danh_sach_van_ban):
                 raise ValueError(
                     f"Số vector trả về ({len(danh_sach_data)}) không khớp số văn bản gửi lên ({len(danh_sach_van_ban)})."
                 )
 
-            # Sắp xếp đúng theo trường index mà API trả về (lambda x: x["index"] lấy thứ tự gốc)
+            # Sắp xếp đúng theo trường index mà API trả về (lambda x: int(x.get("index", 0)) lấy thứ tự gốc)
             danh_sach_data.sort(key=lambda x: int(x.get("index", 0)))
             cac_vector: list[list[float]] = []
+            # Kiểm tra từng vector đạt đủ kích thước chiều và toàn bộ phần tử là số thực hữu hạn
             for muc in danh_sach_data:
+                # Toán tử 'or []' phòng trường hợp trường embedding rỗng/None
                 vec = muc.get("embedding") or []
                 if len(vec) != so_chieu_ky_vong:
                     raise ValueError(
                         f"Số chiều vector thực tế ({len(vec)}) khác chuẩn {so_chieu_ky_vong} của {model_name}!"
                     )
-                cac_vector.append(vec)
+                vec_sach: list[float] = []
+                # Duyệt từng tọa độ để chặn bool, kiểu lạ hoặc NaN/inf
+                for phan_tu in vec:
+                    if isinstance(phan_tu, bool) or not isinstance(phan_tu, (int, float)) or not math.isfinite(phan_tu):
+                        raise ValueError(f"Vector trả về từ {model_name} chứa giá trị không hữu hạn: {phan_tu!r}.")
+                    vec_sach.append(float(phan_tu))
+                cac_vector.append(vec_sach)
             return cac_vector
 
-        except Exception as err:
+        except RuntimeError:
+            # Lỗi client vĩnh viễn (400/401/403/404...): ném thẳng ra ngoài, tuyệt đối không retry
+            raise
+        except (requests.RequestException, TimeoutError, ConnectionError, OSError, ValueError) as err:
             loi_cuoi = err
+            # Chỉ chờ và thử lại khi vẫn còn lượt retry
             if lan_thu <= max_retries:
                 thoi_gian_cho = backoff_sec * lan_thu
+                # Cú pháp :.1f làm tròn thời gian chờ backoff đến 1 chữ số thập phân
                 print(f"[Cảnh báo] Lần gọi embedding {lan_thu} lỗi ({err}). Thử lại sau {thoi_gian_cho:.1f}s...")
                 time.sleep(thoi_gian_cho)
 

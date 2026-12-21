@@ -33,14 +33,20 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-# Bảo đảm import được cả module trong agent_update_chunk/ lẫn ingestion_chunk/
+# Bảo đảm import được các module dùng chung trong agent_node/, agent_update_chunk/ và ingestion_chunk/
 AGENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = AGENT_DIR.parent
 INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
-for duong_dan in (str(AGENT_DIR), str(INGESTION_DIR)):
+for duong_dan in (str(PROJECT_ROOT), str(AGENT_DIR), str(INGESTION_DIR)):
     if duong_dan not in sys.path:
         sys.path.insert(0, duong_dan)
 
+from agent_node.backend_utils import (
+    escape_xml_attr,
+    escape_xml_tags,
+    is_timeout_error,
+    validate_safe_url,
+)
 from ingest_qdrant import nap_bien_moi_truong_tu_env
 from qdrant_applier import apply_human_batch_decision
 from state import UpdateAgentState
@@ -111,15 +117,16 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
 
 
 def _la_loi_timeout(err: BaseException) -> bool:
-    """Xác định lỗi timeout (chỉ kích hoạt fallback DeepSeek Platform khi trả về True)."""
-    if isinstance(err, TimeoutError):
-        return True
-    ten_va_msg = f"{type(err).__name__} {err}".lower()
-    return "timeout" in ten_va_msg or "timed out" in ten_va_msg
+    """Xác định lỗi timeout thật bằng helper dùng chung (chỉ kích hoạt fallback DeepSeek Platform khi trả về True)."""
+    return is_timeout_error(err)
 
 
 def _tao_llm_co_tools(cfg_model: dict[str, Any], tools: list[Any]):
-    """Khởi tạo ChatOpenRouter hoặc ChatDeepSeek và gắn đúng 4 tools qua bind_tools()."""
+    """Khởi tạo ChatOpenRouter hoặc ChatDeepSeek (có kiểm tra URL chống SSRF & tắt reasoning) rồi bind 4 tools."""
+    # Kiểm tra api_address an toàn trước khi đọc API key và mở kết nối HTTP
+    # Toán tử 'or ""' tránh None trước khi xác thực URL
+    api_address = validate_safe_url(str(cfg_model.get("api_address") or ""), field_name="api_address")
+
     nap_bien_moi_truong_tu_env(PROJECT_ROOT / ".env")
     # Toán tử 'or ""' chuyển giá trị None thành chuỗi rỗng trước khi xóa khoảng trắng
     ten_bien = str(cfg_model.get("api_key_env") or "")
@@ -133,15 +140,18 @@ def _tao_llm_co_tools(cfg_model: dict[str, Any], tools: list[Any]):
     if provider == "openrouter":
         from langchain_openrouter import ChatOpenRouter
 
+        # Đọc cờ reasoning_enabled từ config (mặc định False để tránh đốt output token trên OpenRouter)
+        reasoning_enabled = bool(cfg_model.get("reasoning_enabled", False))
         client = ChatOpenRouter(
             model=cfg_model["model_name"],
-            base_url=cfg_model["api_address"],
+            base_url=api_address,
             api_key=api_key,
             temperature=float(cfg_model.get("temperature", 0.0)),
             max_tokens=int(cfg_model.get("max_tokens", 2048)),
             top_p=float(cfg_model.get("top_p", 1.0)),
             timeout=int(timeout_sec * 1000),  # ChatOpenRouter dùng đơn vị mili-giây
             max_retries=int(cfg_model.get("max_retries", 0)),
+            reasoning={"enabled": reasoning_enabled},
         )
         return client.bind_tools(tools)
 
@@ -149,7 +159,7 @@ def _tao_llm_co_tools(cfg_model: dict[str, Any], tools: list[Any]):
 
     client = ChatDeepSeek(
         model=cfg_model["model_name"],
-        api_base=cfg_model["api_address"],
+        api_base=api_address,
         api_key=api_key,
         temperature=float(cfg_model.get("temperature", 0.0)),
         max_tokens=int(cfg_model.get("max_tokens", 2048)),
@@ -244,13 +254,8 @@ def _co_tin_hieu_sua_doi_hoac_het_hieu_luc(parent_chunk: dict[str, Any], la_vbhn
 
 
 def _vo_hieu_hoa_the_legal_doc(van_ban: str) -> str:
-    """Thoát thẻ <legal_document> giả mạo bên trong văn bản nguồn để chống thoát khung Prompt Injection."""
-    return re.sub(
-        r"(?i)(</?legal_document>)",
-        # Lambda đổi dấu < > thành ký tự HTML an toàn
-        lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),
-        van_ban,
-    )
+    """Thoát mọi biến thể thẻ <legal_document>, <system>... bên trong văn bản nguồn bằng helper dùng chung."""
+    return escape_xml_tags(van_ban)
 
 
 def _tao_thong_diep_nhom_a(
@@ -260,22 +265,37 @@ def _tao_thong_diep_nhom_a(
     today_iso: str,
     cac_chunk_nhom_a: list[dict[str, Any]],
 ) -> str:
-    """Đóng gói danh sách chunk Nhóm A bên trong thẻ <legal_document> an toàn cho DeepSeek."""
+    """Đóng gói danh sách chunk Nhóm A bên trong thẻ <legal_document> an toàn (thoát thẻ cho cả metadata và text)."""
+    # Thoát an toàn mọi trường metadata chống chèn thẻ </legal_document> giả qua tên luật/số hiệu/tiêu đề
+    today_an_toan = escape_xml_attr(today_iso)
+    so_hieu_an_toan = escape_xml_attr(so_hieu)
+    ten_luat_an_toan = escape_xml_attr(original_law_name)
+    # Toán tử 'or' thay chuỗi rỗng bằng chỉ dẫn tự đọc ngày hiệu lực
+    hieu_luc_an_toan = (
+        escape_xml_attr(effective_date)
+        if effective_date
+        else "chưa rõ (hãy tự đọc từ Điều Hiệu lực thi hành nếu có)"
+    )
+
     cac_dong: list[str] = [
-        f"today_iso: {today_iso}",
-        f"new_so_hieu: {so_hieu}",
-        f"new_original_law_name: {original_law_name}",
-        f"document_effective_date: {effective_date or 'chưa rõ (hãy tự đọc từ Điều Hiệu lực thi hành nếu có)'}",
+        f"today_iso: {today_an_toan}",
+        f"new_so_hieu: {so_hieu_an_toan}",
+        f"new_original_law_name: {ten_luat_an_toan}",
+        f"document_effective_date: {hieu_luc_an_toan}",
         f"candidate_chunk_count: {len(cac_chunk_nhom_a)}",
         "",
         "Hãy phân tích TỪNG chunk dưới đây, chủ động gọi tool tra cứu kho hiện có rồi gọi submit_update_actions:",
         "<legal_document>",
     ]
 
+    # Duyệt từng chunk Nhóm A và vô hiệu hóa thẻ XML trong cả header metadata lẫn nội dung text
     for chunk in cac_chunk_nhom_a:
+        cid_an_toan = escape_xml_attr(chunk.get("chunk_id", ""))
+        title_an_toan = escape_xml_attr(chunk.get("law_clause_title", ""))
+        issue_an_toan = escape_xml_attr(chunk.get("issue_date", ""))
         noi_dung_an_toan = _vo_hieu_hoa_the_legal_doc(str(chunk.get("text") or ""))
         cac_dong.append(
-            f"--- CHUNK_ID: {chunk['chunk_id']} | TITLE: {chunk['law_clause_title']} | ISSUE_DATE: {chunk['issue_date']} ---"
+            f"--- CHUNK_ID: {cid_an_toan} | TITLE: {title_an_toan} | ISSUE_DATE: {issue_an_toan} ---"
         )
         cac_dong.append(noi_dung_an_toan)
         cac_dong.append("")
@@ -349,26 +369,26 @@ def build_update_chunk_graph(
     limits = cfg.get("limits") or {}
     paths_cfg = cfg.get("paths") or {}
 
-    max_tool_steps = int(limits.get("max_tool_steps_per_batch", 12))
+    max_tool_steps = int(limits.get("max_tool_steps_per_batch", 18))
+    chunks_per_batch = max(1, int(limits.get("chunks_per_agent_batch", 12)))
     max_ref_hops = int(limits.get("max_ref_hops", 3))
+    upsert_batch_size = max(1, int(limits.get("upsert_batch_size", 64)))
+    # Kết hợp tham số enable_interrupt với cờ require_human_approval trong YAML
+    co_tam_dung = bool(enable_interrupt and limits.get("require_human_approval", True))
     system_prompt = load_system_prompt()
 
-    # Kho tạm lưu danh sách actions do tool submit_update_actions ghi nhận trong phiên chạy này
-    kho_ket_qua_tam: dict[str, Any] = {"submitted_actions": [], "submitted_ok": False, "remind_count": 0}
-    bo_tools = tao_bo_tools_cho_deepseek(store=store, kho_ket_qua_tam=kho_ket_qua_tam)
-    # Tạo bản đồ tên tool -> đối tượng tool để Node 3 gọi trực tiếp, minh bạch và dễ đếm bước
-    ban_do_tool = {t.name: t for t in bo_tools}
+    # Áp dụng cấu hình limits.upsert_batch_size xuống QdrantChunkStore thật (không để dead config)
+    if isinstance(store, QdrantChunkStore):
+        store.upsert_batch_size = upsert_batch_size
+
+    # Khởi tạo bộ schema 4 tools KHÔNG dùng biến closure mutable để bind_tools() an toàn đa luồng 100%
+    bo_tools_schema = tao_bo_tools_cho_deepseek(store=store, kho_ket_qua_tam=None)
 
     # ------------------------------------------------------------------
     # NODE 1: 1_parse_new_doc (Python thuần — 0 đồng token)
     # ------------------------------------------------------------------
     def node_1_parse_new_doc(state: UpdateAgentState) -> dict[str, Any]:
-        """Tách hoặc nhận chunk văn bản mới, phát hiện trùng SHA-256 và phân Nhóm A / Nhóm B."""
-        # Reset kho kết quả tạm cho mỗi lần chạy mới
-        kho_ket_qua_tam["submitted_actions"] = []
-        kho_ket_qua_tam["submitted_ok"] = False
-        kho_ket_qua_tam["remind_count"] = 0
-
+        """Tách hoặc nhận chunk văn bản mới, lọc trùng SHA-256 và chia Nhóm A thành từng lô <= chunks_per_agent_batch."""
         today_iso = str(state.get("today_iso") or datetime.now(_VN_TZ).strftime("%Y-%m-%d")).strip()
         preparsed_parents = state.get("preparsed_parent_chunks")
         preparsed_semantics = state.get("preparsed_semantic_chunks")
@@ -422,28 +442,35 @@ def build_update_chunk_graph(
             else:
                 nhom_b_ids.append(p["chunk_id"])
 
-        # Chuẩn bị cặp tin nhắn khởi đầu cho DeepSeek nếu có ít nhất 1 chunk Nhóm A
+        # Chia Nhóm A thành các lô nhỏ theo limits.chunks_per_agent_batch (tránh tràn max_tokens trên VBHN dài)
+        cac_lo_nhom_a: list[list[str]] = []
+        for chi_so in range(0, len(nhom_a_ids), chunks_per_batch):
+            # Cú pháp [chi_so : chi_so + chunks_per_batch] cắt từng lô liên tiếp tối đa chunks_per_batch chunk
+            cac_lo_nhom_a.append(nhom_a_ids[chi_so : chi_so + chunks_per_batch])
+
+        # Chuẩn bị cặp tin nhắn khởi đầu cho lô Nhóm A đầu tiên (nếu có ít nhất 1 chunk Nhóm A)
         tin_nhan_moi: list[Any] = []
-        if nhom_a_ids:
-            # Lọc danh sách Parent Chunk thuộc Nhóm A theo thứ tự gốc
-            tap_a = set(nhom_a_ids)
-            cac_chunk_a = [p for p in new_parents if p["chunk_id"] in tap_a]
+        if cac_lo_nhom_a:
+            tap_lo_dau = set(cac_lo_nhom_a[0])
+            # List comprehension giữ đúng thứ tự gốc các Parent Chunk trong lô đầu tiên
+            cac_chunk_lo_dau = [p for p in new_parents if p["chunk_id"] in tap_lo_dau]
             user_prompt = _tao_thong_diep_nhom_a(
                 so_hieu=so_hieu,
                 original_law_name=ten_luat,
                 effective_date=effective_date,
                 today_iso=today_iso,
-                cac_chunk_nhom_a=cac_chunk_a,
+                cac_chunk_nhom_a=cac_chunk_lo_dau,
             )
             tin_nhan_moi = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
 
         log_dong = (
             f"[1_parse_new_doc] {so_hieu}: tổng={len(new_parents)} Parent, {len(new_semantics)} Semantic | "
-            f"Nhóm A (DeepSeek)={len(nhom_a_ids)} | Nhóm B (NEW thẳng)={len(nhom_b_ids)} | Trùng SHA256={len(cac_trung)} | "
+            f"Nhóm A (DeepSeek)={len(nhom_a_ids)} ({len(cac_lo_nhom_a)} lô x <= {chunks_per_batch}) | "
+            f"Nhóm B (NEW thẳng)={len(nhom_b_ids)} | Trùng SHA256={len(cac_trung)} | "
             f"effective_date={effective_date or 'chưa rõ'} (today={today_iso})"
         )
 
-        # Partial dict update đúng chuẩn RULES.md (không trả {**state, ...})
+        # Partial dict update đúng chuẩn RULES.md (mọi biến phiên đều nằm gọn trong State, không dùng closure)
         return {
             "today_iso": today_iso,
             "new_so_hieu": so_hieu,
@@ -456,15 +483,20 @@ def build_update_chunk_graph(
             "duplicate_chunks": cac_trung,
             "messages": tin_nhan_moi,
             "tool_steps_used": 0,
+            "agent_batches": cac_lo_nhom_a,
+            "current_batch_index": 0,
+            "batch_messages_start_index": 0,
+            "batch_submitted_ok": False,
+            "remind_count": 0,
             "proposed_actions": [],
             "audit_logs": [log_dong],
         }
 
     # ------------------------------------------------------------------
-    # NODE 2: 2_deepseek_agent (DeepSeek tự chọn Tool cần gọi)
+    # NODE 2: 2_deepseek_agent (DeepSeek tự chọn Tool cần gọi cho lô Nhóm A hiện tại)
     # ------------------------------------------------------------------
     def node_2_deepseek_agent(state: UpdateAgentState) -> dict[str, Any]:
-        """Gọi DeepSeek có gắn 4 Tool Read-Only + Propose; bỏ qua nếu Nhóm A rỗng (0 đồng!)."""
+        """Gọi DeepSeek có gắn 4 Tool Read-Only + Propose cho lô Nhóm A hiện tại; bỏ qua nếu Nhóm A rỗng ($0)."""
         nhom_a_ids = state.get("amendment_candidate_ids") or []
         if not nhom_a_ids:
             return {
@@ -473,20 +505,28 @@ def build_update_chunk_graph(
                 "audit_logs": ["[2_deepseek_agent] Nhóm A rỗng (toàn bộ là NEW thuần túy hoặc trùng SHA256) -> bỏ qua gọi LLM ($0)."],
             }
 
-        lich_su = list(state.get("messages") or [])
+        # Chỉ gửi lát cắt messages thuộc lô Nhóm A hiện tại để mỗi lô có ngữ cảnh sạch, gọn token
+        vi_tri_bat_dau = int(state.get("batch_messages_start_index", 0))
+        toan_bo_msg = list(state.get("messages") or [])
+        # Cú pháp [vi_tri_bat_dau:] lấy đúng đoạn hội thoại của lô đang xử lý
+        lich_su_lo = toan_bo_msg[vi_tri_bat_dau:]
         buoc_hien_tai = int(state.get("tool_steps_used", 0))
+        da_nop_lo = bool(state.get("batch_submitted_ok", False))
 
         # Nếu đã chạm sát trần max_tool_steps mà chưa nộp submit_update_actions -> nhắc DeepSeek chốt ngay
-        if buoc_hien_tai >= max_tool_steps - 1 and not kho_ket_qua_tam.get("submitted_ok"):
-            lich_su = lich_su + [
+        # Chỉ nối thêm HumanMessage khi tin nhắn cuối KHÔNG phải AIMessage(tool_calls) chưa trả lời
+        tin_cuoi_lo = lich_su_lo[-1] if lich_su_lo else None  # Toán tử if/else lấy tin nhắn cuối an toàn
+        co_tool_call_treo = isinstance(tin_cuoi_lo, AIMessage) and bool(getattr(tin_cuoi_lo, "tool_calls", None))
+        if buoc_hien_tai >= max_tool_steps - 1 and not da_nop_lo and not co_tool_call_treo:
+            lich_su_lo = lich_su_lo + [
                 HumanMessage(
                     content="Bạn đã gần hết số lượt gọi tool cho phép. Hãy gọi ngay tool submit_update_actions để chốt toàn bộ các hành động đã xác minh!"
                 )
             ]
 
         phan_hoi, meta = _goi_deepseek_co_fallback(
-            messages=lich_su,
-            tools=bo_tools,
+            messages=lich_su_lo,
+            tools=bo_tools_schema,
             model_cfg=model_cfg,
             fallback_cfg=fallback_cfg,
             llm_runner=llm_runner,
@@ -495,42 +535,52 @@ def build_update_chunk_graph(
         cac_tool_calls = getattr(phan_hoi, "tool_calls", None) or []
         # List comprehension gom tên các tool DeepSeek vừa yêu cầu gọi để ghi nhật ký rõ ràng
         ten_cac_tool = [tc.get("name", "?") for tc in cac_tool_calls]
+        chi_so_lo = int(state.get("current_batch_index", 0))
+        tong_so_lo = len(state.get("agent_batches") or [])
         log_dong = (
-            f"[2_deepseek_agent] model={meta['model']} (fallback={meta['fallback']}, {meta['elapsed_ms']}ms) | "
+            f"[2_deepseek_agent] lô {chi_so_lo + 1}/{max(1, tong_so_lo)} | "
+            f"model={meta['model']} (fallback={meta['fallback']}, {meta['elapsed_ms']}ms) | "
             f"tool_calls={ten_cac_tool}"
         )
 
         return {
             "messages": [phan_hoi],
             "agent_model_meta": meta,
-            "proposed_actions": list(kho_ket_qua_tam.get("submitted_actions") or []),
             "audit_logs": [log_dong],
         }
 
     # ------------------------------------------------------------------
-    # NODE 3: 3_tool_node (Thực thi các Tool Read-Only + Propose)
+    # NODE 3: 3_tool_node (Thực thi các Tool Read-Only + Propose cô lập theo từng luồng)
     # ------------------------------------------------------------------
     def node_3_tool_node(state: UpdateAgentState) -> dict[str, Any]:
-        """Thực thi đúng danh sách tool_calls từ tin nhắn cuối của DeepSeek và cộng tool_steps_used."""
+        """Thực thi đúng danh sách tool_calls từ tin nhắn cuối của DeepSeek bằng dict cục bộ (an toàn đa luồng)."""
         lich_su = state.get("messages") or []
         # Cú pháp [-1] lấy tin nhắn cuối cùng trong danh sách messages
         tin_cuoi = lich_su[-1]
         cac_tool_calls = getattr(tin_cuoi, "tool_calls", None) or []
 
+        # Tạo dict hứng kết quả cục bộ RIÊNG cho lượt thực thi này — tuyệt đối không chia sẻ giữa các luồng!
+        ket_qua_luot: dict[str, Any] = {"submitted_actions": [], "submitted_ok": False}
+        bo_tools_cuc_bo = tao_bo_tools_cho_deepseek(store=store, kho_ket_qua_tam=ket_qua_luot)
+        # Dict comprehension lập bảng tên tool -> StructuredTool cục bộ
+        ban_do_tool_cuc_bo = {t.name: t for t in bo_tools_cuc_bo}
+
         cac_tool_msg: list[ToolMessage] = []
         cac_log: list[str] = []
 
+        # Duyệt từng tool_call để thực thi và đóng gói ToolMessage tương ứng đúng tool_call_id
         for tc in cac_tool_calls:
             ten_tool = str(tc.get("name") or "")
             tham_so = tc.get("args") or {}
             tc_id = str(tc.get("id") or f"call_{ten_tool}")
 
-            tool_obj = ban_do_tool.get(ten_tool)
+            tool_obj = ban_do_tool_cuc_bo.get(ten_tool)
             if tool_obj is None:
                 ket_qua_str = json.dumps({"error": f"Tool '{ten_tool}' không được phép sử dụng."}, ensure_ascii=False)
             else:
                 try:
                     ket_qua = tool_obj.invoke(tham_so)
+                    # Toán tử if/else giữ nguyên chuỗi JSON hoặc chuyển đổi đối tượng sang chuỗi JSON
                     ket_qua_str = ket_qua if isinstance(ket_qua, str) else json.dumps(ket_qua, ensure_ascii=False)
                 except Exception as err:
                     ket_qua_str = json.dumps({"error": f"Lỗi gọi tool {ten_tool}: {err}"}, ensure_ascii=False)
@@ -540,19 +590,26 @@ def build_update_chunk_graph(
             cac_log.append(f"[3_tool_node] -> {ten_tool}({json.dumps(tham_so, ensure_ascii=False)[:180]})")
 
         buoc_moi = int(state.get("tool_steps_used", 0)) + 1
+        da_nop_lo = bool(state.get("batch_submitted_ok", False)) or bool(ket_qua_luot.get("submitted_ok", False))
+        # Cộng dồn các hành động mới nộp hợp lệ vào danh sách proposed_actions tổng trong State
+        actions_tong = list(state.get("proposed_actions") or [])
+        if ket_qua_luot.get("submitted_ok"):
+            actions_tong.extend(list(ket_qua_luot.get("submitted_actions") or []))
+
         return {
             "messages": cac_tool_msg,
             "tool_steps_used": buoc_moi,
-            "proposed_actions": list(kho_ket_qua_tam.get("submitted_actions") or []),
+            "batch_submitted_ok": da_nop_lo,
+            "proposed_actions": actions_tong,
             "audit_logs": cac_log,
         }
 
     # ------------------------------------------------------------------
-    # NODE PHỤ NHẮC NỘP TOOL: 2b_remind_submit (trường hợp DeepSeek tóm tắt bằng chữ nhưng quên gọi submit_update_actions)
+    # NODE PHỤ NHẮC NỘP TOOL: 2b_remind_submit (chỉ khi DeepSeek dừng bằng chữ thuần & chưa chạm trần)
     # ------------------------------------------------------------------
     def node_2b_remind_submit(state: UpdateAgentState) -> dict[str, Any]:
-        """Nhắc DeepSeek gọi ngay tool submit_update_actions thay vì chỉ trả lời văn bản thuần."""
-        kho_ket_qua_tam["remind_count"] = int(kho_ket_qua_tam.get("remind_count", 0)) + 1
+        """Nhắc DeepSeek gọi ngay tool submit_update_actions và tăng remind_count trong State."""
+        so_lan_nhac = int(state.get("remind_count", 0)) + 1
         nhac = HumanMessage(
             content=(
                 "Bạn vừa tóm tắt bằng văn bản nhưng CHƯA gọi tool `submit_update_actions`! "
@@ -562,14 +619,48 @@ def build_update_chunk_graph(
         )
         return {
             "messages": [nhac],
-            "audit_logs": [f"[2b_remind_submit] Nhắc lần #{kho_ket_qua_tam['remind_count']} yêu cầu DeepSeek gọi submit_update_actions."],
+            "remind_count": so_lan_nhac,
+            "audit_logs": [f"[2b_remind_submit] Nhắc lần #{so_lan_nhac} yêu cầu DeepSeek gọi submit_update_actions."],
         }
 
     # ------------------------------------------------------------------
-    # Hàm định tuyến điều kiện sau Node 2 (2_deepseek_agent -> 3_tool_node, 2b_remind_submit hoặc 4_validate_and_review)
+    # NODE CHUYỂN LÔ NHÓM A: 2c_next_agent_batch (chạy tiếp lô tiếp theo theo chunks_per_agent_batch)
+    # ------------------------------------------------------------------
+    def node_2c_next_agent_batch(state: UpdateAgentState) -> dict[str, Any]:
+        """Chuyển sang lô chunk Nhóm A tiếp theo với cửa sổ messages sạch và reset ngân sách tool của lô."""
+        cac_lo = list(state.get("agent_batches") or [])
+        chi_so_moi = int(state.get("current_batch_index", 0)) + 1
+        tap_ids_lo = set(cac_lo[chi_so_moi])
+        new_parents = list(state.get("new_parent_chunks") or [])
+        # List comprehension lấy đúng các Parent Chunk thuộc lô Nhóm A kế tiếp theo thứ tự gốc
+        cac_chunk_lo = [p for p in new_parents if p["chunk_id"] in tap_ids_lo]
+
+        user_prompt = _tao_thong_diep_nhom_a(
+            so_hieu=str(state.get("new_so_hieu") or ""),
+            original_law_name=str(state.get("new_original_law_name") or ""),
+            effective_date=str(state.get("document_effective_date") or ""),
+            today_iso=str(state.get("today_iso") or ""),
+            cac_chunk_nhom_a=cac_chunk_lo,
+        )
+        # Vị trí đầu lô mới trong state["messages"] chính là độ dài hiện tại trước khi nối thêm 2 tin nhắn mới
+        vi_tri_bat_dau_moi = len(state.get("messages") or [])
+        return {
+            "current_batch_index": chi_so_moi,
+            "batch_messages_start_index": vi_tri_bat_dau_moi,
+            "batch_submitted_ok": False,
+            "remind_count": 0,
+            "tool_steps_used": 0,
+            "messages": [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
+            "audit_logs": [
+                f"[2c_next_agent_batch] Chuyển sang lô Nhóm A #{chi_so_moi + 1}/{len(cac_lo)} ({len(cac_chunk_lo)} chunk)."
+            ],
+        }
+
+    # ------------------------------------------------------------------
+    # Hàm định tuyến điều kiện sau Node 2 (bảo toàn 100% giao thức tool_calls, không gây HTTP 400 ở bước 18)
     # ------------------------------------------------------------------
     def dinh_tuyen_sau_agent(state: UpdateAgentState) -> str:
-        """Nếu DeepSeek có gọi tool -> chạy tool; nếu quên gọi submit_update_actions -> nhắc nộp tối đa 2 lần."""
+        """Định tuyến sau 2_deepseek_agent: chạy tool nếu còn ngân sách; chạm trần đi thẳng, cấm chèn HumanMessage sau tool_calls."""
         nhom_a_ids = state.get("amendment_candidate_ids") or []
         if not nhom_a_ids:
             return "kiem_dinh_va_duyet"
@@ -582,21 +673,33 @@ def build_update_chunk_graph(
         cac_tool_calls = getattr(tin_cuoi, "tool_calls", None) or []
         buoc_da_dung = int(state.get("tool_steps_used", 0))
 
+        # 1. Nếu có tool_calls và còn dưới trần max_tool_steps -> thực thi tool
         if cac_tool_calls and buoc_da_dung < max_tool_steps:
             return "chay_tools"
 
-        # Nếu DeepSeek dừng bằng văn bản thuần khi CHƯA gọi submit_update_actions -> nhắc ngay (tối đa 2 lần)
-        if not kho_ket_qua_tam.get("submitted_ok") and int(kho_ket_qua_tam.get("remind_count", 0)) < 2:
+        # Xác định đích khi kết thúc lô hiện tại (còn lô Nhóm A tiếp theo hay sang kiểm định)
+        cac_lo = state.get("agent_batches") or []
+        chi_so_lo = int(state.get("current_batch_index", 0))
+        # Toán tử if/else chọn chuyển lô tiếp theo nếu chưa hết danh sách lô
+        dich_xong_lo = "lo_tiep_theo" if (chi_so_lo + 1) < len(cac_lo) else "kiem_dinh_va_duyet"
+
+        # 2. Khi ĐÃ chạm trần max_tool_steps HOẶC tin nhắn cuối vẫn có tool_calls ->
+        #    TUYỆT ĐỐI không đẩy sang 2b_remind_submit (tránh vi phạm giao thức tool_calls gây HTTP 400!)
+        if buoc_da_dung >= max_tool_steps or cac_tool_calls:
+            return dich_xong_lo
+
+        # 3. Chỉ nhắc nộp khi DeepSeek dừng bằng văn bản thuần (không có tool_calls) và chưa nộp (< 2 lần nhắc)
+        if not state.get("batch_submitted_ok", False) and int(state.get("remind_count", 0)) < 2:
             return "nhac_nop_submit"
 
-        return "kiem_dinh_va_duyet"
+        return dich_xong_lo
 
     # ------------------------------------------------------------------
-    # NODE 4: 4_validate_and_review (Kiểm định 13/5 field + ReviewBatch 4 nhóm + interrupt())
+    # NODE 4A: 4a_validate_and_ocr (Chạy OCR + Kiểm định cứng + Lưu update_plan TRƯỚC interrupt())
     # ------------------------------------------------------------------
-    def node_4_validate_and_review(state: UpdateAgentState) -> dict[str, Any]:
-        """Tạo danh sách kiểm duyệt (NEW / UPDATE_REPLACE / EXPIRE / OCR_REVIEW / SKIPPED) và chờ Human duyệt."""
-        actions_da_nop = list(state.get("proposed_actions") or kho_ket_qua_tam.get("submitted_actions") or [])
+    def node_4a_validate_and_ocr(state: UpdateAgentState) -> dict[str, Any]:
+        """Chạy OCR (chỉ đúng 1 lần), lập ReviewBatch 5 nhóm và lưu file update_plan trước khi tạm dừng chờ Human."""
+        actions_da_nop = list(state.get("proposed_actions") or [])
         ds_parent_moi = list(state.get("new_parent_chunks") or [])
 
         # Nếu bật kiểm tra lỗi OCR: cho DeepSeek đọc toàn bộ Parent Chunk mới trước khi xếp nhóm duyệt
@@ -607,6 +710,7 @@ def build_update_chunk_graph(
             cache_ocr = PROJECT_ROOT / str(paths_cfg.get("review_batch_dir", "ingestion_chunk/output")) / "ocr_audit_cache.jsonl"
             ket_qua_ocr = kiem_tra_ocr_hang_loat(
                 parent_chunks=ds_parent_moi,
+                # Toán tử if/else tắt ghi cache đĩa khi chạy chế độ Mock RAM
                 cache_path=None if getattr(store, "is_mock", False) else cache_ocr,
             )
 
@@ -634,23 +738,33 @@ def build_update_chunk_graph(
 
         dem = review_batch["summary_counts"]
         log_review = (
-            f"[4_validate_and_review] batch={review_batch['batch_id']} | "
+            f"[4a_validate_and_ocr] batch={review_batch['batch_id']} | "
             f"NEW={dem['new_count']} | UPDATE_REPLACE={dem['update_replace_count']} | "
             f"EXPIRE={dem['expire_count']} | OCR_REVIEW={dem.get('ocr_review_count', 0)} | "
             f"SKIPPED={dem['skipped_count']} | errors={len(cac_loi)}"
         )
 
-        if not enable_interrupt:
-            # Khi test chế độ không tạm dừng, trả ngay ReviewBatch để kiểm tra cấu trúc
-            return {
-                "proposed_actions": actions_da_nop,
-                "review_batch": review_batch,
-                "validation_errors": cac_loi,
-                "approval_status": "pending",
-                "audit_logs": [log_review],
-            }
+        return {
+            "proposed_actions": actions_da_nop,
+            "review_batch": review_batch,
+            "validation_errors": cac_loi,
+            "approval_status": "pending",
+            "audit_logs": [log_review],
+        }
 
-        # Tạm dừng đúng chuẩn LangGraph interrupt() — trình toàn bộ ReviewBatch 4 nhóm cho Human quyết định hàng loạt
+    # ------------------------------------------------------------------
+    # NODE 4B: 4b_human_interrupt (Thuần interrupt() — không có side-effect nên resume KHÔNG chạy lặp OCR!)
+    # ------------------------------------------------------------------
+    def node_4b_human_interrupt(state: UpdateAgentState) -> dict[str, Any]:
+        """Tạm dừng thuần túy tại LangGraph interrupt() chờ Human duyệt (0 side-effect khi resume)."""
+        # Nếu đang ở chế độ không tạm dừng thì trả ngay trạng thái pending
+        if not co_tam_dung:
+            return {"approval_status": "pending"}
+
+        review_batch = dict(state.get("review_batch") or {})
+        cac_loi = list(state.get("validation_errors") or [])
+
+        # Tạm dừng đúng chuẩn LangGraph interrupt() — khi resume chỉ chạy lại đúng node này, không gọi lại OCR!
         quyet_dinh_human = interrupt(
             {
                 "type": "agent_update_chunk_batch_review",
@@ -658,24 +772,22 @@ def build_update_chunk_graph(
                 "validation_errors": cac_loi,
             }
         )
+        # Toán tử if/else ép mọi resume không phải dict về hành động hủy an toàn
         quyet_dinh_dict = dict(quyet_dinh_human) if isinstance(quyet_dinh_human, dict) else {"decision": "cancel"}
         la_duyet = str(quyet_dinh_dict.get("decision") or "").strip().lower() == "apply_batch"
 
         return {
-            "proposed_actions": actions_da_nop,
-            "review_batch": review_batch,
-            "validation_errors": cac_loi,
             "human_decision": quyet_dinh_dict,
+            # Toán tử if/else quy đổi quyết định apply_batch sang approved/rejected
             "approval_status": "approved" if la_duyet else "rejected",
             "admin_note": str(quyet_dinh_dict.get("admin_note") or "").strip(),
             "audit_logs": [
-                log_review,
-                f"[4_validate_and_review] Human quyết định: {quyet_dinh_dict.get('decision', 'cancel')}",
+                f"[4b_human_interrupt] Human quyết định: {quyet_dinh_dict.get('decision', 'cancel')}",
             ],
         }
 
     # ------------------------------------------------------------------
-    # Định tuyến sau Node 4: chỉ chạy Node 5 khi Human bấm apply_batch
+    # Định tuyến sau Node 4B: chỉ chạy Node 5 khi Human bấm apply_batch
     # ------------------------------------------------------------------
     def dinh_tuyen_sau_review(state: UpdateAgentState) -> str:
         """Nếu Human duyệt hàng loạt -> chạy 5_apply_qdrant_and_log; ngược lại dừng ngay không ghi kho."""
@@ -716,11 +828,15 @@ def build_update_chunk_graph(
         }
 
     # ------------------------------------------------------------------
-    # Định tuyến sau Node 3: nếu DeepSeek vừa nộp submit_update_actions hợp lệ -> đi thẳng Node 4 (tiết kiệm 1 lượt LLM)
+    # Định tuyến sau Node 3: nếu DeepSeek vừa nộp submit_update_actions hợp lệ -> chuyển lô tiếp theo hoặc sang 4a
     # ------------------------------------------------------------------
     def dinh_tuyen_sau_tool(state: UpdateAgentState) -> str:
-        """Nếu tool submit_update_actions đã chấp nhận kế hoạch hợp lệ thì chuyển thẳng sang kiểm duyệt."""
-        if kho_ket_qua_tam.get("submitted_ok"):
+        """Nếu tool submit_update_actions đã chấp nhận lô hiện tại -> chạy lô tiếp theo hoặc chuyển sang 4a_validate_and_ocr."""
+        if state.get("batch_submitted_ok", False):
+            cac_lo = state.get("agent_batches") or []
+            chi_so_lo = int(state.get("current_batch_index", 0))
+            if (chi_so_lo + 1) < len(cac_lo):
+                return "lo_tiep_theo"
             return "da_nop_xong"
         return "tiep_tuc_agent"
 
@@ -729,8 +845,10 @@ def build_update_chunk_graph(
     workflow.add_node("1_parse_new_doc", node_1_parse_new_doc)
     workflow.add_node("2_deepseek_agent", node_2_deepseek_agent)
     workflow.add_node("2b_remind_submit", node_2b_remind_submit)
+    workflow.add_node("2c_next_agent_batch", node_2c_next_agent_batch)
     workflow.add_node("3_tool_node", node_3_tool_node)
-    workflow.add_node("4_validate_and_review", node_4_validate_and_review)
+    workflow.add_node("4a_validate_and_ocr", node_4a_validate_and_ocr)
+    workflow.add_node("4b_human_interrupt", node_4b_human_interrupt)
     workflow.add_node("5_apply_qdrant_and_log", node_5_apply_qdrant_and_log)
 
     workflow.add_edge(START, "1_parse_new_doc")
@@ -741,20 +859,24 @@ def build_update_chunk_graph(
         {
             "chay_tools": "3_tool_node",
             "nhac_nop_submit": "2b_remind_submit",
-            "kiem_dinh_va_duyet": "4_validate_and_review",
+            "lo_tiep_theo": "2c_next_agent_batch",
+            "kiem_dinh_va_duyet": "4a_validate_and_ocr",
         },
     )
     workflow.add_edge("2b_remind_submit", "2_deepseek_agent")
+    workflow.add_edge("2c_next_agent_batch", "2_deepseek_agent")
     workflow.add_conditional_edges(
         "3_tool_node",
         dinh_tuyen_sau_tool,
         {
-            "da_nop_xong": "4_validate_and_review",
+            "lo_tiep_theo": "2c_next_agent_batch",
+            "da_nop_xong": "4a_validate_and_ocr",
             "tiep_tuc_agent": "2_deepseek_agent",
         },
     )
+    workflow.add_edge("4a_validate_and_ocr", "4b_human_interrupt")
     workflow.add_conditional_edges(
-        "4_validate_and_review",
+        "4b_human_interrupt",
         dinh_tuyen_sau_review,
         {
             "thuc_thi_hang_loat": "5_apply_qdrant_and_log",
@@ -765,7 +887,7 @@ def build_update_chunk_graph(
 
     # Khi bật interrupt() bắt buộc phải có checkpointer (mặc định dùng MemorySaver)
     bo_luu = checkpointer
-    if enable_interrupt and bo_luu is None:
+    if co_tam_dung and bo_luu is None:
         bo_luu = MemorySaver()
 
     if bo_luu is not None:

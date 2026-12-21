@@ -17,6 +17,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
+import math
 import os
 import re
 import sys
@@ -30,22 +31,34 @@ NODE_STEM = NODE_DIR.name  # Tiền tố chuẩn theo tên thư mục: "3_nodeHy
 PROJECT_ROOT = NODE_DIR.parent.parent
 INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
 
+# Bổ sung thư mục gốc dự án vào sys.path để import helper dùng chung agent_node.backend_utils khi nạp qua importlib
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 # Bổ sung thư mục ingestion_chunk vào sys.path để tái sử dụng nguyên bản tokenizer BM25, UUIDv5 và Cosine
 if str(INGESTION_DIR) not in sys.path:
     sys.path.insert(0, str(INGESTION_DIR))
 
-from bm25_vietnamese import ma_hoa_bm25_sparse
+from agent_node.backend_utils import LEGAL_DOC_CODE_RE, normalize_vn_text, parse_int_safe, validate_safe_url
+from bm25_vietnamese import _LEGAL_CODE_TOKEN_RE, ma_hoa_bm25_sparse
 from ingest_qdrant import goi_openrouter_embedding_batch, tao_chuoi_dau_vao_vector
 from legal_chunker import tao_uuid5_tu_chunk_id, tinh_cosine, tinh_sha256_van_ban
 
-# Bộ đệm RAM thread-safe (LRU có giới hạn) cho vector BGE-M3 theo khóa sha256(van_ban)
+# Bộ đệm RAM thread-safe (LRU có giới hạn) cho vector BGE-M3 theo khóa (model_name, expected_dim, sha256)
 # OrderedDict giữ thứ tự dùng gần nhất để loại bỏ mục cũ nhất khi vượt trần, tránh rò rỉ RAM khi server chạy lâu
 _EMBEDDING_BUFFER_LOCK = threading.Lock()
-_EMBEDDING_BUFFER: "OrderedDict[str, list[float]]" = OrderedDict()
+_EMBEDDING_BUFFER: "OrderedDict[tuple[str, int, str], list[float]]" = OrderedDict()
 
-# Biểu thức chính quy phát hiện câu hỏi nhắc đích danh số hiệu văn bản hoặc Điều/Khoản
-_MA_VAN_BAN_RE = re.compile(r"\b\d+/\d{4}/[A-Za-zÀ-ỹĐđ\-]+\b")
-_DIEU_KHOAN_RE = re.compile(r"\b(?:điều|khoản|điểm|mục|chương)\s+\d+[a-zA-Z]?\b", flags=re.IGNORECASE)
+# Biểu thức chính quy phát hiện câu hỏi nhắc đích danh số hiệu văn bản (khớp 100% QH14/QH15, VBHN, NĐ-CP, TT...)
+_MA_VAN_BAN_RE = LEGAL_DOC_CODE_RE
+# Biểu thức nhận diện trích dẫn Điều/Khoản/Điểm/Mục/Chương (hỗ trợ cả không dấu, chữ đ và số La Mã)
+_DIEU_KHOAN_RE = re.compile(
+    r"\b(?:"
+    r"(?:điều|dieu|khoản|khoan|mục|muc|chương|chuong)\s+\d+[a-zđĐ]?"
+    r"|(?:điểm|diem)\s+(?:\d+[a-zđĐ]?|[a-zđĐ])"
+    r"|(?:chương|chuong|mục|muc)\s+[ivxlcdm]{1,6}"
+    r")\b",
+    flags=re.IGNORECASE,
+)
 
 
 def gop_ket_qua_co_reset(
@@ -67,7 +80,7 @@ class Node3State(TypedDict, total=False):
     """Schema State chuẩn LangGraph cho Node 3 (mỗi task Qi gom kết quả độc lập qua reducer có reset)."""
 
     task_packages: list[dict[str, Any]]
-    task_package: dict[str, Any]
+    task_package: dict[str, Any] | None
     # Reducer gom kết quả các nhánh Send() song song và tự reset ở đầu mỗi lượt hỏi mới
     raw_retrieval_results: Annotated[list[dict[str, Any]], gop_ket_qua_co_reset]
     # Danh sách cuối cùng đã sắp xếp chuẩn theo order t1..tN cho Main LLM (Node 6)
@@ -87,23 +100,32 @@ def xoa_dem_embedding() -> None:
         _EMBEDDING_BUFFER.clear()
 
 
-def _kiem_tra_url_an_toan(url: str, ten_truong: str) -> str:
-    """Chặn URL không an toàn theo RULES.md (chỉ nhận https://, http://localhost, http://127.0.0.1, http://qdrant)."""
-    chuoi_url = str(url or "").strip()
-    tien_to_hop_le = ("https://", "http://localhost", "http://127.0.0.1", "http://qdrant:")
-    if not chuoi_url.startswith(tien_to_hop_le):
-        raise ValueError(f"{ten_truong} không hợp lệ hoặc không an toàn: {chuoi_url}")
-    return chuoi_url
+def _kiem_tra_url_an_toan(
+    url: str,
+    ten_truong: str,
+    allow_qdrant_docker: bool | None = None,
+) -> str:
+    """Kiểm tra URL đích an toàn bằng validate_safe_url (chống SSRF; chỉ cho host Docker 'qdrant' khi dùng cho Qdrant)."""
+    # Nếu caller không truyền rõ cờ allow_qdrant_docker thì tự suy luận theo tên trường
+    if allow_qdrant_docker is None:
+        # Toán tử 'or ""' tránh None trước khi chuyển chữ thường
+        ten_thuong = str(ten_truong or "").lower()
+        # Cấm host nội bộ 'qdrant' với embedding/api_address để tuân thủ nghiêm RULES.md
+        la_qdrant = "api_address" not in ten_thuong and "embedding" not in ten_thuong
+    else:
+        la_qdrant = bool(allow_qdrant_docker)
+    return validate_safe_url(url, allow_qdrant_docker=la_qdrant, field_name=ten_truong)
 
 
 def _tao_qdrant_client(qdrant_cfg: dict[str, Any]):
     """Khởi tạo QdrantClient trỏ tới Docker Qdrant theo biến môi trường QDRANT_URL hoặc default_url."""
     from qdrant_client import QdrantClient
 
+    # Toán tử 'or' lấy tên biến môi trường mặc định QDRANT_URL nếu config bỏ trống
     url_env = str(qdrant_cfg.get("url_env") or "QDRANT_URL")
     # Toán tử 'or' ưu tiên biến môi trường QDRANT_URL, nếu rỗng thì lấy default_url trong YAML
     raw_url = (os.getenv(url_env) or qdrant_cfg.get("default_url") or "http://127.0.0.1:6333").strip()
-    qdrant_url = _kiem_tra_url_an_toan(raw_url, "qdrant_url")
+    qdrant_url = _kiem_tra_url_an_toan(raw_url, "qdrant_url", allow_qdrant_docker=True)
     return QdrantClient(url=qdrant_url, timeout=float(qdrant_cfg.get("timeout_sec", 10)))
 
 
@@ -121,67 +143,113 @@ def _tao_bo_loc_con_hieu_luc(exclude_status: str = "expired"):
     )
 
 
+def _kiem_tra_vector_huu_han(vec: Any, expected_dim: int | None = None) -> list[float] | None:
+    """Xác thực vector số thực hữu hạn (chặn rỗng, lệch chiều, bool, NaN/inf) và trả về bản sao độc lập."""
+    # Chỉ chấp nhận danh sách hoặc tuple khác rỗng
+    if not isinstance(vec, (list, tuple)) or not vec:
+        return None
+    # Nếu caller chỉ định kích thước kỳ vọng thì bắt buộc khớp chính xác số chiều
+    if expected_dim is not None and len(vec) != expected_dim:
+        return None
+    vec_sach: list[float] = []
+    # Duyệt từng phần tử: chặn bool (subclass của int), kiểu không phải số và NaN/inf
+    for phan_tu in vec:
+        if isinstance(phan_tu, bool) or not isinstance(phan_tu, (int, float)):
+            return None
+        gia_tri = float(phan_tu)
+        if not math.isfinite(gia_tri):
+            return None
+        vec_sach.append(gia_tri)
+    return vec_sach
+
+
 def lay_vector_bge_m3_co_dem(
     danh_sach_van_ban: list[str],
     emb_cfg: dict[str, Any],
     embed_fn: Callable[[list[str], dict[str, Any]], list[list[float]]] | None = None,
 ) -> tuple[list[list[float]], dict[str, int]]:
-    """Lớp đệm BGE-M3: tái dùng vector đã nhúng theo sha256(text), chỉ gọi API cho văn bản chưa có."""
+    """Lớp đệm BGE-M3: tái dùng bản sao vector theo (model, dim, sha256), xác thực nguyên tử cả lô trước khi ghi cache."""
+    # Trả rỗng ngay nếu danh sách đầu vào không có văn bản nào
     if not danh_sach_van_ban:
         return ([], {"cache_hits": 0, "api_embedded": 0})
 
     use_cache = bool(emb_cfg.get("enable_buffer_cache", True))
     max_items = max(1, int(emb_cfg.get("buffer_cache_max_items", 2048)))
+    # Toán tử 'or' dùng tên model chuẩn baai/bge-m3 nếu cấu hình không ghi rõ
+    model_name = str(emb_cfg.get("model_name") or "baai/bge-m3").strip()
     expected_dim = int(emb_cfg.get("dimensions", 1024))
     ket_qua: list[list[float] | None] = [None] * len(danh_sach_van_ban)
     can_nhung_text: list[str] = []
-    can_nhung_sha: list[str] = []
-    sha_to_positions: dict[str, list[int]] = {}
+    can_nhung_keys: list[tuple[str, int, str]] = []
+    key_to_positions: dict[tuple[str, int, str], list[int]] = {}
     cache_hits = 0
 
     with _EMBEDDING_BUFFER_LOCK:
+        # Duyệt từng văn bản để kiểm tra cache theo khóa kết hợp (model_name, expected_dim, sha)
         for idx, van_ban in enumerate(danh_sach_van_ban):
             sha = tinh_sha256_van_ban(van_ban)
-            if use_cache and sha in _EMBEDDING_BUFFER:
+            cache_key = (model_name, expected_dim, sha)
+            if use_cache and cache_key in _EMBEDDING_BUFFER:
                 # Đánh dấu mục vừa dùng lên cuối hàng đợi LRU để không bị loại bỏ sớm
-                _EMBEDDING_BUFFER.move_to_end(sha)
-                ket_qua[idx] = _EMBEDDING_BUFFER[sha]
+                _EMBEDDING_BUFFER.move_to_end(cache_key)
+                # Trả bản sao list() để caller sửa danh sách không làm biến chất cache dùng chung
+                ket_qua[idx] = list(_EMBEDDING_BUFFER[cache_key])
                 cache_hits += 1
                 continue
-            if sha in sha_to_positions:
-                sha_to_positions[sha].append(idx)
+            # Gom các vị trí trùng văn bản trong cùng 1 batch để chỉ nhúng đúng 1 lần
+            if cache_key in key_to_positions:
+                key_to_positions[cache_key].append(idx)
                 continue
-            sha_to_positions[sha] = [idx]
+            key_to_positions[cache_key] = [idx]
             can_nhung_text.append(van_ban)
-            can_nhung_sha.append(sha)
+            can_nhung_keys.append(cache_key)
 
     api_embedded = len(can_nhung_text)
     if can_nhung_text:
         if embed_fn is not None:
             cac_vec_moi = embed_fn(can_nhung_text, emb_cfg)
         else:
-            _kiem_tra_url_an_toan(str(emb_cfg.get("api_address") or ""), "embedding.api_address")
+            # Cấm tuyệt đối host Docker 'qdrant' cho endpoint embedding (theo RULES.md)
+            _kiem_tra_url_an_toan(
+                str(emb_cfg.get("api_address") or ""),
+                "embedding.api_address",
+                allow_qdrant_docker=False,
+            )
             # Toán tử 'or ""' tránh lỗi khi biến môi trường API key chưa được set
             api_key = (os.getenv(str(emb_cfg.get("api_key_env") or "OPENROUTER_API_KEY")) or "").strip()
             if not api_key:
                 raise RuntimeError(f"Thiếu biến môi trường {emb_cfg.get('api_key_env')}.")
             cac_vec_moi = goi_openrouter_embedding_batch(can_nhung_text, emb_cfg, api_key=api_key)
 
-        if len(cac_vec_moi) != len(can_nhung_text):
+        # Kiểm tra kiểu danh sách và số lượng vector trả về khớp chính xác số văn bản cần nhúng
+        if not isinstance(cac_vec_moi, (list, tuple)) or len(cac_vec_moi) != len(can_nhung_text):
             raise ValueError("Số vector embedding trả về không khớp số văn bản cần nhúng.")
 
+        # Bước xác thực nguyên tử TOÀN BỘ lô trước khi ghi bất kỳ mục nào vào _EMBEDDING_BUFFER
+        cac_vec_hop_le: list[list[float]] = []
+        for vec in cac_vec_moi:
+            if not isinstance(vec, (list, tuple)):
+                raise ValueError("Vector embedding trả về không phải danh sách số hợp lệ.")
+            if len(vec) != expected_dim:
+                raise ValueError(f"Vector trả về có {len(vec)} chiều, khác chuẩn {expected_dim} của {model_name}.")
+            vec_sach = _kiem_tra_vector_huu_han(vec, expected_dim=expected_dim)
+            if vec_sach is None:
+                raise ValueError(f"Vector embedding trả về từ {model_name} chứa giá trị không hữu hạn (NaN/inf) hoặc sai kiểu.")
+            cac_vec_hop_le.append(vec_sach)
+
+        # Chỉ khi 100% vector trong lô đều đạt chuẩn mới ghi đồng loạt vào bộ đệm LRU
         with _EMBEDDING_BUFFER_LOCK:
-            for sha, vec in zip(can_nhung_sha, cac_vec_moi):
-                if len(vec) != expected_dim:
-                    raise ValueError(f"Vector trả về có {len(vec)} chiều, khác chuẩn {expected_dim} của BGE-M3.")
+            for cache_key, vec_sach in zip(can_nhung_keys, cac_vec_hop_le):
                 if use_cache:
-                    _EMBEDDING_BUFFER[sha] = vec
-                    _EMBEDDING_BUFFER.move_to_end(sha)
+                    # Lưu bản sao độc lập vào cache chống mutable aliasing
+                    _EMBEDDING_BUFFER[cache_key] = list(vec_sach)
+                    _EMBEDDING_BUFFER.move_to_end(cache_key)
                     # Loại bỏ mục ít dùng nhất (đầu hàng đợi) khi vượt trần buffer_cache_max_items
                     while len(_EMBEDDING_BUFFER) > max_items:
                         _EMBEDDING_BUFFER.popitem(last=False)
-                for pos in sha_to_positions[sha]:
-                    ket_qua[pos] = vec
+                # Gán bản sao riêng cho từng vị trí đầu ra để các tham chiếu trùng text không chia sẻ cùng list
+                for pos in key_to_positions[cache_key]:
+                    ket_qua[pos] = list(vec_sach)
 
     # Kiểm tra an toàn toàn bộ vị trí đều đã có vector hợp lệ
     vec_day_du: list[list[float]] = []
@@ -192,13 +260,17 @@ def lay_vector_bge_m3_co_dem(
     return (vec_day_du, {"cache_hits": cache_hits, "api_embedded": api_embedded})
 
 
-def _trich_vector_dense(point: Any, dense_name: str) -> list[float] | None:
-    """Lấy vector dense 1024d từ Record/ScoredPoint của Qdrant (nếu đã yêu cầu with_vectors)."""
+def _trich_vector_dense(
+    point: Any,
+    dense_name: str,
+    expected_dim: int | None = None,
+) -> list[float] | None:
+    """Lấy và xác thực vector dense từ Record/ScoredPoint của Qdrant; trả None nếu rỗng, lệch chiều hoặc chứa NaN/inf."""
     raw_vec = getattr(point, "vector", None)
+    # Chỉ xử lý khi Qdrant trả cấu trúc vector dạng dict có khóa dense_name
     if isinstance(raw_vec, dict):
         vec = raw_vec.get(dense_name)
-        if isinstance(vec, list):
-            return vec
+        return _kiem_tra_vector_huu_han(vec, expected_dim=expected_dim)
     return None
 
 
@@ -211,6 +283,7 @@ def _chuyen_payload_ve_chunk_parent(
     exclude_status: str = "expired",
     max_ref_hops: int = 3,
     cache_points: dict[str, tuple[dict[str, Any], list[float] | None] | None] | None = None,
+    expected_dim: int | None = None,
 ) -> tuple[dict[str, Any], list[float] | None, str, str | None] | None:
     """Ánh xạ ứng viên (Semantic hoặc Parent) về Parent hiệu lực mới nhất theo O(1) UUIDv5.
 
@@ -224,6 +297,7 @@ def _chuyen_payload_ve_chunk_parent(
         cache_points = {}
 
     def _lay_diem_theo_chunk_id(cid: str) -> tuple[dict[str, Any], list[float] | None] | None:
+        """Tra cứu O(1) điểm Qdrant theo UUIDv5(chunk_id) và lưu đệm cục bộ trong phạm vi 1 task."""
         if cid in cache_points:
             return cache_points[cid]
         point_uuid = tao_uuid5_tu_chunk_id(cid)
@@ -237,7 +311,8 @@ def _chuyen_payload_ve_chunk_parent(
             cache_points[cid] = None
             return None
         diem = ban_ghi[0]
-        ket = (dict(diem.payload or {}), _trich_vector_dense(diem, dense_name))
+        # Toán tử 'or {}' tránh lỗi khi điểm không có payload; lọc vector rỗng/lệch chiều/NaN thành None
+        ket = (dict(diem.payload or {}), _trich_vector_dense(diem, dense_name, expected_dim=expected_dim))
         cache_points[cid] = ket
         return ket
 
@@ -250,8 +325,9 @@ def _chuyen_payload_ve_chunk_parent(
         curr_payload, curr_vec = res_parent
     else:
         curr_payload = dict(hit_payload)
-        curr_vec = hit_vector
-        # Nếu ứng viên Parent chưa kèm vector dense (khi query_points không trả vector) thì nạp O(1)
+        # Xác thực lại hit_vector nếu có (rỗng/lệch chiều/NaN -> None để nạp lại hoặc re-embed)
+        curr_vec = _kiem_tra_vector_huu_han(hit_vector, expected_dim=expected_dim) if hit_vector is not None else None
+        # Nếu ứng viên Parent chưa kèm vector dense hợp lệ thì nạp O(1) từ Qdrant
         if curr_vec is None:
             res_self = _lay_diem_theo_chunk_id(matched_id)
             if res_self is not None:
@@ -289,8 +365,17 @@ def _chuyen_payload_ve_chunk_parent(
 
 
 def _co_so_hieu_dich_danh(van_ban: str) -> bool:
-    """Kiểm tra câu hỏi gốc có gọi đích danh số hiệu văn bản hoặc Điều/Khoản hay không."""
-    return bool(_MA_VAN_BAN_RE.search(van_ban) or _DIEU_KHOAN_RE.search(van_ban))
+    """Kiểm tra câu hỏi gốc có gọi đích danh số hiệu văn bản (QH14/15, VBHN, NĐ-CP...) hoặc Điều/Khoản hay không."""
+    # Chuẩn hóa Unicode NFC và loại ký tự điều khiển/zero-width trước khi so khớp regex
+    chuoi_nfc = normalize_vn_text(van_ban)
+    # Nếu chuỗi rỗng thì không có trích dẫn đích danh
+    if not chuoi_nfc:
+        return False
+    return bool(
+        _MA_VAN_BAN_RE.search(chuoi_nfc)
+        or _LEGAL_CODE_TOKEN_RE.search(chuoi_nfc)
+        or _DIEU_KHOAN_RE.search(chuoi_nfc)
+    )
 
 
 def _chuyen_bm25_sang_sparse_vector(van_ban: str):
@@ -311,10 +396,10 @@ def _tinh_cosine_parent(
     emb_cfg: dict[str, Any],
     embed_fn: Callable[[list[str], dict[str, Any]], list[list[float]]] | None = None,
 ) -> tuple[float, dict[str, int]]:
-    """Tính lại Cosine BGE-M3 chính xác giữa vec(q_main) và vector dense của Parent Chunk."""
+    """Tính lại Cosine BGE-M3 chính xác giữa vec(q_main) và vector dense của Parent Chunk (chặn lệch chiều/NaN)."""
     dem_stats = {"cache_hits": 0, "api_embedded": 0}
-    if parent_vec is None:
-        # Dự phòng nếu bản ghi trên Qdrant thiếu dense vector: nhúng lại đúng định dạng đầu vào lúc ingest
+    # Dự phòng nếu bản ghi trên Qdrant thiếu dense vector (None hoặc rỗng []): nhúng lại đúng định dạng lúc ingest
+    if parent_vec is None or len(parent_vec) == 0:
         noi_dung = tao_chuoi_dau_vao_vector(
             str(parent_payload.get("original_law_name") or ""),
             str(parent_payload.get("law_clause_title") or ""),
@@ -322,7 +407,14 @@ def _tinh_cosine_parent(
         )
         vecs, dem_stats = lay_vector_bge_m3_co_dem([noi_dung], emb_cfg, embed_fn=embed_fn)
         parent_vec = vecs[0]
+
+    # Chặn tính Cosine sai khi vector bị lệch chiều so với vec_q_main
+    if len(vec_q_main) != len(parent_vec):
+        return (0.0, dem_stats)
     diem = tinh_cosine(vec_q_main, parent_vec)
+    # Bảo đảm điểm Cosine luôn hữu hạn (không bao giờ trả NaN/inf làm lọt cổng low_relevance hoặc lỗi JSON)
+    if not math.isfinite(diem):
+        diem = 0.0
     # Cú pháp :.6f giữ độ chính xác 6 chữ số thập phân cho điểm tương đồng Cosine
     return (float(f"{diem:.6f}"), dem_stats)
 
@@ -335,14 +427,17 @@ def _tao_ban_ghi_dau_ra(
     cosine_score: float,
     matched_from_id: str,
     replaced_from_id: str | None,
+    bm25_score: float | None = None,
 ) -> dict[str, Any]:
-    """Đóng gói chuẩn 1 Parent Chunk trả ra (giữ nguyên vẹn payload 13 field gốc)."""
+    """Đóng gói chuẩn 1 Parent Chunk trả ra (giữ nguyên vẹn payload 13 field gốc và tách riêng rrf_score/bm25_score)."""
     return {
         "chunk_id": str(parent_payload.get("chunk_id") or ""),
         "source_stage": source_stage,
         "rank": rank,
         # Toán tử if/else rút gọn: làm tròn rrf_score nếu có, ngược lại giữ None
         "rrf_score": float(f"{rrf_score:.6f}") if rrf_score is not None else None,
+        # Toán tử if/else rút gọn: lưu điểm BM25 gốc ở trường riêng cho chunk được ghim đích danh, tránh méo thang RRF
+        "bm25_score": float(f"{bm25_score:.6f}") if bm25_score is not None else None,
         "cosine_score_q_main": cosine_score,
         "matched_from_chunk_id": matched_from_id,
         "replaced_from_chunk_id": replaced_from_id,
@@ -373,15 +468,19 @@ def _tim_top_rrf_parent(
     dense_name = str(q_cfg.get("dense_vector_name") or "dense")
     sparse_name = str(q_cfg.get("sparse_vector_name") or "bm25")
     exclude_status = str(q_cfg.get("exclude_status") or "expired")
+    expected_dim = int(emb_cfg.get("dimensions", 1024))
     max_ref_hops = int(f_cfg.get("max_ref_hops", 3))
-    target_rrf = int(f_cfg.get("rrf_output_parent_chunks", 5))
+    # Bảo đảm target_rrf không âm; nếu bằng 0 thì trả rỗng ngay (tránh truy vấn thừa và tránh IndexError khi ghim BM25)
+    target_rrf = max(0, int(f_cfg.get("rrf_output_parent_chunks", 5)))
+    if target_rrf == 0:
+        return ([], 0, False, {"cache_hits": 0, "api_embedded": 0})
     widths = list(f_cfg.get("rrf_prefetch_widths") or [5, 12, 25])
 
     # Giữ độ rộng đầu tiên tối thiểu theo cấu hình dense_limit_per_query / bm25_limit_per_query
     if not widths:
         widths = [max(int(f_cfg.get("dense_limit_per_query", 5)), int(f_cfg.get("bm25_limit_per_query", 5)))]
 
-    best_map: dict[str, tuple[float, dict[str, Any], list[float] | None, str, str | None]] = {}
+    best_map: dict[str, tuple[float | None, dict[str, Any], list[float] | None, str, str | None, float | None]] = {}
     used_width = int(widths[0])
     for width in widths:
         used_width = int(width)
@@ -405,7 +504,7 @@ def _tim_top_rrf_parent(
         )
 
         # Ánh xạ ứng viên RRF về Parent hiệu lực và khử trùng bằng content_sha256 (giữ điểm RRF cao nhất)
-        temp_map: dict[str, tuple[float, dict[str, Any], list[float] | None, str, str | None]] = {}
+        temp_map: dict[str, tuple[float | None, dict[str, Any], list[float] | None, str, str | None, float | None]] = {}
         seen_cids: set[str] = set()
         for pt in res_rrf.points:
             resolved = _chuyen_payload_ve_chunk_parent(
@@ -413,39 +512,43 @@ def _tim_top_rrf_parent(
                 collection_name=collection,
                 dense_name=dense_name,
                 hit_payload=dict(pt.payload or {}),
-                hit_vector=_trich_vector_dense(pt, dense_name),
+                hit_vector=_trich_vector_dense(pt, dense_name, expected_dim=expected_dim),
                 exclude_status=exclude_status,
                 max_ref_hops=max_ref_hops,
                 cache_points=cache_points,
+                expected_dim=expected_dim,
             )
             if resolved is None:
                 continue
             p_payload, p_vec, matched_id, replaced_from = resolved
             p_cid = str(p_payload.get("chunk_id") or "")
             p_sha = str(p_payload.get("content_sha256") or tinh_sha256_van_ban(str(p_payload.get("text") or "")))
-            score = float(getattr(pt, "score", 0.0) or 0.0)
+            score_raw = float(getattr(pt, "score", 0.0) or 0.0)
+            # Toán tử if/else rút gọn: thay điểm không hữu hạn bằng 0.0
+            score = score_raw if math.isfinite(score_raw) else 0.0
             # Bỏ qua nếu Parent đã tồn tại với điểm RRF cao hơn
             if p_sha in temp_map:
-                if score > temp_map[p_sha][0]:
-                    temp_map[p_sha] = (score, p_payload, p_vec, matched_id, replaced_from)
+                diem_cu = temp_map[p_sha][0]
+                if diem_cu is None or score > diem_cu:
+                    temp_map[p_sha] = (score, p_payload, p_vec, matched_id, replaced_from, None)
                 continue
             if p_cid in seen_cids:
                 continue
             seen_cids.add(p_cid)
-            temp_map[p_sha] = (score, p_payload, p_vec, matched_id, replaced_from)
+            temp_map[p_sha] = (score, p_payload, p_vec, matched_id, replaced_from, None)
 
         best_map = temp_map
         if len(best_map) >= target_rrf:
             break
 
-    # Sắp xếp giảm dần theo điểm RRF (lambda lấy phần tử điểm ở vị trí 0 của tuple)
-    da_sap_xep = sorted(best_map.values(), key=lambda x: x[0], reverse=True)
+    # Sắp xếp giảm dần theo điểm RRF (lambda lấy phần tử điểm ở vị trí 0 của tuple, mặc định 0.0 nếu None)
+    da_sap_xep = sorted(best_map.values(), key=lambda x: float(x[0] or 0.0), reverse=True)
     # Cú pháp [:target_rrf] giữ đúng top target_rrf (5) Parent duy nhất có điểm RRF cao nhất
     chon_rrf = da_sap_xep[:target_rrf]
 
     # Chốt an toàn số hiệu: nếu q_main gọi đích danh Điều/số hiệu thì bảo đảm BM25 rank 1 nằm trong top 5
     citation_pinned = False
-    if int(f_cfg.get("keep_exact_citation_bm25_top", 1)) > 0 and _co_so_hieu_dich_danh(q_main) and sparse_q_main.indices:
+    if target_rrf > 0 and int(f_cfg.get("keep_exact_citation_bm25_top", 1)) > 0 and _co_so_hieu_dich_danh(q_main) and sparse_q_main.indices:
         bm25_top = client.query_points(
             collection_name=collection,
             query=sparse_q_main,
@@ -462,10 +565,11 @@ def _tim_top_rrf_parent(
                 collection_name=collection,
                 dense_name=dense_name,
                 hit_payload=dict(pt1.payload or {}),
-                hit_vector=_trich_vector_dense(pt1, dense_name),
+                hit_vector=_trich_vector_dense(pt1, dense_name, expected_dim=expected_dim),
                 exclude_status=exclude_status,
                 max_ref_hops=max_ref_hops,
                 cache_points=cache_points,
+                expected_dim=expected_dim,
             )
             if resolved_1 is not None:
                 p1_payload, p1_vec, m1_id, r1_from = resolved_1
@@ -479,19 +583,22 @@ def _tim_top_rrf_parent(
                     for item in chon_rrf
                 }
                 if p1_cid not in rrf_ids and p1_sha not in rrf_shas:
-                    bm_score = float(getattr(pt1, "score", 0.0) or 0.0)
-                    muc_moi = (bm_score, p1_payload, p1_vec, m1_id, r1_from)
-                    if len(chon_rrf) >= target_rrf:
+                    bm_score_raw = float(getattr(pt1, "score", 0.0) or 0.0)
+                    # Toán tử if/else rút gọn: thay điểm BM25 không hữu hạn bằng 0.0
+                    bm_score = bm_score_raw if math.isfinite(bm_score_raw) else 0.0
+                    # Giữ rrf_score=None và lưu riêng điểm IDF vào bm25_score để không làm nhiễu thang điểm RRF
+                    muc_moi = (None, p1_payload, p1_vec, m1_id, r1_from, bm_score)
+                    if target_rrf > 0 and len(chon_rrf) >= target_rrf:
                         # Thay thế phần tử thứ 5 (vị trí cuối) bằng chunk khớp chính xác số hiệu BM25 rank 1
                         chon_rrf[-1] = muc_moi
-                    else:
+                    elif target_rrf > 0:
                         chon_rrf.append(muc_moi)
                     citation_pinned = True
 
     # Tính lại Cosine BGE-M3 so với q_main cho cả 5 Parent RRF để minh bạch điểm so sánh
     ket_qua_rrf: list[dict[str, Any]] = []
     tong_dem = {"cache_hits": 0, "api_embedded": 0}
-    for idx, (rrf_sc, p_payload, p_vec, m_id, r_from) in enumerate(chon_rrf, start=1):
+    for idx, (rrf_sc, p_payload, p_vec, m_id, r_from, bm_sc) in enumerate(chon_rrf, start=1):
         cos_sc, dem_item = _tinh_cosine_parent(vec_q_main, p_payload, p_vec, emb_cfg, embed_fn=embed_fn)
         tong_dem["cache_hits"] += dem_item["cache_hits"]
         tong_dem["api_embedded"] += dem_item["api_embedded"]
@@ -504,6 +611,7 @@ def _tim_top_rrf_parent(
                 cosine_score=cos_sc,
                 matched_from_id=m_id,
                 replaced_from_id=r_from,
+                bm25_score=bm_sc,
             )
         )
 
@@ -526,6 +634,7 @@ def _lay_them_parent_cosine_ngoai_rrf(
     collection = str(q_cfg["collection_name"])
     dense_name = str(q_cfg.get("dense_vector_name") or "dense")
     exclude_status = str(q_cfg.get("exclude_status") or "expired")
+    expected_dim = int(emb_cfg.get("dimensions", 1024))
     max_ref_hops = int(f_cfg.get("max_ref_hops", 3))
     extra_target = int(f_cfg.get("cosine_extra_parent_chunks", 2))
     cand_limits = list(f_cfg.get("cosine_candidate_limits") or [30, 80])
@@ -562,10 +671,11 @@ def _lay_them_parent_cosine_ngoai_rrf(
                 collection_name=collection,
                 dense_name=dense_name,
                 hit_payload=dict(pt.payload or {}),
-                hit_vector=_trich_vector_dense(pt, dense_name),
+                hit_vector=_trich_vector_dense(pt, dense_name, expected_dim=expected_dim),
                 exclude_status=exclude_status,
                 max_ref_hops=max_ref_hops,
                 cache_points=cache_points,
+                expected_dim=expected_dim,
             )
             if resolved is None:
                 continue
@@ -611,6 +721,20 @@ def _lay_them_parent_cosine_ngoai_rrf(
     return (ket_qua_them, tong_dem)
 
 
+def _task_can_truy_xuat(task_package: Any, skip_statuses: set[str]) -> bool:
+    """Kiểm tra nhanh 1 task có thật sự cần mở QdrantClient hay sẽ bị bỏ qua / cô lập lỗi cấu trúc."""
+    # Phần tử không phải dict sẽ bị cô lập thành lỗi cấu trúc, không cần kết nối Qdrant
+    if not isinstance(task_package, dict):
+        return False
+    q_main = normalize_vn_text(task_package.get("q_main")).strip()
+    # Toán tử 'or' mặc định status='ok' khi trường status thiếu hoặc rỗng
+    task_status = str(task_package.get("status") or "ok").strip()
+    # Bỏ qua khi task bị chặn bởi Node 2 hoặc câu hỏi gốc rỗng
+    if task_status in skip_statuses or not q_main:
+        return False
+    return True
+
+
 def truy_van_mot_task(
     task_package: dict[str, Any],
     cfg: dict[str, Any] | None = None,
@@ -619,47 +743,61 @@ def truy_van_mot_task(
 ) -> dict[str, Any]:
     """Chạy truy xuất lai + lớp đệm Cosine BGE-M3 ĐỘC LẬP cho đúng 1 câu hỏi từ List (Node 2)."""
     start = time.perf_counter()
-    if cfg is None:
-        cfg = load_config()
-
-    task_id = str(task_package.get("task_id") or "t1")
-    order = int(task_package.get("order") or 1)
-    q_main = str(task_package.get("q_main") or "").strip()
-    q_policy_goc = str(task_package.get("q_policy") or "").strip()
-    task_status = str(task_package.get("status") or "ok")
-    # Toán tử 'or' dùng lại q_main làm truy vấn phụ khi Node 2 không tạo được q_policy
-    q_policy = q_policy_goc or q_main
-    skip_statuses = set(cfg["fusion"].get("skip_task_statuses") or ["invalid_query"])
-
-    # Chỉ bỏ qua khi task bị Node 2 chặn bảo mật (invalid_query) hoặc không có câu hỏi gốc.
-    # Task status='error' (LLM viết lại lỗi/timeout) vẫn là câu hỏi hợp lệ -> vẫn truy xuất bằng q_main.
-    if task_status in skip_statuses or not q_main:
-        # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
-        elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
-        return {
-            "task_id": task_id,
-            "order": order,
-            "q_main": q_main,
-            "q_policy": q_policy,
-            "status": "skipped",
-            "rrf_parent_chunks": [],
-            "cosine_extra_chunks": [],
-            "parent_chunks": [],
-            "meta": {
-                "reason": f"Bỏ qua do task từ Node 2 có status='{task_status}'.",
-                "rrf_count": 0,
-                "cosine_extra_count": 0,
-                "total_parent_count": 0,
-                "elapsed_ms": elapsed_ms,
-                "error": "",
-            },
-        }
-
-    tu_tao_client = qdrant_client is None
+    # Khởi tạo giá trị dự phòng an toàn trước try/except để luôn cô lập tốt mọi lỗi cấu trúc task_package
+    task_id = "t1"
+    order = 1
+    q_main = ""
+    q_policy = ""
+    tu_tao_client = False
     client = None
+
     try:
+        # Đọc cấu hình riêng của Node 3 nếu caller chưa truyền sẵn
+        if cfg is None:
+            cfg = load_config()
+        # Kiểm tra kiểu dict của task_package để phần tử None/sai kiểu không làm sập cả batch
+        if not isinstance(task_package, dict):
+            raise TypeError(f"task_package phải là dict hợp lệ, nhận được {type(task_package).__name__}.")
+
+        # Toán tử 'or' mặc định task_id='t1' khi thiếu hoặc rỗng
+        task_id = str(task_package.get("task_id") or "t1")
+        # Dùng parse_int_safe để bảo toàn chính xác order=0 và tránh crash khi order='abc' hoặc None
+        order = parse_int_safe(task_package.get("order"), default=1)
+        q_main = normalize_vn_text(task_package.get("q_main")).strip()
+        q_policy_goc = normalize_vn_text(task_package.get("q_policy")).strip()
+        # Toán tử 'or' mặc định status='ok' khi trường status bị bỏ trống
+        task_status = str(task_package.get("status") or "ok").strip()
+        # Toán tử 'or' dùng lại q_main làm truy vấn phụ khi Node 2 không tạo được q_policy
+        q_policy = q_policy_goc or q_main
+        skip_statuses = set(cfg["fusion"].get("skip_task_statuses") or ["invalid_query"])
+
+        # Chỉ bỏ qua khi task bị Node 2 chặn bảo mật (invalid_query) hoặc không có câu hỏi gốc (0 tài nguyên).
+        # Task status='error' (LLM viết lại lỗi/timeout) vẫn là câu hỏi hợp lệ -> vẫn truy xuất bằng q_main.
+        if task_status in skip_statuses or not q_main:
+            # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
+            elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
+            return {
+                "task_id": task_id,
+                "order": order,
+                "q_main": q_main,
+                "q_policy": q_policy,
+                "status": "skipped",
+                "rrf_parent_chunks": [],
+                "cosine_extra_chunks": [],
+                "parent_chunks": [],
+                "meta": {
+                    "reason": f"Bỏ qua do task từ Node 2 có status='{task_status}'.",
+                    "rrf_count": 0,
+                    "cosine_extra_count": 0,
+                    "total_parent_count": 0,
+                    "elapsed_ms": elapsed_ms,
+                    "error": "",
+                },
+            }
+
         emb_cfg = cfg["embedding"]
         q_cfg = cfg["qdrant"]
+        tu_tao_client = qdrant_client is None
         # Toán tử if/else rút gọn: ưu tiên client truyền vào, ngược lại tự tạo (và tự đóng ở finally)
         client = qdrant_client if qdrant_client is not None else _tao_qdrant_client(q_cfg)
         bo_loc = _tao_bo_loc_con_hieu_luc(str(q_cfg.get("exclude_status") or "expired"))
@@ -700,8 +838,8 @@ def truy_van_mot_task(
         )
 
         tat_ca_parent = rrf_chunks + extra_chunks
-        target_rrf = int(cfg["fusion"].get("rrf_output_parent_chunks", 5))
-        target_extra = int(cfg["fusion"].get("cosine_extra_parent_chunks", 2))
+        target_rrf = max(0, int(cfg["fusion"].get("rrf_output_parent_chunks", 5)))
+        target_extra = max(0, int(cfg["fusion"].get("cosine_extra_parent_chunks", 2)))
         status_cuoi = "ok"
         if len(rrf_chunks) < target_rrf or len(extra_chunks) < target_extra:
             status_cuoi = "partial_ok"
@@ -741,6 +879,7 @@ def truy_van_mot_task(
         }
     except Exception as err:
         # Cô lập lỗi riêng cho từng câu hỏi Qi: không làm sập các câu hỏi khác trong List
+        # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
         elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
         return {
             "task_id": task_id,
@@ -770,14 +909,17 @@ def _tong_hop_meta_node3(
     cfg: dict[str, Any],
     start: float,
 ) -> dict[str, Any]:
-    """Tổng hợp thống kê toàn bộ các nhánh truy xuất của Node 3."""
+    """Tổng hợp thống kê toàn bộ các nhánh truy xuất của Node 3 (kèm số liệu cache embedding)."""
     ok_count = 0
     partial_count = 0
     skipped_count = 0
     error_count = 0
     low_relevance_count = 0
     total_parents = 0
+    total_embedding_cache_hits = 0
+    total_embedding_api_calls = 0
 
+    # Duyệt từng kết quả task để cộng dồn trạng thái, số Parent và hiệu quả bộ đệm embedding
     for item in results:
         st = item.get("status")
         if st == "ok":
@@ -788,9 +930,14 @@ def _tong_hop_meta_node3(
             skipped_count += 1
         else:
             error_count += 1
-        if (item.get("meta") or {}).get("low_relevance"):
+        # Toán tử 'or {}' phòng trường hợp bản ghi không có trường meta
+        meta_item = item.get("meta") or {}
+        if meta_item.get("low_relevance"):
             low_relevance_count += 1
+        # Toán tử 'or []' phòng trường hợp thiếu danh sách parent_chunks
         total_parents += len(item.get("parent_chunks") or [])
+        total_embedding_cache_hits += parse_int_safe(meta_item.get("embedding_cache_hits"), default=0)
+        total_embedding_api_calls += parse_int_safe(meta_item.get("embedding_api_calls"), default=0)
 
     if not results:
         status = "empty_input"
@@ -816,6 +963,8 @@ def _tong_hop_meta_node3(
         "error_count": error_count,
         "low_relevance_count": low_relevance_count,
         "total_parent_chunks_returned": total_parents,
+        "total_embedding_cache_hits": total_embedding_cache_hits,
+        "total_embedding_api_calls": total_embedding_api_calls,
         "per_task_rrf_target": int(f_cfg.get("rrf_output_parent_chunks", 5)),
         "per_task_cosine_extra_target": int(f_cfg.get("cosine_extra_parent_chunks", 2)),
         "per_task_total_target": int(f_cfg.get("rrf_output_parent_chunks", 5)) + int(f_cfg.get("cosine_extra_parent_chunks", 2)),
@@ -833,11 +982,13 @@ def run_node(
     cfg = load_config()
 
     # Hỗ trợ cả truyền danh sách task_packages lẫn truyền đơn lẻ 1 task_package
-    danh_sach_task: list[dict[str, Any]] = []
-    if isinstance(state.get("task_packages"), list):
+    danh_sach_task: list[Any] = []
+    if isinstance(state.get("task_packages"), list) and state["task_packages"]:
         danh_sach_task = list(state["task_packages"])
-    elif isinstance(state.get("task_package"), dict):
+    elif state.get("task_package") is not None:
         danh_sach_task = [state["task_package"]]
+    elif isinstance(state.get("task_packages"), list):
+        danh_sach_task = list(state["task_packages"])
 
     if not danh_sach_task:
         return {
@@ -845,8 +996,13 @@ def run_node(
             "node3_meta": _tong_hop_meta_node3([], cfg, start),
         }
 
-    # Toán tử if/else rút gọn: ưu tiên mock client truyền vào, ngược lại tạo 1 QdrantClient dùng chung
-    client = qdrant_client if qdrant_client is not None else _tao_qdrant_client(cfg["qdrant"])
+    # Chỉ khởi tạo QdrantClient khi có ít nhất 1 task cần truy xuất (100% skipped -> 0 tài nguyên)
+    skip_statuses = set(cfg["fusion"].get("skip_task_statuses") or ["invalid_query"])
+    # Biểu thức generator trong any() kiểm tra xem batch có ít nhất 1 task cần truy xuất Qdrant hay không
+    co_task_can_truy_xuat = any(_task_can_truy_xuat(pkg, skip_statuses) for pkg in danh_sach_task)
+    tu_tao_client = qdrant_client is None and co_task_can_truy_xuat
+    # Toán tử if/else rút gọn: chỉ tạo QdrantClient dùng chung khi thật sự có task cần truy xuất
+    client = _tao_qdrant_client(cfg["qdrant"]) if tu_tao_client else qdrant_client
     max_workers = max(1, int(cfg["fusion"].get("max_workers", 5)))
     ket_qua: list[dict[str, Any]] = []
 
@@ -865,11 +1021,11 @@ def run_node(
                     ket_qua.append(fut.result())
     finally:
         # Đóng kết nối Qdrant nếu chính run_node tự tạo (client mock/truyền vào do caller quản lý)
-        if qdrant_client is None:
+        if tu_tao_client and client is not None:
             client.close()
 
-    # Sắp xếp đúng thứ tự t1..tN (lambda lấy khóa "order")
-    ket_qua.sort(key=lambda muc: int(muc.get("order", 0)))
+    # Sắp xếp tất định theo cặp (order, task_id) (lambda lấy khóa order an toàn và task_id)
+    ket_qua.sort(key=lambda muc: (parse_int_safe(muc.get("order"), default=0), str(muc.get("task_id") or "")))
     return {
         "task_retrieval_results": ket_qua,
         "node3_meta": _tong_hop_meta_node3(ket_qua, cfg, start),
@@ -886,18 +1042,25 @@ def build_node3_graph(
     from langgraph.types import Send
 
     def _prepare_node(state: Node3State) -> dict[str, Any]:
-        """Bước 3a: Ghi nhận thời điểm bắt đầu và chuẩn hóa danh sách task_packages."""
+        """Bước 3a: Ghi nhận thời điểm bắt đầu và chuẩn hóa danh sách task_packages (ưu tiên task_package mới)."""
         started_at = time.perf_counter()
-        tasks: list[dict[str, Any]] = []
-        if isinstance(state.get("task_packages"), list):
-            tasks = list(state["task_packages"])
-        elif isinstance(state.get("task_package"), dict):
+        tasks: list[Any] = []
+        # Nếu đầu vào lượt này có task_package đơn lẻ mới (khác None) thì ưu tiên xử lý và không dùng lại lượt cũ
+        if state.get("task_package") is not None:
             tasks = [state["task_package"]]
+        elif isinstance(state.get("task_packages"), list):
+            tasks = list(state["task_packages"])
         # raw_retrieval_results = None kích hoạt reducer xóa sạch kết quả của lượt hỏi trước (cùng thread_id)
-        return {"task_packages": tasks, "raw_retrieval_results": None, "node3_meta": {"started_at": started_at}}
+        return {
+            "task_packages": tasks,
+            "task_package": None,
+            "raw_retrieval_results": None,
+            "node3_meta": {"started_at": started_at},
+        }
 
     def _fan_out_tasks(state: Node3State):
         """Rẽ nhánh Send(): mỗi câu Qi chạy 1 nhánh 3b_retrieveSingleTask hoàn toàn riêng."""
+        # Toán tử 'or []' coi None là danh sách rỗng
         tasks = state.get("task_packages") or []
         if not tasks:
             return "3c_finalizeRetrievals"
@@ -911,14 +1074,21 @@ def build_node3_graph(
         return {"raw_retrieval_results": [kq]}
 
     def _finalize_node(state: Node3State) -> dict[str, Any]:
-        """Bước 3c: Sắp xếp lại t1..tN và tổng hợp node3_meta sau khi mọi nhánh Send() xong."""
+        """Bước 3c: Sắp xếp tất định theo (order, task_id), tổng hợp node3_meta và xóa sạch task lượt cũ."""
         cfg = load_config()
+        # Toán tử 'or {}' phòng trường hợp node3_meta chưa khởi tạo
         prev_meta = dict(state.get("node3_meta") or {})
         started_at = float(prev_meta.get("started_at") or time.perf_counter())
+        # Toán tử 'or []' phòng trường hợp raw_retrieval_results là None
         sorted_results = list(state.get("raw_retrieval_results") or [])
-        # lambda sắp xếp danh sách kết quả theo đúng thứ tự order ban đầu
-        sorted_results.sort(key=lambda muc: int(muc.get("order", 0)))
+        # lambda sắp xếp danh sách kết quả tất định theo cặp (order, task_id)
+        sorted_results.sort(
+            key=lambda muc: (parse_int_safe(muc.get("order"), default=0), str(muc.get("task_id") or ""))
+        )
+        # Reset task_packages=[] và task_package=None để tuyệt đối không dính dữ liệu lượt cũ trên Checkpointer
         return {
+            "task_packages": [],
+            "task_package": None,
             "task_retrieval_results": sorted_results,
             "node3_meta": _tong_hop_meta_node3(sorted_results, cfg, started_at),
         }

@@ -260,8 +260,15 @@ class MainAnswerNodeTester(BaseNodeTester):
             _tao_task_node3("t1", 1, "Câu 1?"),
             _tao_task_node3("t2", 2, "Câu 2?"),
         ]
-        res = self.run_test(custom_input={"task_retrieval_results": tasks}, llm_runner=runner)
-        out = res["output"]
+        # Bật tường minh summary_model trong TC-07 để kiểm thử nhánh LLM Summarize ngay cả khi YAML mặc định tắt
+        from unittest import mock
+
+        mod = self.load_target_node()
+        cfg = mod.load_config()
+        cfg.setdefault("summary_model", {})["enabled"] = True
+        cfg.setdefault("limits", {})["save_json_log"] = False
+        with mock.patch.object(mod, "load_config", return_value=cfg):
+            out = mod.run_node({"task_retrieval_results": tasks}, llm_runner=runner)
         assert out["node6_meta"]["all_tasks_done"] is True
         assert out["node6_meta"]["completed_task_count"] == 3
         # List comprehension đối chiếu đúng thứ tự t1, t2, t3 sau bước sắp xếp

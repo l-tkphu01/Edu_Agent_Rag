@@ -25,13 +25,24 @@ from typing import Any, Callable
 
 import yaml
 
-# Bảo đảm import được các tiện ích từ ingestion_chunk/
+# Bảo đảm import được các tiện ích dùng chung từ agent_node/ và ingestion_chunk/
 AGENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = AGENT_DIR.parent
 INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
-if str(INGESTION_DIR) not in sys.path:
-    sys.path.insert(0, str(INGESTION_DIR))
+# Duyệt từng thư mục cần thiết để bổ sung vào sys.path nếu chưa có
+for _duong_dan in (str(PROJECT_ROOT), str(INGESTION_DIR)):
+    if _duong_dan not in sys.path:
+        sys.path.insert(0, _duong_dan)
 
+from agent_node.backend_utils import (
+    coerce_str_list,
+    escape_xml_attr,
+    escape_xml_tags,
+    extract_ai_content,
+    extract_json_object,
+    is_timeout_error,
+    validate_safe_url,
+)
 from ingest_qdrant import nap_bien_moi_truong_tu_env
 from legal_chunker import tinh_sha256_van_ban, tinh_ty_le_tieng_viet_co_dau
 
@@ -104,15 +115,78 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
 
 
 def _la_loi_timeout(err: BaseException) -> bool:
-    """Kiểm tra lỗi có phải timeout để chỉ fallback DeepSeek Platform khi quá hạn."""
-    if isinstance(err, TimeoutError):
+    """Kiểm tra lỗi có phải timeout thật hay không để chỉ fallback DeepSeek Platform khi quá hạn."""
+    return is_timeout_error(err)
+
+
+def _la_loi_client_vinh_vien(err: BaseException) -> bool:
+    """Nhận diện lỗi xác thực/yêu cầu vĩnh viễn phía client (400/401/403/404) để dừng sớm, không chia đôi đệ quy."""
+    # Set comprehension lấy tên các lớp trong chuỗi kế thừa của ngoại lệ
+    ten_lop = {c.__name__.lower() for c in type(err).__mro__}
+    lop_vinh_vien = {
+        "authenticationerror",
+        "permissiondeniederror",
+        "badrequesterror",
+        "notfounderror",
+        "unprocessableentityerror",
+    }
+    # Nếu ngoại lệ thuộc nhóm lớp lỗi client vĩnh viễn -> dừng ngay
+    if ten_lop & lop_vinh_vien:
         return True
-    chuoi = f"{type(err).__name__} {err}".lower()
-    return "timeout" in chuoi or "timed out" in chuoi
+
+    msg = str(err).lower()
+    # Kiểm tra các mã trạng thái HTTP hoặc thông điệp xác thực/cấu hình vĩnh viễn
+    dau_hieu_vinh_vien = (
+        "401",
+        "403",
+        "400",
+        "404",
+        "invalid api key",
+        "invalid_api_key",
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "thiếu biến môi trường",
+        "api_address",
+    )
+    # Kiểm tra có bất kỳ dấu hiệu lỗi client vĩnh viễn nào trong thông điệp lỗi không
+    for dau_hieu in dau_hieu_vinh_vien:
+        if dau_hieu in msg:
+            return True
+    return False
+
+
+def _co_the_chia_doi_lo(err: BaseException | None) -> bool:
+    """Chỉ cho phép chia đôi lô đệ quy trên lỗi parse JSON, phản hồi rỗng/length, thiếu khóa 'flagged' hoặc timeout."""
+    # Nếu không có lỗi hoặc là lỗi xác thực/client vĩnh viễn thì cấm chia đôi
+    if err is None or _la_loi_client_vinh_vien(err):
+        return False
+    # Cho phép chia đôi khi lô lớn bị quá thời gian phản hồi
+    if is_timeout_error(err):
+        return True
+    msg = str(err).lower()
+    # Chỉ chia đôi trên các lỗi do phản hồi JSON của lô quá dài/bị cắt cụt/sai cấu trúc
+    dau_hieu_chia_doi = (
+        "lỗi parse json",
+        "nội dung rỗng",
+        "finish_reason=length",
+        "thiếu khóa 'flagged'",
+        "json",
+        "length",
+    )
+    # Duyệt danh sách dấu hiệu cho phép chia đôi lô
+    for dau_hieu in dau_hieu_chia_doi:
+        if dau_hieu in msg:
+            return True
+    return False
 
 
 def _tao_client_json(cfg_model: dict[str, Any]):
-    """Khởi tạo ChatOpenRouter hoặc ChatDeepSeek chế độ trả JSON xác định (temperature=0.0)."""
+    """Khởi tạo ChatOpenRouter hoặc ChatDeepSeek chế độ trả JSON xác định (có kiểm tra URL an toàn & tắt reasoning)."""
+    # Kiểm tra api_address an toàn chống SSRF trước khi đọc key và tạo client HTTP
+    # Toán tử 'or ""' tránh None trước khi kiểm tra URL
+    api_address = validate_safe_url(str(cfg_model.get("api_address") or ""), field_name="api_address")
+
     nap_bien_moi_truong_tu_env(PROJECT_ROOT / ".env")
     # Toán tử 'or ""' chuyển None thành chuỗi rỗng trước khi strip()
     api_key = (os.getenv(str(cfg_model.get("api_key_env") or "")) or "").strip()
@@ -120,19 +194,23 @@ def _tao_client_json(cfg_model: dict[str, Any]):
         raise RuntimeError(f"Thiếu biến môi trường {cfg_model.get('api_key_env')}.")
 
     timeout_sec = float(cfg_model.get("timeout_sec", 25))
+    # Toán tử 'or "openrouter"' đặt nhà cung cấp mặc định nếu config bỏ trống
     provider = str(cfg_model.get("provider") or "openrouter")
     if provider == "openrouter":
         from langchain_openrouter import ChatOpenRouter
 
+        # Đọc cờ reasoning_enabled (mặc định False để không đốt output token gây cắt JSON)
+        reasoning_enabled = bool(cfg_model.get("reasoning_enabled", False))
         return ChatOpenRouter(
             model=cfg_model["model_name"],
-            base_url=cfg_model["api_address"],
+            base_url=api_address,
             api_key=api_key,
             temperature=0.0,
             max_tokens=4096,
             top_p=1.0,
             timeout=int(timeout_sec * 1000),  # OpenRouter nhận mili-giây
             max_retries=0,
+            reasoning={"enabled": reasoning_enabled},
             model_kwargs={"response_format": {"type": "json_object"}},
         )
 
@@ -140,7 +218,7 @@ def _tao_client_json(cfg_model: dict[str, Any]):
 
     return ChatDeepSeek(
         model=cfg_model["model_name"],
-        api_base=cfg_model["api_address"],
+        api_base=api_address,
         api_key=api_key,
         temperature=0.0,
         max_tokens=4096,
@@ -152,25 +230,13 @@ def _tao_client_json(cfg_model: dict[str, Any]):
 
 
 def _boc_json_an_toan(noi_dung: str) -> dict[str, Any]:
-    """Giải mã JSON từ phản hồi LLM (xử lý an toàn cả khi model bọc ```json ... ```)."""
-    chuoi = str(noi_dung or "").strip()
-    try:
-        return json.loads(chuoi)
-    except json.JSONDecodeError:
-        khop = re.search(r"\{.*\}", chuoi, flags=re.DOTALL)
-        if khop:
-            return json.loads(khop.group(0))
-        raise
+    """Giải mã JSON object đầu tiên hợp lệ từ phản hồi LLM bằng helper dùng chung."""
+    return extract_json_object(noi_dung)
 
 
 def _vo_hieu_hoa_the(van_ban: str) -> str:
-    """Chặn thoát thẻ <ocr_batch> để phòng thủ Indirect Prompt Injection."""
-    return re.sub(
-        r"(?i)(</?ocr_batch>)",
-        # Lambda đổi dấu < > sang thực thể HTML an toàn
-        lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),
-        van_ban,
-    )
+    """Chặn thoát khung thẻ XML (<ocr_batch>, <chunk>, <system>...) chống Indirect Prompt Injection."""
+    return escape_xml_tags(van_ban)
 
 
 def _doc_cache_ocr(cache_path: Path | None) -> dict[str, dict[str, Any]]:
@@ -208,14 +274,28 @@ def _kiem_tra_nhanh_ocr_cung(parent: dict[str, Any]) -> dict[str, Any] | None:
     van_ban = str(parent.get("text") or "")
     cid = str(parent.get("chunk_id") or "")
 
+    # Nếu văn bản chứa ký tự giải mã hỏng U+FFFD (\ufffd) -> trích ngữ cảnh thực xung quanh để admin dễ đối chiếu
     if "\ufffd" in van_ban:
+        cac_doan: list[str] = []
+        # Duyệt tối đa 3 vị trí xuất hiện ký tự \ufffd để trích ngữ cảnh khoảng 25 ký tự mỗi bên
+        for khop in re.finditer("\ufffd", van_ban):
+            bat_dau = max(0, khop.start() - 25)
+            ket_thuc = min(len(van_ban), khop.end() + 25)
+            # Cú pháp [bat_dau:ket_thuc] cắt đoạn ngữ cảnh bao quanh ký tự giải mã lỗi
+            doan = re.sub(r"\s+", " ", van_ban[bat_dau:ket_thuc]).strip()
+            if doan and doan not in cac_doan:
+                cac_doan.append(doan)
+            if len(cac_doan) >= 3:
+                break
+        # Toán tử 'or' đảm bảo danh sách snippets không bao giờ rỗng hoặc chứa chuỗi ""
+        snippets_loi = cac_doan or ["\ufffd"]
         return {
             "chunk_id": cid,
             "has_ocr_error": True,
             "severity": "high",
             "error_types": ["garbled_char"],
-            "snippets": [""],
-            "reason": "Chứa ký tự giải mã lỗi () do hỏng font/OCR.",
+            "snippets": snippets_loi,
+            "reason": "Chứa ký tự giải mã lỗi (\\ufffd / U+FFFD) do hỏng font/OCR.",
             "checked_by": "rule_fast_check",
         }
 
@@ -251,15 +331,21 @@ def _goi_deepseek_kiem_tra_lo(
     hop_le_ids: set[str] = set()
     ban_do_chunk: dict[str, dict[str, Any]] = {}
 
+    # Duyệt từng chunk trong lô để đóng gói an toàn vào thẻ <chunk> chống Prompt Injection
     for p in lo_chunks:
         cid = str(p["chunk_id"])
         hop_le_ids.add(cid)
         ban_do_chunk[cid] = p
         # Gửi tối đa 3.500 ký tự đầu mỗi chunk (Parent tối đa ~4.000 ký tự) để không vượt token lô
+        # Toán tử 'or ""' tránh None trước khi thoát thẻ XML
         noi_dung = _vo_hieu_hoa_the(str(p.get("text") or ""))
         if len(noi_dung) > 3500:
+            # Cú pháp [:3500] cắt lấy 3.500 ký tự đầu để giữ tổng kích thước lô trong giới hạn token
             noi_dung = noi_dung[:3500] + "\n...[đã cắt bớt cuối đoạn]"
-        cac_dong.append(f'<chunk id="{cid}" title="{p.get("law_clause_title", "")}">')
+        # Thoát thuộc tính XML cho cả chunk_id lẫn law_clause_title chống breakout dấu ngoặc kép/thẻ đóng
+        cid_an_toan = escape_xml_attr(cid)
+        title_an_toan = escape_xml_attr(p.get("law_clause_title", ""))
+        cac_dong.append(f'<chunk id="{cid_an_toan}" title="{title_an_toan}">')
         cac_dong.append(noi_dung)
         cac_dong.append("</chunk>")
     cac_dong.append("</ocr_batch>")
@@ -287,42 +373,56 @@ def _goi_deepseek_kiem_tra_lo(
         model_da_dung = str(fallback_cfg.get("model_name") or "deepseek-chat")
         res = _goi_co_timeout(lambda: _invoke("fallback", fallback_cfg), timeout_fb)
 
-    raw_text = str(res.get("content") if isinstance(res, dict) else getattr(res, "content", "") or "")
-    meta = res.get("response_metadata") if isinstance(res, dict) else getattr(res, "response_metadata", {})
-    finish_reason = (meta or {}).get("finish_reason", "unknown")
+    raw_text, finish_reason_extracted = extract_ai_content(res)
+    # Toán tử 'or "unknown"' giữ giá trị mặc định nếu provider không trả finish_reason
+    finish_reason = finish_reason_extracted or "unknown"
     if not raw_text.strip():
         raise ValueError(
             f"LLM trả nội dung rỗng (finish_reason={finish_reason}, batch_size={len(lo_chunks)}, first={lo_chunks[0]['chunk_id']})"
         )
+    # Giải mã JSON object; ném ValueError để fail-closed nếu JSON hỏng/cắt cụt
     try:
         parsed = _boc_json_an_toan(raw_text)
     except Exception as parse_err:
         raise ValueError(
             f"Lỗi parse JSON (finish_reason={finish_reason}, len={len(raw_text)}, first={lo_chunks[0]['chunk_id']}): {parse_err}"
         ) from parse_err
-    flagged_tho = parsed.get("flagged") if isinstance(parsed, dict) else []
+
+    # Fail-closed tuyệt đối: bắt buộc phải có khóa 'flagged' đúng kiểu list (không âm thầm đánh sạch!)
+    if not isinstance(parsed, dict) or "flagged" not in parsed or not isinstance(parsed["flagged"], list):
+        raise ValueError(
+            f"Phản hồi OCR sai cấu trúc JSON: thiếu khóa 'flagged' dạng list (first={lo_chunks[0]['chunk_id']})."
+        )
+    flagged_tho = parsed["flagged"]
 
     ban_do_loi: dict[str, dict[str, Any]] = {}
-    if isinstance(flagged_tho, list):
-        for muc in flagged_tho:
-            if not isinstance(muc, dict):
-                continue
-            cid = str(muc.get("chunk_id") or "").strip()
-            # Chỉ chấp nhận đúng chunk_id có thật trong lô đang hỏi (chống bịa ID)
-            if cid not in hop_le_ids:
-                continue
-            raw_snips = muc.get("snippets") or []
-            # List comprehension ép chuỗi và bỏ phần tử rỗng, tối đa 5 trích đoạn
-            snippets = [str(s).strip() for s in raw_snips if str(s).strip()][:5]
-            ban_do_loi[cid] = {
-                "chunk_id": cid,
-                "has_ocr_error": True,
-                "severity": str(muc.get("severity") or "medium"),
-                "error_types": list(muc.get("error_types") or ["typo"]),
-                "snippets": snippets,
-                "reason": str(muc.get("reason") or "Phát hiện lỗi chính tả / xót chữ nghi do OCR.").strip(),
-                "checked_by": model_da_dung,
-            }
+    # Duyệt danh sách chunk bị gắn cờ và chuẩn hóa chặt kiểu dữ liệu từng trường
+    for muc in flagged_tho:
+        if not isinstance(muc, dict):
+            continue
+        # Toán tử 'or ""' tránh None khi đọc chunk_id
+        cid = str(muc.get("chunk_id") or "").strip()
+        # Chỉ chấp nhận đúng chunk_id có thật trong lô đang hỏi (chống bịa ID)
+        if cid not in hop_le_ids:
+            continue
+        # Dùng coerce_str_list tránh tách chuỗi đơn thành từng ký tự; cắt [:5] lấy tối đa 5 trích đoạn
+        snippets = coerce_str_list(muc.get("snippets"))[:5]
+        # Toán tử 'or ["typo"]' gán loại lỗi mặc định khi danh sách rỗng
+        error_types = coerce_str_list(muc.get("error_types")) or ["typo"]
+        # Chuẩn hóa mức độ nghiêm trọng về đúng tập {"high", "medium"} (mặc định "medium")
+        muc_do_tho = str(muc.get("severity") or "medium").strip().lower()
+        # Toán tử if/else rút gọn ép giá trị lạ về "medium"
+        severity_chuan = muc_do_tho if muc_do_tho in ("high", "medium") else "medium"
+        ban_do_loi[cid] = {
+            "chunk_id": cid,
+            "has_ocr_error": True,
+            "severity": severity_chuan,
+            "error_types": error_types,
+            "snippets": snippets,
+            # Toán tử 'or' dùng mô tả mặc định nếu LLM để trống reason
+            "reason": str(muc.get("reason") or "Phát hiện lỗi chính tả / xót chữ nghi do OCR.").strip(),
+            "checked_by": model_da_dung,
+        }
 
     ket_qua_lo: list[dict[str, Any]] = []
     for p in lo_chunks:
@@ -412,8 +512,9 @@ def kiem_tra_ocr_hang_loat(
 
     if cac_lo:
         def _xu_ly_mot_lo(lo: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            # Thử lại tối đa 2 lần; nếu vẫn lỗi JSON/rỗng và lô > 1 chunk thì tự chia đôi để cô lập chunk khó
+            """Thực thi kiểm tra OCR trên 1 lô: dừng sớm với lỗi client 401/403/400, chỉ chia đôi trên lỗi JSON/length/timeout."""
             loi_cuoi: Exception | None = None
+            # Thử tối đa 2 lần cho các lỗi tạm thời hoặc lỗi parse JSON
             for lan in range(1, 3):
                 try:
                     kq = _goi_deepseek_kiem_tra_lo(lo, model_cfg, fallback_cfg, llm_runner=llm_runner)
@@ -421,17 +522,24 @@ def kiem_tra_ocr_hang_loat(
                     return kq
                 except Exception as err:
                     loi_cuoi = err
+                    # Nếu là lỗi xác thực/client vĩnh viễn (401/403/400/404) -> dừng ngay, không retry và không chia đôi!
+                    if _la_loi_client_vinh_vien(err):
+                        raise RuntimeError(
+                            f"Lỗi client vĩnh viễn khi kiểm tra OCR lô {len(lo)} chunk: {err}"
+                        ) from err
                     if lan < 2:
                         time.sleep(1.5 * lan)
-            if len(lo) > 1:
+            # Chỉ tự chia đôi đệ quy trên lỗi parse JSON / length / thiếu 'flagged' / timeout
+            if len(lo) > 1 and _co_the_chia_doi_lo(loi_cuoi):
                 giua = len(lo) // 2
                 print(
                     f"[OCR-Warn] Lô {len(lo)} chunk lỗi ({loi_cuoi}) -> tự chia đôi thành {giua} + {len(lo) - giua} chunk.",
                     flush=True,
                 )
+                # Cú pháp [:giua] và [giua:] tách lô làm 2 nửa để cô lập chunk gây cắt JSON/timeout
                 return _xu_ly_mot_lo(lo[:giua]) + _xu_ly_mot_lo(lo[giua:])
             raise RuntimeError(
-                f"Chunk đơn lẻ {lo[0]['chunk_id']} thất bại sau retry: {loi_cuoi}"
+                f"Lô OCR ({lo[0]['chunk_id']}, size={len(lo)}) thất bại sau retry: {loi_cuoi}"
             )
 
         so_luong = max(1, min(max_workers, len(cac_lo)))

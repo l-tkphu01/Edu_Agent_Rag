@@ -40,8 +40,14 @@ class UpdateAgentState(TypedDict, total=False):
     # --- 3. Vòng lặp ReAct / Tool-Calling của DeepSeek (Node 2 <-> Node 3) ---
     # Annotated với add_messages để LangGraph tự động nối tin nhắn mới, không làm mất lịch sử gọi tool
     messages: Annotated[list[AnyMessage], add_messages]
-    tool_steps_used: int                       # Đếm số lần đã gọi 3_tool_node để chặn vượt max_tool_steps_per_batch
+    tool_steps_used: int                       # Đếm số lần đã gọi 3_tool_node trong lô hiện tại để chặn vượt max_tool_steps_per_batch
     agent_model_meta: dict[str, Any]           # Thông tin provider/model/fallback/thời gian gọi DeepSeek
+    # Các trường điều phối chia lô Nhóm A & theo dõi nộp tool hoàn toàn trong State (an toàn đa luồng, không dùng closure)
+    agent_batches: list[list[str]]             # Danh sách các lô chunk_id Nhóm A đã chia theo chunks_per_agent_batch
+    current_batch_index: int                   # Chỉ số lô Nhóm A đang phân tích (0, 1, ...)
+    batch_messages_start_index: int            # Vị trí bắt đầu trong messages của lô Nhóm A hiện tại
+    batch_submitted_ok: bool                   # Cờ xác nhận DeepSeek đã gọi submit_update_actions hợp lệ cho lô hiện tại
+    remind_count: int                          # Số lần đã nhắc DeepSeek gọi submit_update_actions cho lô hiện tại
 
     # --- 4. Kết quả kiểm định & Danh sách kiểm duyệt 4 nhóm (Node 4) ---
     proposed_actions: list[dict[str, Any]]     # Danh sách hành động JSON DeepSeek nộp qua submit_update_actions
