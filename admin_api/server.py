@@ -24,10 +24,12 @@ import mimetypes
 import os
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,16 +41,26 @@ import yaml
 # Đường dẫn gốc dự án (/app trong Docker, e:\TLCN khi chạy local)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ADMIN_API_DIR = PROJECT_ROOT / "admin_api"
+AGENT_NODE_DIR = PROJECT_ROOT / "agent_node"
 AGENT_UPDATE_DIR = PROJECT_ROOT / "agent_update_chunk"
 INGESTION_DIR = PROJECT_ROOT / "ingestion_chunk"
 TEST_NODES_DIR = PROJECT_ROOT / "test_nodes"
 NODE1_TEST_DIR = TEST_NODES_DIR / "1_testQueryRewrite"
 UPDATE_TEST_DIR = TEST_NODES_DIR / "test_agent_update_chunk"
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+PUBLIC_LAWS_DIR = PROJECT_ROOT / "public" / "laws"
 
-for duong_dan in (str(ADMIN_API_DIR), str(AGENT_UPDATE_DIR), str(INGESTION_DIR), str(TEST_NODES_DIR)):
+for duong_dan in (
+    str(ADMIN_API_DIR),
+    str(AGENT_NODE_DIR),
+    str(AGENT_UPDATE_DIR),
+    str(INGESTION_DIR),
+    str(TEST_NODES_DIR),
+):
     if duong_dan not in sys.path:
         sys.path.insert(0, duong_dan)
+
+import edu_rag_pipeline as rag_pipeline
 
 from admin_log import (
     doc_phien_cho_duyet,
@@ -81,9 +93,21 @@ INGESTION_CONFIG_PATH = INGESTION_DIR / "config.yaml"
 # Múi giờ Việt Nam (UTC+7)
 _VN_TZ = timezone(timedelta(hours=7))
 
-# Khóa quản lý hủy request đang chạy cho Node 1
+# Khóa quản lý hủy request đang chạy cho Node 1 & luồng Chat Pipeline
 _CANCEL_LOCK = threading.Lock()
 _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
+
+# Kho lưu bền vững conversation_summary theo session_id bằng SQLite (WAL + TTL 7 ngày chống mất khi restart)
+_CHAT_LOCK = threading.Lock()
+CHAT_SESSIONS_DB_PATH = OUTPUT_DIR / "chat_sessions.sqlite3"
+CHAT_SESSION_TTL_SEC = int(os.getenv("CHAT_SESSION_TTL_SEC", str(7 * 86400)))
+
+# Giới hạn tần suất gọi API chat theo IP (sliding window 60s) chống spam đốt token
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque[float]] = {}
+CHAT_RATE_LIMIT_PER_MIN = int(os.getenv("CHAT_RATE_LIMIT_PER_MIN", "60"))
+# Nếu đặt ADMIN_API_TOKEN trong .env thì bắt buộc gửi header X-Admin-Token cho các API /admin/*
+ADMIN_API_TOKEN = (os.getenv("ADMIN_API_TOKEN") or "").strip()
 
 # Cache nhẹ danh sách payload khi browse Admin (tự làm mới mỗi khi có ghi/rollback/xóa)
 _CACHE_LOCK = threading.Lock()
@@ -264,6 +288,241 @@ def _demo_mock_llm_runner(role, cfg, messages, max_tokens):
     }
 
 
+def _mo_ket_noi_session_db() -> sqlite3.Connection:
+    """Mở kết nối SQLite lưu tóm tắt hội thoại theo phiên (tự tạo bảng & bật WAL bền vững)."""
+    CHAT_SESSIONS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(CHAT_SESSIONS_DB_PATH), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            conversation_summary TEXT NOT NULL DEFAULT '',
+            conversation_history TEXT NOT NULL DEFAULT '[]',
+            updated_ts REAL NOT NULL
+        )
+        """
+    )
+    return conn
+
+
+def _lay_ngu_canh_phien(session_id: str) -> dict[str, Any]:
+    """Đọc conversation_summary và conversation_history của phiên từ SQLite (tự bỏ qua phiên hết hạn TTL)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return {"conversation_summary": "", "conversation_history": []}
+    now_ts = time.time()
+    with _CHAT_LOCK:
+        with _mo_ket_noi_session_db() as conn:
+            row = conn.execute(
+                "SELECT conversation_summary, conversation_history, updated_ts FROM chat_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+    if not row:
+        return {"conversation_summary": "", "conversation_history": []}
+    summary_txt, hist_json, updated_ts = row
+    if (now_ts - float(updated_ts or 0.0)) > CHAT_SESSION_TTL_SEC:
+        return {"conversation_summary": "", "conversation_history": []}
+    try:
+        hist_obj = json.loads(hist_json or "[]")
+    except json.JSONDecodeError:
+        hist_obj = []
+    # Toán tử if/else rút gọn: bảo đảm trả list kể cả khi dữ liệu cũ bị lỗi định dạng
+    return {
+        "conversation_summary": str(summary_txt or ""),
+        "conversation_history": list(hist_obj) if isinstance(hist_obj, list) else [],
+    }
+
+
+def _luu_ngu_canh_phien(session_id: str, summary: str, history: list[dict[str, Any]]) -> None:
+    """Lưu bền vững bản tóm tắt tích lũy vào SQLite và tự dọn các phiên quá hạn TTL."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    now_ts = time.time()
+    cutoff = now_ts - CHAT_SESSION_TTL_SEC
+    hist_json = json.dumps(list(history or []), ensure_ascii=False)
+    with _CHAT_LOCK:
+        with _mo_ket_noi_session_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (session_id, conversation_summary, conversation_history, updated_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    conversation_summary = excluded.conversation_summary,
+                    conversation_history = excluded.conversation_history,
+                    updated_ts = excluded.updated_ts
+                """,
+                (sid, str(summary or ""), hist_json, now_ts),
+            )
+            # Dọn các phiên đã quá hạn TTL tránh phình dung lượng file SQLite
+            conn.execute("DELETE FROM chat_sessions WHERE updated_ts < ?", (cutoff,))
+
+
+def _kiem_tra_rate_limit(client_ip: str) -> bool:
+    """Giới hạn tần suất gọi API chat theo cửa sổ trượt 60s cho từng địa chỉ IP."""
+    if CHAT_RATE_LIMIT_PER_MIN <= 0:
+        return True
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE_BUCKETS.get(client_ip)
+        if bucket is None:
+            bucket = deque()
+            _RATE_BUCKETS[client_ip] = bucket
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        if len(bucket) >= CHAT_RATE_LIMIT_PER_MIN:
+            return False
+        bucket.append(now)
+        return True
+
+
+def _demo_mock_pipeline_runners():
+    """Tạo bộ runner giả lập tối thiểu khi UI/test chủ động gửi _use_mock=true (không đụng Qdrant)."""
+    chunk_mau = {
+        "chunk_id": "72-vbhn-vpqh-d85-parent",
+        "original_law_name": "Luật Giáo dục (72/VBHN-VPQH)",
+        "law_clause_title": "Điều 85. Học bổng, trợ cấp xã hội, hỗ trợ tiền đóng học phí và chi phí sinh hoạt",
+        "issue_date": "2019-06-14",
+        "status": "active",
+        "source_url": "https://vbpl.vn",
+        "public_source_path": "/public/laws/01_Nen-tang-giao-duc-va-nha-giao/43-2019-QH14_d197310.pdf",
+        "updated_at": "2026-01-01",
+        "law_references": [],
+        "replaced_by_chunk_id": None,
+        "char_start": 0,
+        "content_sha256": "mock-d85",
+        "text": (
+            "Điều 85. Học bổng, trợ cấp xã hội, miễn, giảm học phí, hỗ trợ tiền đóng học phí và chi phí sinh hoạt. "
+            "4. Học sinh, sinh viên sư phạm được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học. "
+            "Người được hưởng chính sách sau 02 năm kể từ khi tốt nghiệp nếu không công tác trong ngành giáo dục thì phải bồi hoàn."
+        ),
+        "is_parent": True,
+        "parent_chunk_id": None,
+    }
+
+    class _MockPoint:
+        """Điểm dữ liệu Qdrant giả lập cho chế độ _use_mock."""
+
+        def __init__(self, pid: str, payload: dict[str, Any], score: float, vec: list[float]):
+            """Lưu id, payload, score và vector giả lập."""
+            self.id = pid
+            self.payload = payload
+            self.score = score
+            self.vector = {"dense": vec}
+
+    class _MockResp:
+        """Kết quả query_points giả lập."""
+
+        def __init__(self, points: list[_MockPoint]):
+            """Gắn danh sách điểm giả lập."""
+            self.points = points
+
+    class _MockQdrant:
+        """QdrantClient giả lập trả về 7 Parent khác nhau."""
+
+        def _ds(self) -> list[_MockPoint]:
+            """Sinh 7 Parent giả lập có vector đơn vị trực giao 1024 chiều (đúng chuẩn BGE-M3)."""
+            out: list[_MockPoint] = []
+            for idx in range(7):
+                p = dict(chunk_mau)
+                if idx > 0:
+                    p["chunk_id"] = f"mock-d{idx}-parent"
+                    p["law_clause_title"] = f"Điều {idx}. Quy định bổ trợ giáo dục số {idx}"
+                    p["content_sha256"] = f"mock-sha-{idx}"
+                    p["text"] = f"Điều {idx}. Quy định bổ trợ giáo dục số {idx}."
+                # List comprehension tạo vector đơn vị 1024 chiều khớp ràng buộc của Node 3
+                vec = [1.0 if j == idx else 0.0 for j in range(1024)]
+                out.append(_MockPoint(f"pid-{idx}", p, 1.0 - idx * 0.05, vec))
+            return out
+
+        def query_points(self, **kwargs):
+            """Trả về tập 7 Parent giả lập."""
+            return _MockResp(self._ds())
+
+        def retrieve(self, **kwargs):
+            """Tra cứu Parent theo danh sách id."""
+            # Dict comprehension lập bảng tra nhanh id -> point
+            bang = {pt.id: pt for pt in self._ds()}
+            # List comprehension trả đúng điểm khớp hoặc điểm đầu
+            return [bang.get(i, self._ds()[0]) for i in (kwargs.get("ids") or [])]
+
+        def scroll(self, **kwargs):
+            """Quét toàn bộ 7 Parent giả lập cho bước Cosine."""
+            return (self._ds(), None)
+
+        def close(self) -> None:
+            """Không cần đóng tài nguyên với mock client."""
+            return None
+
+    def _mock_embed(texts: list[str], cfg: dict[str, Any]) -> list[list[float]]:
+        """Trả vector 1024 chiều khớp với _MockQdrant và chuẩn BGE-M3."""
+        # List comprehension tạo vector đơn vị 1024 chiều (trùng chiều 0 với Điều 85) cho từng chuỗi đầu vào
+        return [[1.0 if j == 0 else 0.0 for j in range(1024)] for _ in texts]
+
+    def _mock_n2(role, cfg, messages, max_tokens):
+        """Mock Node 2 trả về 1 câu q_policy."""
+        return {
+            "content": json.dumps({"status": "ok", "q_policy": "Chính sách hỗ trợ học phí sinh viên sư phạm"}, ensure_ascii=False),
+            "response_metadata": {"finish_reason": "stop"},
+        }
+
+    def _mock_n6(role, cfg, messages, max_tokens):
+        """Mock Node 6 cho cả Main (6b) và Verifier (6b2)."""
+        sys_txt = str(messages[0][1] or "").lower()
+        # Phân biệt đúng Agent Kiểm duyệt (6b2) theo cụm từ mở đầu duy nhất của SECTION:VERIFIER
+        if "bạn là **agent kiểm duyệt trích dẫn pháp luật việt nam**" in sys_txt:
+            return {
+                "content": json.dumps(
+                    {"verdict": "pass", "cleaned_answer_text": "", "issues": [], "rewrite_instruction": "", "unsupported_claims": []},
+                    ensure_ascii=False,
+                ),
+                "response_metadata": {"finish_reason": "stop"},
+            }
+        return {
+            "content": json.dumps(
+                {
+                    "answer_status": "sufficient",
+                    "answer_text": (
+                        "Theo khoản 4 Điều 85 Luật Giáo dục (72/VBHN-VPQH), học sinh, sinh viên sư phạm "
+                        "được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học. "
+                        "Sau 02 năm kể từ khi tốt nghiệp nếu không công tác trong ngành giáo dục thì phải bồi hoàn."
+                    ),
+                    "citations": [
+                        {
+                            "chunk_id": "72-vbhn-vpqh-d85-parent",
+                            "article": "Điều 85",
+                            "clause": "Khoản 4",
+                            "quote_snippet": "Học sinh, sinh viên sư phạm được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học.",
+                            "reason": "Quy định trực tiếp chế độ hỗ trợ",
+                        }
+                    ],
+                    "missing_info_note": "",
+                },
+                ensure_ascii=False,
+            ),
+            "response_metadata": {"finish_reason": "stop"},
+        }
+
+    def _mock_n10a(role, cfg, messages, max_tokens):
+        """Mock Node 10a tạo bản tóm tắt tích lũy."""
+        return {
+            "content": json.dumps(
+                {"conversation_summary": "Đã hỏi về chế độ hỗ trợ học phí và sinh hoạt phí cho sinh viên sư phạm (Điều 85 K.4, 72/VBHN-VPQH)."},
+                ensure_ascii=False,
+            ),
+            "response_metadata": {"finish_reason": "stop"},
+        }
+
+    return {
+        "node2_llm_runner": _mock_n2,
+        "node3_qdrant_client": _MockQdrant(),
+        "node3_embed_fn": _mock_embed,
+        "node6_llm_runner": _mock_n6,
+        "node10a_llm_runner": _mock_n10a,
+    }
+
+
 def _dang_ky_request(request_id: str) -> threading.Event:
     event = threading.Event()
     if request_id:
@@ -403,6 +662,23 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/admin/scheduled-expiries":
                 self._send_json(200, {"items": _doc_pending_effective()})
+                return
+
+            # Phục vụ trực tiếp file PDF/tài liệu luật gốc trong public/laws/ (chặn path traversal)
+            if path.startswith("/public/laws/") or path.startswith("/laws/"):
+                # Cắt bỏ tiền tố "/public/laws/" hoặc "/laws/" để lấy đường dẫn tương đối an toàn
+                rel_str = path[len("/public/laws/") :] if path.startswith("/public/laws/") else path[len("/laws/") :]
+                base_dir = PUBLIC_LAWS_DIR.resolve()
+                target = (base_dir / rel_str).resolve()
+                try:
+                    target.relative_to(base_dir)
+                except ValueError:
+                    self._send_json(403, {"error": "Đường dẫn tài liệu không hợp lệ."})
+                    return
+                if not target.is_file():
+                    self._send_json(404, {"error": "Không tìm thấy tệp văn bản gốc."})
+                    return
+                self._send_file(target)
                 return
 
             # Giữ nguyên 2 form HTML kiểm thử cũ
@@ -571,6 +847,12 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
         try:
             # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
+            if path.startswith("/admin/") and ADMIN_API_TOKEN:
+                token = str(self.headers.get("X-Admin-Token") or "").strip()
+                if token != ADMIN_API_TOKEN:
+                    self._send_json(401, {"status": "FAIL", "error": "Thiếu hoặc sai X-Admin-Token."})
+                    return
+
             if path == "/admin/ingest/analyze":
                 self._handle_admin_analyze(body)
                 return
@@ -602,13 +884,29 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "OK", "result": kq})
                 return
 
-            # --- 2. Giữ nguyên các endpoint Node 1 cho Chat UI ---
-            if path == "/test/1_nodeQueryRewrite/cancel":
+            # --- 2. Chat Pipeline API (nối toàn luồng 1 -> 2 -> 3 -> 6 -> 10c -> 10a) ---
+            if path == "/chat/cancel" or path == "/test/1_nodeQueryRewrite/cancel":
                 request_id = str(body.get("request_id") or "").strip()
                 cancelled = _huy_request(request_id)
+                # Toán tử if/else rút gọn: báo đúng trạng thái hủy cho client
                 self._send_json(200, {"status": "cancelled" if cancelled else "not_found", "request_id": request_id})
                 return
 
+            if path == "/chat/rewrite":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
+                self._handle_chat_rewrite(body)
+                return
+
+            if path == "/chat/execute":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
+                self._handle_chat_execute(body)
+                return
+
+            # --- 3. Giữ nguyên các endpoint Node 1 tương thích ngược ---
             if path == "/test/1_nodeQueryRewrite":
                 tester = _load_node1_tester()
                 use_mock = bool(body.pop("_use_mock", True))
@@ -642,6 +940,139 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
         except Exception as err:
             self._send_json(400, {"status": "FAIL", "error": str(err)})
+
+    def _handle_chat_rewrite(self, body: dict[str, Any]) -> None:
+        """Gọi Node 1 kèm conversation_summary của phiên hiện tại (hỗ trợ nút Tạm dừng)."""
+        session_id = str(body.get("session_id") or "").strip()
+        request_id = str(body.get("request_id") or "").strip()
+        user_query = str(body.get("user_query") or "")
+        use_mock = bool(body.get("_use_mock", False))
+        ctx = _lay_ngu_canh_phien(session_id)
+
+        mod1 = rag_pipeline.load_pipeline_modules()["node1"]
+        # Toán tử if/else rút gọn: chỉ dùng mock khi client chủ động bật _use_mock=true
+        runner = _demo_mock_llm_runner if use_mock else None
+        state_in = {
+            "user_query": user_query,
+            "conversation_summary": ctx["conversation_summary"],
+        }
+
+        cancel_event = _dang_ky_request(request_id)
+        try:
+            t0 = time.perf_counter()
+            # Chạy Node 1 trong worker có thể hủy tức thì bằng cancel_event
+            da_huy, output = _chay_co_the_huy(
+                lambda: mod1.run_node(state_in, llm_runner=runner),  # lambda bọc lời gọi Node 1 không tham số
+                cancel_event,
+            )
+            # Cú pháp :.1f làm tròn mili-giây còn đúng 1 chữ số thập phân
+            elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
+        finally:
+            _xoa_request(request_id, cancel_event)
+
+        if da_huy:
+            self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
+            return
+
+        meta = output.get("node1_meta") or {}
+        # Toán tử if/else rút gọn: gắn nhãn PASS khi Node 1 tách được danh sách hợp lệ
+        status = "PASS" if meta.get("status") == "ok" else "FAIL"
+        self._send_json(
+            200,
+            {
+                "status": status,
+                "is_mock": use_mock,
+                "elapsed_ms": elapsed_ms,
+                "session_id": session_id,
+                "output": output,
+            },
+        )
+
+    def _handle_chat_execute(self, body: dict[str, Any]) -> None:
+        """Sau khi người dùng xác nhận List ở UI1 -> chạy 2 -> 3 -> 6 -> 10c -> 10a (có thể hủy)."""
+        session_id = str(body.get("session_id") or "").strip()
+        turn_id = str(body.get("turn_id") or f"turn-{int(time.time())}").strip()
+        request_id = str(body.get("request_id") or "").strip()
+        user_query = str(body.get("user_query") or "").strip()
+        ai_items = list(body.get("ai_items") or [])
+        use_mock = bool(body.get("_use_mock", False))
+
+        # Bước 1: Kiểm tra lại danh sách người dùng xác nhận theo limits của Node 1 (chống prompt dài > 150 ký tự)
+        mod1 = rag_pipeline.load_pipeline_modules()["node1"]
+        review_result = mod1.ap_dung_chinh_sua_nguoi_dung(
+            ai_items=ai_items,
+            user_payload={
+                "action": str(body.get("action") or "confirm"),
+                "items": body.get("items") or ai_items,
+                "user_note": body.get("user_note") or "",
+            },
+        )
+        if review_result.get("review_action") == "cancel":
+            self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
+            return
+
+        # Bước 2: Đọc conversation_summary cũ của phiên (tạo từ Node 10a ở các lượt trước)
+        ctx = _lay_ngu_canh_phien(session_id)
+        # Toán tử if/else rút gọn: dùng mock runner nếu _use_mock=true, ngược lại chạy Qdrant & OpenRouter thật
+        runners = _demo_mock_pipeline_runners() if use_mock else {}
+
+        cancel_event = _dang_ky_request(request_id)
+        try:
+            t0 = time.perf_counter()
+            da_huy, out = _chay_co_the_huy(
+                # lambda bọc lời gọi pipeline cho worker có thể hủy
+                lambda: rag_pipeline.chay_sau_duyet_list(
+                    user_query=user_query,
+                    review_result=review_result,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    conversation_summary=ctx["conversation_summary"],
+                    conversation_history=ctx["conversation_history"],
+                    **runners,  # Unpacking runners mock khi bật _use_mock=true
+                ),
+                cancel_event,
+            )
+            # Cú pháp :.1f làm tròn mili-giây còn đúng 1 chữ số thập phân
+            elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
+        finally:
+            _xoa_request(request_id, cancel_event)
+
+        if da_huy:
+            # Tuyệt đối không ghi đè conversation_summary khi người dùng chủ động bấm Tạm dừng
+            self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
+            return
+
+        # Bước 3: Chỉ cập nhật trí nhớ phiên khi 10c hoàn tất và 10a lưu thành công
+        if out.get("history_saved"):
+            _luu_ngu_canh_phien(
+                session_id=session_id,
+                summary=str(out.get("conversation_summary") or ""),
+                history=list(out.get("conversation_history") or []),
+            )
+
+        self._send_json(
+            200,
+            {
+                "status": "OK",
+                "is_mock": use_mock,
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "elapsed_ms": elapsed_ms,
+                "review_result": review_result,
+                "answer_items": list(out.get("answer_items") or []),
+                "summary": out.get("summary"),
+                "checklist_items": list(out.get("checklist_items") or []),
+                "completed_tasks": list(out.get("completed_tasks") or []),
+                "all_list_done": bool(out.get("all_list_done", False)),
+                "conversation_summary": str(out.get("conversation_summary") or ""),
+                "history_saved": bool(out.get("history_saved", False)),
+                "conversation_summary_meta": out.get("conversation_summary_meta") or {},
+                "node2_meta": out.get("node2_meta") or {},
+                "node3_meta": out.get("node3_meta") or {},
+                "node6_meta": out.get("node6_meta") or {},
+                "web_search_status": "not_implemented",
+            },
+        )
 
     def _handle_admin_analyze(self, body: dict[str, Any]) -> None:
         """Nhận văn bản .md mới -> tách chunk + chạy DeepSeek tool-calling trên Qdrant thật -> DỪNG chờ duyệt."""

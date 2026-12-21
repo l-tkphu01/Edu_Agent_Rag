@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { LAW_DOCS } from "../data/lawDocs";
+import { getCitationKey } from "../services/pipelineApi";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -8,6 +9,70 @@ import {
   StopIcon,
 } from "./Icons";
 import { Node1ReviewCard } from "./Node1ReviewCard";
+
+function renderFormattedText(text) {
+  const str = String(text || "");
+  const parts = str.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((seg, idx) => {
+    if (seg.startsWith("**") && seg.endsWith("**") && seg.length > 4) {
+      return <strong key={idx}>{seg.slice(2, -2)}</strong>;
+    }
+    return <React.Fragment key={idx}>{seg}</React.Fragment>;
+  });
+}
+
+function AnswerPlainBlocks({ text }) {
+  const lines = String(text || "")
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return null;
+
+  const blocks = [];
+  let bullets = [];
+  const flushBullets = () => {
+    if (bullets.length) {
+      blocks.push({ type: "ul", items: bullets });
+      bullets = [];
+    }
+  };
+  lines.forEach((line) => {
+    if (/^[-•*]\s+/.test(line)) {
+      bullets.push(line.replace(/^[-•*]\s+/, ""));
+    } else {
+      flushBullets();
+      blocks.push({ type: "p", text: line });
+    }
+  });
+  flushBullets();
+
+  return blocks.map((b, idx) =>
+    b.type === "ul" ? (
+      <ul key={idx}>
+        {b.items.map((item, i) => (
+          <li key={i}>{renderFormattedText(item)}</li>
+        ))}
+      </ul>
+    ) : (
+      <p key={idx}>{renderFormattedText(b.text)}</p>
+    )
+  );
+}
+
+const ANSWER_STATUS_MAP = {
+  sufficient: { label: "Đủ căn cứ", cls: "ok" },
+  partial: { label: "Bổ sung một phần", cls: "warn" },
+  insufficient: { label: "Chưa đủ căn cứ", cls: "muted" },
+  error: { label: "Lỗi tra cứu", cls: "err" },
+  skipped: { label: "Đã bỏ qua", cls: "muted" },
+};
+
+const VERIFY_STATUS_LABEL = {
+  pass: "Đã kiểm duyệt trích dẫn",
+  pass_after_rewrite: "Đã kiểm duyệt (viết lại 1 lần)",
+  pruned: "Đã lọc ý thiếu trích dẫn",
+  pruned_after_rewrite: "Đã lọc sau viết lại",
+};
 
 function InlineParts({ parts, activeCiteId, refOpen, onOpenCite }) {
   return parts.map((part, idx) => {
@@ -70,6 +135,7 @@ function TaskStepper({ total, index, onChange }) {
 
 export function ChatMessage({
   message,
+  docMap = LAW_DOCS,
   elapsedSec,
   activeCiteId,
   refOpen,
@@ -99,7 +165,9 @@ export function ChatMessage({
               <span />
               <span />
             </span>
-            <span className="loading-text">Đang phân tích câu hỏi…</span>
+            <span className="loading-text">
+              {message.label || "Đang phân tích câu hỏi…"}
+            </span>
             <span className="loading-timer">{elapsedSec.toFixed(1)}s</span>
           </div>
           <button type="button" className="btn-stop" onClick={onStopLoading}>
@@ -139,6 +207,8 @@ export function ChatMessage({
         initialItems={message.aiItems}
         maxItems={message.maxItems}
         maxUserEditChars={message.maxUserEditChars}
+        truncatedItemCount={message.truncatedItemCount || 0}
+        rawItemCount={message.rawItemCount || 0}
         onConfirm={(payload) => onConfirmReview(message.id, payload)}
         onCancel={() => onCancelReview(message.id)}
       />
@@ -214,7 +284,138 @@ export function ChatMessage({
     );
   }
 
-  /* Phản hồi AI tách riêng từng cặp Câu hỏi -> Câu trả lời */
+  /* Phản hồi thật từ pipeline 2 -> 3 -> 6 -> 10c -> 10a */
+  if (message.role === "pipeline_ai") {
+    const items = message.answerItems || [];
+    const safeIdx = Math.min(taskIdx, Math.max(0, items.length - 1));
+    const activeItem = items[safeIdx];
+    if (!activeItem) return null;
+
+    const fb = taskFeedback[activeItem.task_id] || { liked: false };
+    const statusInfo = ANSWER_STATUS_MAP[activeItem.answer_status] || ANSWER_STATUS_MAP.insufficient;
+    const verifyLabel = VERIFY_STATUS_LABEL[activeItem.verification?.status] || "";
+    const citations = activeItem.citations || [];
+    const canLike = activeItem.status === "ok" && activeItem.answer_status !== "error";
+
+    const handleMarkCorrectReal = () => {
+      setTaskFeedback((prev) => ({
+        ...prev,
+        [activeItem.task_id]: { ...prev[activeItem.task_id], liked: true },
+      }));
+      onNotify(`Đã ghi nhận đánh giá đúng cho câu ${safeIdx + 1}`);
+    };
+
+    return (
+      <div className="msg-ai">
+        <div className="ai-avatar">L</div>
+        <div className="ai-card">
+          <div className="ai-meta-line">
+            <span className="ai-name-wrap">
+              <span className="ai-name">LuậtGD</span>
+              <span className={`status-pill ${statusInfo.cls}`}>{statusInfo.label}</span>
+              {verifyLabel && <span className="status-pill verify">{verifyLabel}</span>}
+              {message.isMock && <span className="status-pill mock">Mock</span>}
+            </span>
+            <TaskStepper total={items.length} index={safeIdx} onChange={setTaskIdx} />
+          </div>
+
+          <div className="task-panel" key={activeItem.task_id}>
+            <div className="trace-drawer">
+              <div className="trace-drawer-title">Trả lời câu hỏi:</div>
+              <ul className="trace-list">
+                <li>{activeItem.q_main}</li>
+              </ul>
+            </div>
+
+            <div className="ai-prose">
+              {activeItem.status === "skipped" ? (
+                <p>Yêu cầu này bị bỏ qua do không hợp lệ hoặc ngoài phạm vi tra cứu.</p>
+              ) : (
+                <AnswerPlainBlocks text={activeItem.answer_text} />
+              )}
+            </div>
+
+            {activeItem.missing_info_note && (
+              <div className="task-web-note">
+                <ClockIcon size={13} />
+                <span>{activeItem.missing_info_note}</span>
+              </div>
+            )}
+
+            {citations.length > 0 && (
+              <div className="source-strip">
+                <span className="source-strip-lbl">Nguồn</span>
+                {citations.map((cite) => {
+                  const citeKey = getCitationKey(cite);
+                  const doc = docMap[citeKey];
+                  const isActive = refOpen && activeCiteId === citeKey;
+                  return (
+                    <button
+                      type="button"
+                      key={citeKey}
+                      className={`source-card-btn ${isActive ? "active" : ""}`}
+                      onClick={() => onOpenCite(citeKey)}
+                      title="Mở trích dẫn đoạn gốc luật"
+                    >
+                      <NotebookCiteIcon size={14} active={isActive} />
+                      <span>{doc?.shortLabel || cite.short_label || cite.chunk_id}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {message.allListDone && (
+              <div className="checklist-strip">
+                <span>
+                  Hoàn tất {(message.completedTasks || []).length}/{items.length} câu
+                  {message.historySaved ? " · Đã lưu ngữ cảnh hội thoại cho lượt tiếp theo" : ""}
+                </span>
+              </div>
+            )}
+
+            <div className="reply-feedback">
+              <span>Thông tin câu {safeIdx + 1} có đúng với bạn không?</span>
+              <div className="fb-actions">
+                <button
+                  type="button"
+                  className={`fb-btn ${fb.liked ? "is-done" : ""}`}
+                  disabled={!canLike}
+                  onClick={handleMarkCorrectReal}
+                >
+                  {fb.liked ? "✓ Đã ghi nhận" : "✓ Đúng rồi"}
+                </button>
+                <button
+                  type="button"
+                  className="fb-btn is-unwired"
+                  disabled
+                  title="Luồng Tra cứu sâu Internet (Node 7–9) chưa được kết nối"
+                >
+                  Tra cứu sâu Internet (chưa hoạt động)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {items.length > 1 && (
+            <div className="task-dots" aria-hidden="true">
+              {items.map((t, i) => (
+                <button
+                  type="button"
+                  key={t.task_id}
+                  className={`task-dot ${i === safeIdx ? "active" : ""} ${taskFeedback[t.task_id]?.liked ? "liked" : ""}`}
+                  onClick={() => setTaskIdx(i)}
+                  tabIndex={-1}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  /* Phản hồi AI tách riêng từng cặp Câu hỏi -> Câu trả lời (dữ liệu mẫu) */
   const tasks = message.tasks || [];
   const safeIdx = Math.min(taskIdx, Math.max(0, tasks.length - 1));
   const activeTask = tasks[safeIdx];

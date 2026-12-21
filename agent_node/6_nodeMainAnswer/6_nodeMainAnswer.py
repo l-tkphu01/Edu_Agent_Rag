@@ -260,8 +260,14 @@ def _goi_model_json(
 
 
 def _trich_doc_code(ten_van_ban: str) -> str:
-    """Trích tự động số hiệu văn bản (VD: 72/VBHN-VPQH, 238/2025/NĐ-CP) từ tên văn bản gốc."""
-    khop = _DOC_CODE_RE.search(str(ten_van_ban or ""))
+    """Trích số hiệu chính của văn bản (ưu tiên số hiệu trong ngoặc cuối tên để tránh nhầm văn bản bị sửa đổi)."""
+    chuoi = str(ten_van_ban or "").strip()
+    # Ưu tiên số hiệu chính đặt trong dấu ngoặc ở cuối tên (VD: "... Thông tư 29/2024 ... (19/2026/TT-BGDĐT)")
+    trong_ngoac = re.findall(r"\((\d+/(?:\d{4}/[A-Za-zÀ-ỹĐđ\-]+|VBHN-[A-Za-zÀ-ỹĐđ\-]+))\)", chuoi)
+    if trong_ngoac:
+        # Cú pháp [-1] lấy số hiệu cuối cùng (số hiệu chính của văn bản hiện hành)
+        return trong_ngoac[-1]
+    khop = _DOC_CODE_RE.search(chuoi)
     # Toán tử if/else rút gọn: có khớp số hiệu thì trả chuỗi khớp, ngược lại trả rỗng
     return khop.group(0) if khop else ""
 
@@ -324,25 +330,45 @@ def _tim_vi_tri_trich_dan(parent_text: str, quote_snippet: str) -> tuple[bool, i
                 if vi_tri_cuoi > vi_tri_dau:
                     return (True, vi_tri_dau, vi_tri_cuoi)
 
-    # Vòng 3: Dự phòng cuối cùng nếu chuỗi khớp sau khi bỏ dấu câu toàn cục
-    goc_phang = _chuan_hoa_khoang_trang(parent_text).lower()
-    if snippet_sach.lower().strip(dau_cau_bien + " ") in goc_phang:
-        return (True, -1, -1)
+    # Vòng 3: Dự phòng cuối — chuẩn hóa khoảng trắng toàn văn KÈM bảng ánh xạ vị trí về parent_text gốc
+    chars_phang: list[str] = []
+    map_idx: list[int] = []
+    truoc_la_ws = False
+    for idx_goc, ch in enumerate(parent_text):
+        if ch.isspace():
+            if not truoc_la_ws and chars_phang:
+                chars_phang.append(" ")
+                map_idx.append(idx_goc)
+            truoc_la_ws = True
+        else:
+            chars_phang.append(ch.lower())
+            map_idx.append(idx_goc)
+            truoc_la_ws = False
+    goc_phang = "".join(chars_phang)
+    # Cắt dấu câu biên rộng hơn để khớp cả trường hợp quote bắt đầu bằng gạch nối / chấm phẩy
+    kim_tim = snippet_sach.lower().strip(dau_cau_bien + " -–—")
+    if kim_tim:
+        pos = goc_phang.find(kim_tim)
+        if pos >= 0:
+            end_pos = pos + len(kim_tim) - 1
+            if end_pos < len(map_idx):
+                return (True, map_idx[pos], map_idx[end_pos] + 1)
     return (False, -1, -1)
 
 
 def _tao_short_label(article: str, clause: str, point: str, doc_code: str, fallback_title: str) -> str:
-    """Tạo nhãn trích dẫn ngắn gọn chuẩn hiển thị chip UI (VD: 'Điều 85 · Khoản 4 · 72/VBHN-VPQH')."""
+    """Tạo nhãn trích dẫn ngắn gọn chuẩn hiển thị chip UI (không lặp doc_code nếu đã có sẵn)."""
     thanh_phan: list[str] = []
-    if article:
-        thanh_phan.append(article)
-    elif fallback_title:
-        thanh_phan.append(fallback_title)
-    if clause:
+    tieu_de_chinh = article if article else fallback_title  # Toán tử if/else rút gọn chọn tên điều khoản chính
+    if tieu_de_chinh:
+        thanh_phan.append(tieu_de_chinh)
+    if clause and clause.lower() not in tieu_de_chinh.lower():
         thanh_phan.append(clause)
-    if point:
+    if point and point.lower() not in tieu_de_chinh.lower():
         thanh_phan.append(point)
-    if doc_code:
+    # Chỉ ghép doc_code nếu chưa có sẵn trong các thành phần trước đó để tránh lặp 2 lần
+    ghep_truoc = " ".join(thanh_phan).lower()
+    if doc_code and doc_code.lower() not in ghep_truoc:
         thanh_phan.append(doc_code)
     # Toán tử if/else rút gọn: có thành phần thì nối bằng ' · ', ngược lại dùng nhãn mặc định
     return " · ".join(thanh_phan) if thanh_phan else "Trích dẫn luật"

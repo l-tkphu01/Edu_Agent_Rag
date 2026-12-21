@@ -2044,3 +2044,105 @@ textarea {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============ PIPELINE THẬT & TRÍCH DẪN ĐOẠN GỐC LUẬT ============ */
+.ai-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.status-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  line-height: 1.4;
+}
+
+.status-pill.ok {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
+}
+
+.status-pill.warn {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.status-pill.muted {
+  background: var(--bg-app);
+  color: var(--ink-secondary);
+  border-color: var(--line);
+}
+
+.status-pill.err {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.status-pill.verify {
+  background: var(--blue-50);
+  color: var(--blue-700);
+  border-color: var(--blue-200);
+}
+
+.status-pill.mock {
+  background: #f5f3ff;
+  color: #6d28d9;
+  border-color: #ddd6fe;
+}
+
+.checklist-strip {
+  font-size: 11.4px;
+  color: var(--ink-muted);
+  background: var(--bg-app);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.fb-btn.is-unwired,
+.fb-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.real-parent-text {
+  white-space: pre-wrap;
+  line-height: 1.65;
+}
+
+/* Viền cam stroke 2px ngoài viền nhẹ + in đậm đoạn trích gốc (không tô nền xanh) */
+.quote-outline-inline {
+  font-weight: 700;
+  color: var(--ink);
+  border: 2px solid #f59e0b;
+  border-radius: 6px;
+  padding: 1px 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.real-pdf-frame {
+  width: 100%;
+  flex: 1;
+  min-height: 460px;
+  border: none;
+  background: #ffffff;
+}
+
+.pdf-fallback-box {
+  padding: 20px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+}

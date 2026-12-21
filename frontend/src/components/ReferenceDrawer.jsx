@@ -85,18 +85,34 @@ export function ReferenceDrawer({
 
       <div className="ref-loc">
         <div className="ref-doc-title">
-          {doc.docName} ({doc.docCode})
+          {doc.docName}
+          {doc.docCode ? ` (${doc.docCode})` : ""}
         </div>
         <div className="ref-crumb">
-          <span>{doc.chapter}</span> › <span>{doc.section}</span> ›{" "}
-          <strong>{doc.locationTag}</strong>
+          {doc.isReal ? (
+            <strong>{doc.locationTag || doc.article}</strong>
+          ) : (
+            <>
+              <span>{doc.chapter}</span> › <span>{doc.section}</span> ›{" "}
+              <strong>{doc.locationTag}</strong>
+            </>
+          )}
         </div>
         <div className="ref-badges">
           <span className="ref-badge valid">{doc.status}</span>
-          <span className="ref-badge">Ban hành {doc.issuedDate}</span>
-          <span className="ref-badge">
-            Trang {doc.page}/{doc.totalPages}
-          </span>
+          {doc.issuedDate && <span className="ref-badge">Ban hành {doc.issuedDate}</span>}
+          {doc.isReal ? (
+            <>
+              {doc.sourceStage && <span className="ref-badge">Nguồn: {doc.sourceStage}</span>}
+              {doc.replacedFromChunkId && (
+                <span className="ref-badge">Thay thế bản cũ</span>
+              )}
+            </>
+          ) : (
+            <span className="ref-badge">
+              Trang {doc.page}/{doc.totalPages}
+            </span>
+          )}
         </div>
       </div>
 
@@ -125,29 +141,110 @@ export function ReferenceDrawer({
         {activeTab === "chunk" ? (
           <div className="chunk-view">
             <div className="chunk-article-head">{doc.article}</div>
-            <div className="chunk-text">
-              {doc.clauses.map((c) => (
-                <div
-                  key={c.id}
-                  ref={c.matched ? matchedRef : null}
-                  className={`clause ${c.matched ? "matched" : ""}`}
-                >
-                  <strong>{c.label}</strong> {c.text}
-                </div>
-              ))}
-            </div>
+            {doc.isReal ? (
+              <div className="chunk-text">
+                {doc.quoteVerified &&
+                doc.quoteStart >= 0 &&
+                doc.quoteEnd > doc.quoteStart &&
+                doc.quoteEnd <= doc.parentText.length ? (
+                  <div className="clause real-parent-text">
+                    {doc.parentText.slice(0, doc.quoteStart)}
+                    <span ref={matchedRef} className="quote-outline-inline">
+                      {doc.parentText.slice(doc.quoteStart, doc.quoteEnd)}
+                    </span>
+                    {doc.parentText.slice(doc.quoteEnd)}
+                  </div>
+                ) : (
+                  <>
+                    <div className="clause real-parent-text">{doc.parentText}</div>
+                    {doc.quoteSnippet && (
+                      <div ref={matchedRef} className="clause matched">
+                        {doc.quoteSnippet}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="chunk-text">
+                {doc.clauses.map((c) => (
+                  <div
+                    key={c.id}
+                    ref={c.matched ? matchedRef : null}
+                    className={`clause ${c.matched ? "matched" : ""}`}
+                  >
+                    <strong>{c.label}</strong> {c.text}
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="chunk-actions">
               <button
                 type="button"
                 className="btn-chunk-action primary"
                 onClick={() => onTabChange("pdf")}
               >
-                Xem vị trí trong PDF gốc (Tr. {doc.page}) →
+                {doc.isReal
+                  ? doc.pdfUrl
+                    ? "Mở File gốc PDF →"
+                    : "Xem thông tin nguồn gốc →"
+                  : `Xem vị trí trong PDF gốc (Tr. ${doc.page}) →`}
               </button>
               <button type="button" className="btn-chunk-action" onClick={() => onCopyQuote(doc)}>
                 Sao chép trích dẫn
               </button>
             </div>
+          </div>
+        ) : doc.isReal ? (
+          <div className="pdf-view">
+            {doc.pdfUrl ? (
+              <>
+                <div className="pdf-toolbar">
+                  <div className="pdf-tool-grp">
+                    <span>{doc.docCode || doc.docName}</span>
+                  </div>
+                  <div className="pdf-tool-grp">
+                    <a
+                      className="pdf-btn"
+                      href={doc.pdfUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ textDecoration: "none" }}
+                    >
+                      Mở tab mới
+                    </a>
+                    <a
+                      className="pdf-btn"
+                      href={doc.pdfUrl}
+                      download
+                      style={{ textDecoration: "none" }}
+                    >
+                      Tải
+                    </a>
+                  </div>
+                </div>
+                <iframe
+                  className="real-pdf-frame"
+                  src={doc.pdfUrl}
+                  title={`PDF gốc ${doc.docName}`}
+                />
+              </>
+            ) : (
+              <div className="pdf-fallback-box">
+                <p>Văn bản gốc này hiện chưa có bản xem trước PDF trực tiếp trong kho.</p>
+                {doc.sourceUrl && (
+                  <a
+                    className="btn-chunk-action primary"
+                    href={doc.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ textDecoration: "none", display: "inline-block" }}
+                  >
+                    Mở trang nguồn văn bản gốc →
+                  </a>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <div className="pdf-view">

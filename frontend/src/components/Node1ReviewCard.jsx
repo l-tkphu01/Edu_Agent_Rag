@@ -14,6 +14,8 @@ export function Node1ReviewCard({
   initialItems,
   maxItems = 5,
   maxUserEditChars = 150,
+  truncatedItemCount = 0,
+  rawItemCount = 0,
   onConfirm,
   onCancel,
 }) {
@@ -136,6 +138,11 @@ export function Node1ReviewCard({
         <div className="review-head">
           <div className="review-title">Chọn các yêu cầu muốn tra cứu</div>
           {contextAnchor && <div className="review-anchor">{contextAnchor}</div>}
+          {truncatedItemCount > 0 && (
+            <div className="review-error" style={{ background: "#fffbeb", borderColor: "#fde68a", color: "#92400e" }}>
+              Đã giữ {maxItems}/{rawItemCount || maxItems + truncatedItemCount} yêu cầu đầu tiên theo giới hạn mỗi lượt (đã lược {truncatedItemCount} ý cuối).
+            </div>
+          )}
         </div>
 
         <div className="review-list">

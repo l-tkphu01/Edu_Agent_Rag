@@ -90,17 +90,21 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
     timeout_sec = float(cfg.get("timeout_sec", 15))
     if cfg.get("provider") == "openrouter":
         from langchain_openrouter import ChatOpenRouter
-        return ChatOpenRouter(
-            model=cfg["model_name"],
-            base_url=cfg["api_address"],
-            api_key=api_key,
-            temperature=float(cfg.get("temperature", 0.0)),
-            max_tokens=int(max_tokens),
-            top_p=float(cfg.get("top_p", 1.0)),
-            timeout=int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
-            max_retries=int(cfg.get("max_retries", 0)),  # Giữ 0 để không vượt mốc 15s
-            model_kwargs={"response_format": {"type": "json_object"}},
-        )
+        kwargs: dict[str, Any] = {
+            "model": cfg["model_name"],
+            "base_url": cfg["api_address"],
+            "api_key": api_key,
+            "temperature": float(cfg.get("temperature", 0.0)),
+            "max_tokens": int(max_tokens),
+            "top_p": float(cfg.get("top_p", 1.0)),
+            "timeout": int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
+            "max_retries": int(cfg.get("max_retries", 0)),  # Giữ 0 để không vượt mốc 15s
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+        }
+        # Truyền trực tiếp reasoning={"enabled": False} để tắt thinking ngầm trên OpenRouter
+        if "reasoning_enabled" in cfg:
+            kwargs["reasoning"] = {"enabled": bool(cfg["reasoning_enabled"])}
+        return ChatOpenRouter(**kwargs)  # Unpacking kwargs theo cấu hình YAML
 
     from langchain_deepseek import ChatDeepSeek
     return ChatDeepSeek(
@@ -146,15 +150,31 @@ def _lay_text_va_reason(res: Any) -> tuple[str, str]:
     return (str(getattr(res, "content", "") or ""), str(meta.get("finish_reason") or "").lower())
 
 
-def _ket_qua_loi(status: str, start: float, provider: str = "none", model: str = "", fallback: bool = False, err: str = "") -> dict[str, Any]:
-    """Tạo dict trả về gọn khi đầu vào không hợp lệ hoặc model lỗi."""
+def _ket_qua_loi(
+    status: str,
+    start: float,
+    provider: str = "none",
+    model: str = "",
+    fallback: bool = False,
+    err: str = "",
+    conversation_summary_used: bool = False,
+) -> dict[str, Any]:
+    """Tạo dict trả về gọn khi đầu vào không hợp lệ, ngoài phạm vi hoặc model lỗi."""
     # Cú pháp :.1f làm tròn thời gian chạy còn 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
         "context_anchor": "",
         "query_items": [],
         "sub_queries": [],
-        "node1_meta": {"status": status, "provider": provider, "model": model, "fallback": fallback, "elapsed_ms": elapsed_ms, "error": err},
+        "node1_meta": {
+            "status": status,
+            "provider": provider,
+            "model": model,
+            "fallback": fallback,
+            "elapsed_ms": elapsed_ms,
+            "error": err,
+            "conversation_summary_used": bool(conversation_summary_used),
+        },
     }
 
 
@@ -224,21 +244,33 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
 
     query_items: list[dict[str, str]] = []
     sub_queries: list[str] = []
+    valid_raw_count = 0
     for entry in raw_items:
         # Toán tử if/else rút gọn: lấy trường "text" nếu phần tử là dict, ngược lại ép thẳng sang chuỗi
         text = str((entry.get("text") if isinstance(entry, dict) else entry) or "").strip()
         if not text:
             continue
-        # Cú pháp [:max_item_chars] cắt từ ký tự đầu (0) đến trước vị trí max_item_chars
-        text = text[:max_item_chars].strip()
-        query_items.append({"id": f"q{len(query_items) + 1}", "text": text, "origin": "ai"})
-        sub_queries.append(text)
-        if len(query_items) >= max_items:
-            break
+        valid_raw_count += 1
+        # Chỉ giữ tối đa max_items dòng trả ra UI nhưng vẫn đếm tổng để báo người dùng biết đã cắt bớt
+        if len(query_items) < max_items:
+            # Cú pháp [:max_item_chars] cắt từ ký tự đầu (0) đến trước vị trí max_item_chars
+            text = text[:max_item_chars].strip()
+            query_items.append({"id": f"q{len(query_items) + 1}", "text": text, "origin": "ai"})
+            sub_queries.append(text)
 
     if not query_items:
-        return _ket_qua_loi("llm_error", start, provider, model_name, used_fb, "Không tách được câu hỏi hợp lệ.")
+        # Phân biệt rõ câu hỏi ngoài phạm vi/phi pháp lý (items=[]) với lỗi kỹ thuật LLM
+        return _ket_qua_loi(
+            "no_legal_query",
+            start,
+            provider,
+            model_name,
+            used_fb,
+            "Tôi chưa phân tích được câu hỏi pháp luật giáo dục cần tra cứu, vui lòng nhập rõ ràng hơn.",
+            conversation_summary_used=bool(raw_summary),
+        )
 
+    truncated_item_count = max(0, valid_raw_count - len(query_items))
     # Cú pháp :.1f làm tròn thời gian chạy còn đúng 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
@@ -253,6 +285,8 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
             "elapsed_ms": elapsed_ms,
             "max_list_items": max_items,
             "max_user_edit_chars": max_user_edit_chars,
+            "raw_item_count": valid_raw_count,
+            "truncated_item_count": truncated_item_count,
             "conversation_summary_used": bool(raw_summary),
         },
     }
