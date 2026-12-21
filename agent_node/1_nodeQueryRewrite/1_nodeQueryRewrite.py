@@ -24,6 +24,7 @@ class Node1State(TypedDict, total=False):
     """Các khóa State chuẩn LangGraph mà Node 1 đọc vào và trả cập nhật."""
 
     user_query: str
+    conversation_summary: str
     context_anchor: str
     query_items: list[dict[str, str]]
     sub_queries: list[str]
@@ -52,6 +53,7 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
     hop_ket_qua: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def _chay() -> None:
+        """Thực thi hàm mục tiêu trong thread riêng và đẩy kết quả/lỗi vào hàng đợi."""
         try:
             hop_ket_qua.put((True, fn()))
         except BaseException as err:
@@ -117,17 +119,20 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
 def _goi_llm(messages: list[tuple[str, str]], model_cfg: dict, fallback_cfg: dict, max_tokens: int, llm_runner=None):
     """Gọi OpenRouter; CHỈ fallback sang DeepSeek Platform khi quá timeout 15s."""
     def _chay_mot_model(role: str, cfg: dict[str, Any]):
+        """Gọi llm_runner mock nếu có, ngược lại khởi tạo client thật và invoke."""
         if llm_runner is not None:
             return llm_runner(role, cfg, messages, max_tokens)
         return _tao_client(cfg, max_tokens).invoke(messages)
 
     try:
+        # lambda bọc lời gọi model chính không tham số cho daemon thread timeout
         res = _goi_co_timeout(lambda: _chay_mot_model("primary", model_cfg), float(model_cfg.get("timeout_sec", 15)))
         return (res, model_cfg.get("provider", "openrouter"), model_cfg["model_name"], False)
     except Exception as err:
         # Không fallback nếu đang tắt fallback hoặc lỗi không phải timeout (VD: 401, thiếu key)
         if not fallback_cfg.get("enabled") or not _la_loi_timeout(err):
             raise
+        # lambda bọc lời gọi model dự phòng không tham số cho daemon thread timeout
         res = _goi_co_timeout(lambda: _chay_mot_model("fallback", fallback_cfg), float(fallback_cfg.get("timeout_sec", 30)))
         return (res, "deepseek_fallback", fallback_cfg["model_name"], True)
 
@@ -166,9 +171,27 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     if len(query) > int(limits.get("max_user_query_chars", 4000)):
         return _ket_qua_loi("too_long", start, err="Câu hỏi vượt giới hạn ký tự.")
 
-    # Bước 2: Đóng gói prompt (vô hiệu hóa thẻ đóng/mở giả trước khi bọc <user_query> để tránh thoát khung dữ liệu)
-    safe_query = re.sub(r"(?i)(</?user_query>)", lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"), query)
-    messages = [("system", load_system_prompt()), ("human", f"<user_query>\n{safe_query}\n</user_query>")]
+    # Bước 2: Đóng gói prompt (vô hiệu hóa thẻ đóng/mở giả để phòng thủ thoát khung dữ liệu / prompt injection)
+    def _thoat_the_xml(van_ban: str) -> str:
+        """Mã hóa HTML các thẻ XML khung dữ liệu giả để giữ ranh giới dữ liệu an toàn."""
+        # lambda đổi dấu < > thành thực thể HTML an toàn ngay tại thẻ khớp
+        return re.sub(
+            r"(?i)(</?(?:user_query|conversation_context)(?:\s[^>]*)?>)",
+            lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),  # Thay < > tại thẻ khớp
+            van_ban,
+        )
+
+    safe_query = _thoat_the_xml(query)
+    raw_summary = str(state.get("conversation_summary") or "").strip()
+    max_summary_chars = int(limits.get("max_conversation_summary_chars", 1800))
+    # Nếu State có tóm tắt hội thoại từ 10a_nodeChatHistory thì gắn trước <user_query> để nối ngữ cảnh
+    if raw_summary:
+        # Cú pháp [:max_summary_chars] cắt gọn tóm tắt tránh vượt trần token đầu vào
+        safe_summary = _thoat_the_xml(raw_summary[:max_summary_chars].strip())
+        human_content = f"<conversation_context>\n{safe_summary}\n</conversation_context>\n\n<user_query>\n{safe_query}\n</user_query>"
+    else:
+        human_content = f"<user_query>\n{safe_query}\n</user_query>"
+    messages = [("system", load_system_prompt()), ("human", human_content)]
     max_tokens = int(model_cfg.get("max_tokens", 2048))
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", 4096))
     max_items = int(limits.get("max_list_items", 5))
@@ -202,6 +225,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     query_items: list[dict[str, str]] = []
     sub_queries: list[str] = []
     for entry in raw_items:
+        # Toán tử if/else rút gọn: lấy trường "text" nếu phần tử là dict, ngược lại ép thẳng sang chuỗi
         text = str((entry.get("text") if isinstance(entry, dict) else entry) or "").strip()
         if not text:
             continue
@@ -215,6 +239,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     if not query_items:
         return _ket_qua_loi("llm_error", start, provider, model_name, used_fb, "Không tách được câu hỏi hợp lệ.")
 
+    # Cú pháp :.1f làm tròn thời gian chạy còn đúng 1 chữ số thập phân (mili-giây)
     elapsed_ms = float(f"{(time.perf_counter() - start) * 1000:.1f}")
     return {
         "context_anchor": str(parsed.get("context_anchor") or "").strip(),
@@ -228,6 +253,7 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
             "elapsed_ms": elapsed_ms,
             "max_list_items": max_items,
             "max_user_edit_chars": max_user_edit_chars,
+            "conversation_summary_used": bool(raw_summary),
         },
     }
 
@@ -299,6 +325,7 @@ def build_node1_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
     from langgraph.graph import StateGraph, START, END
 
     workflow = StateGraph(Node1State)
+    # lambda truyền thêm llm_runner vào run_node khi biên dịch graph
     workflow.add_node("1_nodeQueryRewrite", lambda s: run_node(s, llm_runner=llm_runner))
     workflow.add_edge(START, "1_nodeQueryRewrite")
 
@@ -309,4 +336,5 @@ def build_node1_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
     else:
         workflow.add_edge("1_nodeQueryRewrite", END)
 
+    # Toán tử if/else rút gọn: gắn checkpointer nếu caller truyền vào
     return workflow.compile(checkpointer=checkpointer) if checkpointer is not None else workflow.compile()

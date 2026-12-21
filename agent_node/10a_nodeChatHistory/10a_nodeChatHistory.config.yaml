@@ -1,15 +1,40 @@
 node_name: 10a_nodeChatHistory
-node_type: background_tool
+node_type: llm_conversation_summarizer
 enabled: true
 
+# Model tóm tắt toàn bộ hội thoại (tắt reasoning ngầm để chạy nhanh ~1-3s và không cắt cụt token)
 model:
-  model_name: ""                       # Để trống nếu node chỉ chạy code thuần (không gọi LLM)
-  api_address: ""
-  api_key_env: ""
+  provider: openrouter
+  model_name: deepseek/deepseek-v4.1-flash-1214
+  api_address: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.0
-  max_tokens: 0
-  timeout_sec: 15
-  max_retries: 1
+  max_tokens: 1024
+  max_tokens_retry_cap: 2048
+  reasoning_enabled: false             # Tắt token suy luận ngầm tránh lỗi content rỗng & tăng tốc
+  top_p: 1.0
+  timeout_sec: 20
+  max_retries: 0
+  response_format: json_mode
 
-storage:
-  backend: local_db_or_memory
+# Model dự phòng: DeepSeek Platform (CHỈ fallback khi primary quá timeout_sec)
+fallback_model:
+  enabled: true
+  trigger_on: timeout_only
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 1024
+  max_tokens_retry_cap: 2048
+  top_p: 1.0
+  timeout_sec: 30
+  max_retries: 1
+  response_format: json_mode
+
+limits:
+  max_summary_chars: 1800              # Giữ bản tóm tắt gọn để truyền lại lên Node 1 ở các lượt hỏi sau
+  max_history_turns: 12                # Số lượt lịch sử tối đa giữ trong state
+  save_history_file: false             # Có thể bật true để ghi JSONL lịch sử ra ingestion_chunk/output/
+  history_log_dir: ingestion_chunk/output/chat_history

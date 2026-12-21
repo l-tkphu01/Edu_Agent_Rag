@@ -39,3 +39,4 @@ limits:
   max_item_chars: 500                  # Giới hạn ký tự cho từng câu AI sinh ra
   max_user_edit_chars: 150             # Giới hạn ký tự khi người dùng sửa hoặc thêm dòng trong List (chống chèn prompt dài)
   max_user_note_chars: 1000
+  max_conversation_summary_chars: 1800 # Giới hạn ký tự bản tóm tắt hội thoại nối ngữ cảnh từ node 10a_nodeChatHistory

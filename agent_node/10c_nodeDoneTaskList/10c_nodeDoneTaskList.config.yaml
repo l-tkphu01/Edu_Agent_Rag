@@ -1,15 +1,8 @@
 node_name: 10c_nodeDoneTaskList
-node_type: background_tool
+node_type: deterministic_checklist
 enabled: true
 
-model:
-  model_name: ""                       # Để trống nếu node chỉ chạy code thuần (không gọi LLM)
-  api_address: ""
-  api_key_env: ""
-  temperature: 0.0
-  max_tokens: 0
-  timeout_sec: 15
-  max_retries: 1
-
-storage:
-  backend: state_task_tracker
+# Agent Checklist tất định (0 token LLM): xác nhận toàn bộ các câu trong List đã xử lý xong
+limits:
+  allow_partial_error_as_done: true    # Câu lỗi đã bị cô lập (status='error') vẫn tính là kết thúc để không treo cổng Summarize
+  allow_skipped_as_done: true          # Câu bị chặn bảo mật (status='skipped') vẫn tính là kết thúc
