@@ -59,12 +59,18 @@ _ANNEX_HEADER_LINE_RE = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?(Phụ\s+lục|PHỤ\s+LỤC)\s+((?:[IVX]{1,5}|\d{1,2}))\b([^\n]*)$"
 )
 
-# Biểu thức nhận diện dòng mở đầu 1 Mẫu đơn / Biểu mẫu riêng lẻ (VD: "Mẫu số 01", "Mẫu số 1. Tờ trình...", "Mẫu AI01a: ...")
+# Biểu thức nhận diện dòng mở đầu 1 Mẫu đơn / Biểu mẫu riêng lẻ (VD: "Mẫu số 01", "Mẫu 1A", "Mẫu 2C. ...", "Mẫu AI01a: ...")
 _FORM_CODE_HEADER_LINE_RE = re.compile(
-    r"^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?(Mẫu\s+số\s+\d{1,2}[a-zđ]?|MẪU\s+SỐ\s+\d{1,2}[a-zđ]?|"
-    r"Mẫu\s+[A-Z]{1,4}\d{1,3}[a-zđ]?|MẪU\s+[A-Z]{1,4}\d{1,3}[a-zđ]?|"
-    r"Mẫu\s+\d{1,2}[a-zđ]?|MẪU\s+\d{1,2}[a-zđ]?)\b([^\n]*)$"
+    r"^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?(Mẫu\s+số\s+\d{1,2}[A-Za-zđĐ]?|MẪU\s+SỐ\s+\d{1,2}[A-Za-zđĐ]?|"
+    r"Mẫu\s+[A-Z]{1,4}\d{1,3}[A-Za-zđĐ]?|MẪU\s+[A-Z]{1,4}\d{1,3}[A-Za-zđĐ]?|"
+    r"Mẫu\s+\d{1,2}[A-Za-zđĐ]?|MẪU\s+\d{1,2}[A-Za-zđĐ]?)\b([^\n]*)$"
 )
+
+# Biểu thức nhận diện dòng mở đầu phần chú thích cuối trang để không ghép lẫn vào biểu mẫu cuối cùng
+_FOOTNOTES_HEADING_RE = re.compile(r"(?im)^[ \t]*#{1,6}[ \t]*Chú\s+thích\s+cuối\s+trang\b")
+
+# Biểu thức nhận diện dòng ghi chú "(Mẫu ban hành kèm theo Thông tư/Nghị định ...)" cho biểu mẫu không đánh số Phụ lục
+_UNHEADED_FORM_ANCHOR_RE = re.compile(r"(?i)\(\s*Mẫu\s+ban\s+hành\s+kèm\s+theo[^\)\n]{0,160}\)")
 
 # Biểu thức loại trừ dòng nhắc tên Phụ lục/Mẫu trong câu văn xuôi (không phải tiêu đề bắt đầu mẫu)
 _INLINE_REF_EXCLUDE_RE = re.compile(
@@ -87,7 +93,7 @@ _FORM_TITLE_KW_RE = re.compile(
     r"mẫu\s+đơn|biểu\s+mẫu|tờ\s+trình|tờ\s+khai|phiếu\s+(?:đánh\s+giá|đăng\s+k[ýí]|kê\s+khai|báo|nhận|thu|chi|xác\s+nhận)|"
     r"giấy\s+(?:xác\s+nhận|đề\s+nghị|chứng\s+nhận|đăng\s+k[ýí]|ủy\s+quyền|giới\s+thiệu|nghỉ)|"
     r"báo\s+cáo|đề\s+án|dự\s+toán\s+kinh\s+phí|thông\s+báo|quyết\s+định|văn\s+bản\s+đề\s+nghị|"
-    r"học\s+bạ|bảng\s+ghi\s+tổng\s+hợp|mẫu\s+công\s+khai|biên\s+bản|bản\s+cam\s+kết|sơ\s+yếu\s+lý\s+lịch|"
+    r"học\s+bạ|sổ\s+theo\s+dõi|bảng\s+ghi\s+tổng\s+hợp|mẫu\s+công\s+khai|biên\s+bản|bản\s+cam\s+kết|sơ\s+yếu\s+lý\s+lịch|"
     r"danh\s+sách\s+(?:đề\s+nghị|học\s+sinh|sinh\s+viên|nhà\s+giáo|viên\s+chức))"
 )
 
@@ -457,6 +463,82 @@ def _tim_moc_chia_trong_phu_luc(annex_text: str) -> list[dict[str, Any]]:
     return cac_moc
 
 
+def _trich_ten_mau_khong_tieu_de(seg_text: str, thu_tu: int) -> str:
+    """Trích tên hiển thị gọn và rõ nghĩa cho biểu mẫu không có dòng 'Phụ lục / Mẫu số' (VD: Học bạ, Sổ theo dõi)."""
+    # Cú pháp [:1400] lấy trang bìa & đoạn mở đầu; ưu tiên phần TRƯỚC "HƯỚNG DẪN SỬ DỤNG" để không đọc nhầm cấp học khác
+    dau = re.sub(r"\s+", " ", seg_text[:1400])
+    khop_hd = re.search(r"(?i)HƯỚNG\s+DẪN\s+SỬ\s+DỤNG", dau)
+    bia = dau[: khop_hd.start()] if khop_hd and khop_hd.start() >= 40 else dau[:500]
+    # Nhận diện cấp học từ trang bìa (ưu tiên THPT/THCS theo đúng tiêu đề bìa)
+    cap_hoc = ""
+    if re.search(r"(?i)trung\s+học\s+phổ\s+thông|\bTHPT\b", bia):
+        cap_hoc = "Trung học phổ thông"
+    elif re.search(r"(?i)trung\s+học\s+cơ\s+sở|\bTHCS\b", bia):
+        cap_hoc = "Trung học cơ sở"
+    elif re.search(r"(?i)tiểu\s+học", bia):
+        cap_hoc = "Tiểu học"
+
+    if re.search(r"(?i)sổ\s+theo\s+dõi\s+và\s+đánh\s+giá\s+học\s+sinh", bia):
+        pham_vi = ""
+        if re.search(r"(?i)họ\s+tên\s+giáo\s+viên|của\s+giáo\s+viên", dau):
+            pham_vi = " (của giáo viên)"
+        elif re.search(r"(?i)theo\s+lớp\s+học|\bLỚP\s*[\.\…_]{2,}", dau):
+            pham_vi = " (theo lớp học)"
+        cap_txt = f" cấp {cap_hoc}" if cap_hoc else ""
+        return f"Sổ theo dõi và đánh giá học sinh{cap_txt}{pham_vi}"
+
+    if re.search(r"(?i)học\s+bạ", bia):
+        cap_txt = f" {cap_hoc}" if cap_hoc else ""
+        return f"Học bạ{cap_txt}"
+
+    ten_tu_than = _trich_ten_tu_than_bieu_mau(seg_text, "")
+    return ten_tu_than or f"Biểu mẫu kèm theo số {thu_tu:02d}"
+
+
+def _tim_moc_mau_khong_tieu_de(annex_text: str) -> list[dict[str, Any]]:
+    """Tìm ranh giới nhiều biểu mẫu nối tiếp khi OCR không có dòng 'Phụ lục'/'Mẫu số' (dựa vào dòng 'Mẫu ban hành kèm theo...')."""
+    anchors = list(_UNHEADED_FORM_ANCHOR_RE.finditer(annex_text))
+    if not anchors:
+        return []
+
+    # Gộp các mốc cách nhau < 900 ký tự (bìa ngoài + bìa lót của cùng 1 quyển Học bạ / Sổ theo dõi)
+    nhom_moc: list[int] = []
+    for khop in anchors:
+        vi_tri = khop.start()
+        if not nhom_moc or (vi_tri - nhom_moc[-1]) >= 900:
+            nhom_moc.append(vi_tri)
+
+    cac_moc: list[dict[str, Any]] = []
+    for idx, anchor_pos in enumerate(nhom_moc):
+        if idx == 0:
+            start_pos = 0
+        else:
+            # Lùi tối đa 420 ký tự để bắt đúng đầu trang bìa (ngay sau dấu phân đoạn bảng/chữ ký trước đó)
+            vung_lui_start = max(cac_moc[-1]["pos"] + 500, anchor_pos - 420)
+            vung_lui = annex_text[vung_lui_start:anchor_pos]
+            # Ưu tiên bắt ngay sau kết thúc bảng Markdown "| ... |\n\n" hoặc dòng trống gần đầu khung bìa nhất
+            khop_sau_bang = list(re.finditer(r"\|\s*\n\s*\n+", vung_lui))
+            if khop_sau_bang:
+                start_pos = vung_lui_start + khop_sau_bang[-1].end()
+            else:
+                khop_bia = re.search(r"(?m)^\s*(?:TRƯỜNG\s+|SỞ\s+GIÁO\s+DỤC|ỦY\s+BAN\s+NHÂN\s+DÂN|CỘNG\s+HÒA\s+XÃ\s+HỘI)", vung_lui)
+                if khop_bia:
+                    start_pos = vung_lui_start + khop_bia.start()
+                else:
+                    khop_trong = list(re.finditer(r"\n\s*\n+", vung_lui))
+                    start_pos = vung_lui_start + (khop_trong[0].end() if khop_trong else 0)
+
+        cac_moc.append(
+            {
+                "kind": "unheaded_form_marker",
+                "pos": start_pos,
+                "code": f"Mẫu {idx + 1:02d}",
+                "line": "",
+            }
+        )
+    return cac_moc
+
+
 def tach_bieu_mau_va_phu_luc_luat(
     body: str,
     vi_tri_phu_luc: int,
@@ -478,7 +560,10 @@ def tach_bieu_mau_va_phu_luc_luat(
     if vi_tri_phu_luc >= len(body):
         return ([], [])
 
-    annex_text = body[vi_tri_phu_luc:]  # Lấy toàn bộ phần Phụ lục từ vi_tri_phu_luc đến hết văn bản
+    annex_raw = body[vi_tri_phu_luc:]  # Lấy toàn bộ phần Phụ lục từ vi_tri_phu_luc đến hết văn bản
+    # Cắt bỏ phần Chú thích cuối trang (Footnotes) nếu xuất hiện ở cuối đoạn Phụ lục để không dính vào mẫu cuối
+    khop_fn = _FOOTNOTES_HEADING_RE.search(annex_raw)
+    annex_text = annex_raw[: khop_fn.start()] if khop_fn else annex_raw
     bang_ten_mau = _trich_bang_muc_luc_bieu_mau(annex_text)
     cac_moc = _tim_moc_chia_trong_phu_luc(annex_text)
 
@@ -488,8 +573,46 @@ def tach_bieu_mau_va_phu_luc_luat(
     form_chunks: list[dict[str, Any]] = []
     law_annex_spans: list[tuple[int, int, str]] = []
 
-    # Trường hợp 1: Phụ lục không có bất kỳ mốc chia "Phụ lục I/II" hay "Mẫu số ..." nào
+    # Trường hợp 1: Không có mốc "Phụ lục / Mẫu số" -> thử dò chuỗi biểu mẫu không tiêu đề (VD: Học bạ, Sổ theo dõi)
     if not cac_moc:
+        moc_khong_td = _tim_moc_mau_khong_tieu_de(annex_text)
+        if moc_khong_td:
+            for idx, moc in enumerate(moc_khong_td):
+                seg_start = moc["pos"]
+                seg_end = moc_khong_td[idx + 1]["pos"] if idx + 1 < len(moc_khong_td) else len(annex_text)
+                seg_raw = annex_text[seg_start:seg_end]
+                seg_stripped = seg_raw.strip()
+                if len(seg_stripped) < 120:
+                    continue
+                leading_ws = len(seg_raw) - len(seg_raw.lstrip())
+                abs_start = vi_tri_phu_luc + seg_start + leading_ws
+                ten_don = _trich_ten_mau_khong_tieu_de(seg_stripped, idx + 1)
+                la_form, _, _ = danh_gia_doan_la_bieu_mau(
+                    section_text=seg_stripped,
+                    heading_line=ten_don,
+                    catalog_title=ten_don,
+                    la_file_doc_lap=False,
+                )
+                if la_form:
+                    form_chunks.append(
+                        tao_form_chunk_payload(
+                            doc_slug=doc_slug,
+                            form_code=moc["code"],
+                            form_title=ten_don,
+                            text=seg_stripped,
+                            original_law_name=original_law_name,
+                            public_source_path=public_source_path,
+                            issue_date=issue_date,
+                            source_url=source_url,
+                            updated_at=updated_at,
+                            char_start=abs_start,
+                            used_ids=used_form_ids,
+                        )
+                    )
+                else:
+                    law_annex_spans.append((abs_start, vi_tri_phu_luc + seg_end, moc["code"]))
+            return (form_chunks, law_annex_spans)
+
         la_form, _, _ = danh_gia_doan_la_bieu_mau(annex_text, heading_line="Phụ lục")
         if la_form:
             ten_don = _trich_ten_tu_than_bieu_mau(annex_text, "Phụ lục") or "Biểu mẫu kèm theo"
@@ -509,7 +632,7 @@ def tach_bieu_mau_va_phu_luc_luat(
                 )
             )
         else:
-            law_annex_spans.append((vi_tri_phu_luc, len(body), "Phụ lục"))
+            law_annex_spans.append((vi_tri_phu_luc, vi_tri_phu_luc + len(annex_text), "Phụ lục"))
         return (form_chunks, law_annex_spans)
 
     # Trường hợp 2: Có các mốc Phụ lục / Mẫu đơn -> xử lý phần đầu trước mốc đầu tiên (nếu không phải mục lục biểu mẫu)
@@ -542,16 +665,18 @@ def tach_bieu_mau_va_phu_luc_luat(
             moc_ke = cac_moc[idx + 1] if idx + 1 < len(cac_moc) else None
             if moc_ke is not None and moc_ke["kind"] == "form_marker":
                 co_dieu = len(_ARTICLE_HEADING_RE.findall(seg_stripped)) >= 1
+                muc_luc_con = _trich_bang_muc_luc_bieu_mau(seg_stripped)
                 la_khung_bao = (
                     not co_dieu
                     and (
                         len(seg_stripped) < 900
+                        or len(muc_luc_con) >= 2
                         or bool(re.search(r"(?i)mẫu\s+văn\s+bản|danh\s+mục\s+biểu\s+mẫu|tên\s+mẫu", seg_stripped))
                     )
                 )
                 if la_khung_bao:
-                    # Cập nhật thêm bảng mục lục nếu Phụ lục II có bảng liệt kê mẫu riêng
-                    bang_ten_mau.update(_trich_bang_muc_luc_bieu_mau(seg_stripped))
+                    # Cập nhật thêm bảng mục lục nếu Phụ lục chứa bảng liệt kê mẫu riêng (VD: Phụ lục IX)
+                    bang_ten_mau.update(muc_luc_con)
                     continue
 
         # Tra tên mẫu chính thức từ bảng mục lục đầu Phụ lục (nếu có)

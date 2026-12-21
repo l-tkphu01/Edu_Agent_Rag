@@ -89,6 +89,22 @@ _ANNEX_LINE_RE = re.compile(
     r"(?m)^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?(?:PHỤ LỤC|Phụ lục|BẢNG\s+PHỤ\s+LỤC|MẪU\s+SỐ|Mẫu\s+số)\b[^\n]*$"
 )
 
+# Biểu thức nhận diện dòng mở đầu khối chữ ký kết thúc văn bản quy phạm (dùng dò biểu mẫu đính liền không tiêu đề Phụ lục)
+_SIGNATURE_BLOCK_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?"
+    r"(?:KT\.\s*BỘ\s+TRƯỞNG|TM\.\s*CHÍNH\s+PHỦ|BỘ\s+TRƯỞNG|THỦ\s+TƯỚNG|Q\.\s*BỘ\s+TRƯỞNG|CHỦ\s+TỊCH\s+QUỐC\s+HỘI)\b[^\n]*$"
+)
+
+# Tín hiệu chỗ điền khuyết và mở đầu biểu mẫu để tách chính xác biểu mẫu bám liền sau chữ ký cuối Điều luật
+_TRAILING_FORM_DOTS_RE = re.compile(r"(?:\.{4,}|…{2,}|_{5,})")
+_TRAILING_FORM_START_RE = re.compile(
+    r"(?i)(?:\.{4,}|…{2,}|_{5,}|^\s*(?:TRƯỜNG\s+|SỞ\s+GIÁO\s+DỤC|CỘNG\s+HÒA\s+XÃ\s+HỘI|HỌC\s+BẠ\b|SỔ\s+THEO\s+DÕI\b|ĐƠN\s+(?:XIN|ĐỀ\s+NGHỊ|ĐĂNG\s+K[ÝÍ])|MẪU\s+))"
+)
+_TRAILING_FORM_PROOF_RE = re.compile(
+    r"(?i)(?:mẫu\s+ban\s+hành\s+kèm\s+theo|học\s+bạ|sổ\s+theo\s+dõi\s+và\s+đánh\s+giá|kính\s+gửi\s*:|"
+    r"(?:cộng\s+hòa\s+xã\s+hội\s+chủ\s+nghĩa\s+việt\s+nam[\s\S]{0,120}độc\s+lập))"
+)
+
 # Biểu thức nhận diện Điều đã bị bãi bỏ trong Văn bản hợp nhất (VD: "### Điều 18.14 (được bãi bỏ)")
 _REPEALED_ARTICLE_RE = re.compile(r"(được\s+bãi\s+bỏ|bị\s+bãi\s+bỏ|^\s*bãi\s+bỏ\.?\s*$)", re.IGNORECASE)
 
@@ -270,6 +286,42 @@ def tim_ranh_gioi_dieu_trong_than(body: str) -> tuple[list[dict[str, Any]], int,
             if so_dieu_sau == 0 and not la_dong_dan_chieu:
                 vi_tri_cat_phu_luc = khop_pl.start()
                 break
+
+    # Dự phòng cho văn bản OCR ghép liền biểu mẫu ngay sau chữ ký cuối Điều cuối mà KHÔNG có dòng "Phụ lục"
+    # (VD: Thông tư 22/2021/TT-BGDĐT ghép Học bạ & Sổ theo dõi THCS/THPT ngay sau tên người ký ở Điều 22)
+    if vi_tri_cat_phu_luc == len(body):
+        cac_dieu_tho = list(_ARTICLE_LINE_RE.finditer(body))
+        if cac_dieu_tho:
+            vi_tri_dieu_cuoi = cac_dieu_tho[-1].start()
+            duoi_van_ban = body[vi_tri_dieu_cuoi:]
+            khop_ky = _SIGNATURE_BLOCK_LINE_RE.search(duoi_van_ban)
+            if khop_ky:
+                # Duyệt từng dòng sau tiêu đề chức danh ký, bỏ qua chức danh/tên người ký & khối Nơi nhận ngắn
+                con_tro_abs = vi_tri_dieu_cuoi + khop_ky.end()
+                phan_sau_ky = body[con_tro_abs:]
+                so_dong_ky = 0
+                vi_tri_bat_dau_form: int | None = None
+                offset = 0
+                for dong in phan_sau_ky.splitlines(keepends=True):
+                    dong_sach = dong.strip()
+                    if not dong_sach:
+                        offset += len(dong)
+                        continue
+                    # Gặp dòng bắt đầu biểu mẫu rõ ràng (có chấm điền hoặc đầu bìa trường/Học bạ/Cộng hòa...)
+                    if _TRAILING_FORM_START_RE.search(dong_sach):
+                        vi_tri_bat_dau_form = con_tro_abs + offset
+                        break
+                    so_dong_ky += 1
+                    offset += len(dong)
+                    # Khối chữ ký + Nơi nhận thông thường không dài quá 18 dòng không rỗng
+                    if so_dong_ky > 18:
+                        break
+
+                if vi_tri_bat_dau_form is not None:
+                    doan_sau_form = body[vi_tri_bat_dau_form:]
+                    so_cham = len(_TRAILING_FORM_DOTS_RE.findall(doan_sau_form))
+                    if len(doan_sau_form.strip()) >= 400 and so_cham >= 6 and _TRAILING_FORM_PROOF_RE.search(doan_sau_form):
+                        vi_tri_cat_phu_luc = vi_tri_bat_dau_form
 
     # Chỉ quét Điều luật trong phần thân chính trước Phụ lục (tránh lấy nhầm "Điều 1..." trong mẫu quyết định Phụ lục)
     # Cú pháp [:vi_tri_cat_phu_luc] cắt lấy phần văn bản chính từ đầu đến trước Phụ lục

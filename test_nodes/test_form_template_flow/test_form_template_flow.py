@@ -135,6 +135,96 @@ def tc01_form_vs_law_extraction() -> None:
         assert (tmp_path / written[0]).exists()
         assert "ĐƠN ĐĂNG KÝ HỌC THÊM" in (tmp_path / written[0]).read_text(encoding="utf-8")
 
+        # 3. Hồi quy Lỗi 1: Phụ lục có bảng mục lục và các mẫu mã hậu tố chữ IN HOA (Mẫu 1A, Mẫu 2C, Mẫu 5E)
+        upper_md = tmp_path / "upper_suffix_forms.md"
+        upper_md.write_text(
+            "---\n"
+            'so_hieu: "142/2025/NĐ-CP"\n'
+            'ten_van_ban: "Nghị định phân định thẩm quyền thử nghiệm"\n'
+            'ngay_ban_hanh: "12/06/2025"\n'
+            "---\n\n"
+            "### Điều 1. Phạm vi điều chỉnh\n"
+            "Nghị định này quy định về phân định thẩm quyền trong lĩnh vực giáo dục nghề nghiệp.\n\n"
+            "### Điều 2. Hiệu lực thi hành\n"
+            "Nghị định này có hiệu lực thi hành kể từ ngày ký ban hành.\n\n"
+            "Phụ lục IX\n\n"
+            "(Kèm theo Nghị định số 142/2025/NĐ-CP)\n\n"
+            "| Mẫu 1A | Văn bản đề nghị cho phép thành lập cơ sở giáo dục |\n"
+            "| --- | --- |\n"
+            "| Mẫu 2C | Văn bản đề nghị chia, tách, sáp nhập cơ sở giáo dục |\n\n"
+            "Mẫu 1A\n\n"
+            "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc\n\n"
+            "VĂN BẢN ĐỀ NGHỊ CHO PHÉP THÀNH LẬP\nKính gửi: Bộ Giáo dục và Đào tạo\n"
+            "Tên tổ chức: ........................................\nĐịa chỉ: ........................................\n"
+            "Người đại diện: ........................................\nNgày .... tháng .... năm ......\nKý tên\n\n"
+            "Mẫu 2C. Văn bản đề nghị chia, tách, sáp nhập cơ sở giáo dục\n\n"
+            "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc\n\n"
+            "Kính gửi: Bộ Giáo dục và Đào tạo\n"
+            "Tên cơ sở: ........................................\nLý do chia tách: ........................................\n"
+            "Địa chỉ trụ sở: ........................................\nNgày .... tháng .... năm ......\nKý tên\n",
+            encoding="utf-8",
+        )
+        res_up = tach_mot_van_ban_luat(
+            tep_md=upper_md,
+            thong_tin_public={"public_source_path": "/public/laws/142-2025.pdf"},
+            ban_do_url_du_phong={},
+            cau_hinh_chunk={"max_parent_tokens": 1200, "max_annex_tokens": 900, "min_parent_chars": 40},
+            thoi_diem_cap_nhat="2026-12-22T04:55:00+07:00",
+        )
+        assert len(res_up["form_chunks"]) == 2, f"Lỗi 1 hồi quy: phải tách đúng 2 mẫu 1A & 2C, nhận {len(res_up['form_chunks'])}"
+        up_codes = [f["form_code"] for f in res_up["form_chunks"]]
+        assert up_codes == ["Mẫu 1A", "Mẫu 2C"], f"Mã mẫu hậu tố in hoa sai: {up_codes}"
+        assert all("Phụ lục IX" not in f["form_code"] for f in res_up["form_chunks"])
+        assert kiem_tra_hop_dong_form_chunks(res_up["form_chunks"]) == []
+
+        # 4. Hồi quy Lỗi 2: Biểu mẫu bám liền sau khối chữ ký Điều cuối KHÔNG có tiêu đề Phụ lục (Học bạ THCS + Sổ theo dõi THPT)
+        unheaded_md = tmp_path / "unheaded_trailing_forms.md"
+        unheaded_md.write_text(
+            "---\n"
+            'so_hieu: "22/2021/TT-BGDĐT"\n'
+            'ten_van_ban: "Thông tư đánh giá học sinh trung học"\n'
+            'ngay_ban_hanh: "20/07/2021"\n'
+            "---\n\n"
+            "### Điều 1. Phạm vi điều chỉnh\n"
+            "Thông tư này quy định việc đánh giá học sinh trung học cơ sở và trung học phổ thông.\n\n"
+            "### Điều 22. Trách nhiệm thi hành\n"
+            "Chủ tịch UBND cấp tỉnh, Giám đốc Sở Giáo dục và Đào tạo chịu trách nhiệm thi hành Thông tư này./.\n\n"
+            "KT. BỘ TRƯỞNG\n\nTHỨ TRƯỞNG\n\nNguyễn Hữu Độ\n\n"
+            "TRƯỜNG THCS:..................................................\n"
+            "HỌC BẠ\nTRUNG HỌC CƠ SỞ\n"
+            "(Mẫu ban hành kèm theo Thông tư số 22/2021/TT-BGDĐT ngày 20 tháng 7 năm 2021)\n\n"
+            "Họ và tên học sinh:..................................................\n"
+            "Ngày sinh:........ tháng........ năm..........\n"
+            "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM\nĐộc lập - Tự do - Hạnh phúc\n"
+            + ("Nội dung bảng điểm tổng hợp các môn học kỳ I và học kỳ II của học sinh trung học cơ sở. " * 14)
+            + "\n\n| Tháng | Nhận xét | Ký tên |\n| --- | --- | --- |\n\n"
+            "TRƯỜNG THPT:..................................................\n"
+            "(Mẫu ban hành kèm theo Thông tư số 22/2021/TT-BGDĐT ngày 20 tháng 7 năm 2021)\n\n"
+            "SỔ THEO DÕI VÀ ĐÁNH GIÁ HỌC SINH\nCẤP TRUNG HỌC PHỔ THÔNG\n"
+            "LỚP..................\n"
+            "HƯỚNG DẪN SỬ DỤNG SỔ THEO DÕI VÀ ĐÁNH GIÁ HỌC SINH\n"
+            "1. Sổ theo dõi và đánh giá học sinh (theo lớp học) được quy định tại Điều lệ trường trung học cơ sở, trường trung học phổ thông.\n"
+            "Họ và tên:......................................\nNgày sinh:........ tháng........ năm..........\n"
+            "Ký tên, đóng dấu của Hiệu trưởng:..............................\n\n"
+            "## Chú thích cuối trang (Footnotes)\n\n[^1]: Ghi chú minh họa.\n",
+            encoding="utf-8",
+        )
+        res_un = tach_mot_van_ban_luat(
+            tep_md=unheaded_md,
+            thong_tin_public={"public_source_path": "/public/laws/22-2021.pdf"},
+            ban_do_url_du_phong={},
+            cau_hinh_chunk={"max_parent_tokens": 1200, "max_annex_tokens": 900, "min_parent_chars": 40},
+            thoi_diem_cap_nhat="2026-12-22T04:55:00+07:00",
+        )
+        assert not any("HỌC BẠ" in p["text"] for p in res_un["parent_chunks"]), "Lỗi 2 hồi quy: Học bạ vẫn lọt vào kho luật!"
+        assert len(res_un["form_chunks"]) == 2, f"Lỗi 2 hồi quy: phải tách đúng 2 biểu mẫu không tiêu đề, nhận {len(res_un['form_chunks'])}"
+        assert "Học bạ Trung học cơ sở" in res_un["form_chunks"][0]["form_title"]
+        assert "Trung học phổ thông" in res_un["form_chunks"][1]["form_title"], (
+            f"Phải nhận đúng cấp THPT từ trang bìa (không nhầm THCS ở phần Hướng dẫn): {res_un['form_chunks'][1]['form_title']}"
+        )
+        assert "Chú thích cuối trang" not in res_un["form_chunks"][1]["text"]
+        assert kiem_tra_hop_dong_form_chunks(res_un["form_chunks"]) == []
+
 
 def tc02_agent_update_chunk_form_classifier_and_rollback() -> None:
     """TC-02: Luồng nạp mới agent_update_chunk dùng Agent phân loại biểu mẫu, nạp tách kho & rollback sạch."""
