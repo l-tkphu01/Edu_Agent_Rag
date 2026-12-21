@@ -6,6 +6,7 @@ import {
   mapCitationToDoc,
   runChatExecute,
   runChatRewrite,
+  runChatWebSearch,
 } from "../services/pipelineApi";
 import { submitNode1Review } from "../services/node1Api";
 import {
@@ -316,6 +317,8 @@ export function LawChatApp() {
       inputRef.current?.focus();
     } else if (active.phase === "execute" && active.reviewMsg) {
       replaceMessage(active.sessionId, active.loadingMsgId, active.reviewMsg);
+    } else if (active.phase === "web_search" && active.loadingMsgId) {
+      removeMessage(active.sessionId, active.loadingMsgId);
     }
     showToast("Đã dừng xử lý — không lưu dữ liệu");
   }, [showToast]);
@@ -568,6 +571,130 @@ export function LawChatApp() {
         replaceMessage(sessionId, loadingMsgId, reviewMsg);
       }
       showToast(`Không chạy được tra cứu: ${err.message}`);
+    }
+  };
+
+  const handleRunWebSearch = async (selectedItems, { isMock = false } = {}) => {
+    if (!activeSession || !selectedItems?.length || isLoading) return;
+
+    const sessionId = activeSession.id;
+    const requestId = createPipelineRequestId();
+    const controller = new AbortController();
+    const loadingMsgId = `web-load-${Date.now()}`;
+
+    activeReqRef.current = {
+      phase: "web_search",
+      requestId,
+      controller,
+      sessionId,
+      loadingMsgId,
+    };
+
+    setPendingTurn({
+      sessionId,
+      phase: "web_search",
+      label: "Đang tra cứu sâu Internet",
+    });
+
+    appendMessages(sessionId, [
+      {
+        id: loadingMsgId,
+        role: "loading",
+        phase: "web_search",
+        label: "Đang tra cứu sâu Internet",
+      },
+    ]);
+
+    try {
+      const settled = await Promise.allSettled(
+        selectedItems.map((it) =>
+          runChatWebSearch({
+            query: it.q_main,
+            taskId: it.task_id,
+            sessionId,
+            useMock: Boolean(isMock),
+            signal: controller.signal,
+          }).then((data) => ({ taskId: it.task_id, data }))
+        )
+      );
+
+      if (activeReqRef.current?.requestId !== requestId) {
+        return;
+      }
+
+      activeReqRef.current = null;
+      setPendingTurn(null);
+
+      const webItems = settled.map((entry, idx) => {
+        const srcItem = selectedItems[idx];
+        if (entry.status === "fulfilled") {
+          return {
+            task_id: srcItem.task_id || `web-${idx + 1}`,
+            q_main: srcItem.q_main,
+            status: "ok",
+            answer_text: entry.value.data.answer_text || "",
+            sources: entry.value.data.sources || [],
+            error: "",
+          };
+        }
+        return {
+          task_id: srcItem.task_id || `web-${idx + 1}`,
+          q_main: srcItem.q_main,
+          status: "error",
+          answer_text: "",
+          sources: [],
+          error: entry.reason?.message || "Không thể tra cứu sâu Internet cho câu hỏi này.",
+        };
+      });
+
+      const okCount = webItems.filter((it) => it.status === "ok").length;
+      const errCount = webItems.length - okCount;
+
+      const webAiMsg = {
+        id: `web-ai-${Date.now()}`,
+        role: "web_ai",
+        isMock: Boolean(isMock),
+        answerItems: webItems,
+      };
+
+      const now = Date.now();
+      const baseSession =
+        sessionsRef.current.find((s) => s.id === sessionId) || activeSession;
+      const updatedSessionSnapshot = {
+        ...baseSession,
+        updatedAt: now,
+        lastActivityAt: now,
+        messages: (baseSession.messages || []).map((m) =>
+          m.id === loadingMsgId ? webAiMsg : m
+        ),
+      };
+
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? updatedSessionSnapshot : s))
+      );
+
+      if (loggedIn && accessToken) {
+        const docsSubset = {};
+        const allDocs = realDocsRef.current || {};
+        (updatedSessionSnapshot.contextDocs || []).forEach((k) => {
+          if (allDocs[k]) docsSubset[k] = allDocs[k];
+        });
+        saveCloudSession(accessToken, updatedSessionSnapshot, docsSubset).catch(() => {});
+      }
+
+      if (errCount === 0) {
+        showToast(`Đã tra cứu sâu Internet cho ${okCount} câu hỏi`);
+      } else {
+        showToast(`Tra cứu xong: ${okCount} thành công, ${errCount} lỗi`);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || activeReqRef.current?.requestId !== requestId) {
+        return;
+      }
+      activeReqRef.current = null;
+      setPendingTurn(null);
+      removeMessage(sessionId, loadingMsgId);
+      showToast(`Không tra cứu được Internet: ${err.message}`);
     }
   };
 
@@ -910,10 +1037,12 @@ export function LawChatApp() {
                     elapsedSec={elapsedSec}
                     activeCiteId={activeCiteId}
                     refOpen={refOpen}
+                    isBusy={isLoading}
                     onOpenCite={handleOpenCite}
                     onStopLoading={handleStopLoading}
                     onConfirmReview={handleConfirmReview}
                     onCancelReview={handleCancelReview}
+                    onRunWebSearch={handleRunWebSearch}
                     onRetryError={handleRetryError}
                     onNotify={showToast}
                   />

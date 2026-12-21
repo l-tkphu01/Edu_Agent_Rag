@@ -102,7 +102,13 @@ export async function runChatExecute({
 /**
  * Báo backend ngắt request đang chạy (không lưu conversation_summary).
  */
-export async function runChatWebSearch({ query, taskId = "", sessionId = "", useMock = false }) {
+export async function runChatWebSearch({
+  query,
+  taskId = "",
+  sessionId = "",
+  useMock = false,
+  signal,
+}) {
   const response = await fetch(`${API_BASE}/chat/web-search`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -112,6 +118,7 @@ export async function runChatWebSearch({ query, taskId = "", sessionId = "", use
       session_id: sessionId,
       _use_mock: useMock,
     }),
+    signal,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.status !== "OK") {
