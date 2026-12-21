@@ -149,9 +149,6 @@ export function LoginModal({ open, supabaseReady, smtpReady, onClose, onAuthenti
       >
         <div>
           <h3 id="loginTitle">{titleText}</h3>
-          <div style={{ fontSize: 12.6, color: "var(--ink-muted)", marginTop: 4 }}>
-            Đồng bộ lịch sử và phiên chat trên Supabase PostgreSQL (tự xóa sau 30 ngày không hoạt động).
-          </div>
         </div>
 
         {!supabaseReady && (

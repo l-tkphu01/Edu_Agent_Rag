@@ -133,7 +133,11 @@ export function Node1ReviewCard({
 
   return (
     <div className="msg-ai">
-      <div className="ai-avatar">L</div>
+      <img
+        src="/logos/legal-education-round-home.svg"
+        alt="Hệ thống tra cứu luật giáo dục Việt Nam"
+        className="ai-avatar-logo"
+      />
       <div className="ai-card review-card">
         <div className="review-head">
           <div className="review-title">Chọn các yêu cầu muốn tra cứu</div>
