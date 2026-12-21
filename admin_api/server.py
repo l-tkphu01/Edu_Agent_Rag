@@ -61,7 +61,7 @@ for duong_dan in (
 
 import edu_rag_pipeline as rag_pipeline
 from auth_service import AuthService
-from session_store import SessionStore, sanitize_thread_id
+from session_store import SessionStore, make_user_thread_id, sanitize_thread_id, strip_user_thread_prefix
 
 from admin_log import (
     doc_phien_cho_duyet,
@@ -563,30 +563,68 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
         self.end_headers()
 
+    def _doc_json_body(self) -> dict[str, Any] | None:
+        """Đọc và giải mã JSON body an toàn; tự trả HTTP 400 nếu sai định dạng hoặc vượt 25 MB."""
+        # Bắt lỗi Content-Length, UTF-8 hoặc JSON hỏng để không làm đứt socket TCP
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 25 * 1024 * 1024:
+                self._send_json(400, {"status": "FAIL", "error": "Kích thước dữ liệu gửi lên không hợp lệ."})
+                return None
+            # Toán tử if/else chỉ đọc luồng socket khi Content-Length > 0
+            raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+            # Toán tử 'or "{}"' coi body rỗng là JSON object rỗng
+            data = json.loads(raw or "{}")
+            if not isinstance(data, dict):
+                self._send_json(400, {"status": "FAIL", "error": "Dữ liệu JSON phải là đối tượng (object)."})
+                return None
+            return data
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"status": "FAIL", "error": "Nội dung JSON không hợp lệ."})
+            return None
+
     def do_PUT(self) -> None:
-        """Cập nhật toàn bộ nội dung phiên chat (chỉ dành cho người dùng đã đăng nhập Supabase)."""
+        """Cập nhật toàn bộ nội dung phiên chat (dùng khóa u_<user_id>_<session_id> thống nhất)."""
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         if path.startswith("/api/"):
             path = path[4:]  # Cắt bỏ tiền tố "/api"
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        body = self._doc_json_body()
+        if body is None:
+            return
         try:
             if path.startswith("/sessions/"):
                 user = _xac_dinh_nguoi_dung(self.headers)
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để lưu phiên lên Supabase PostgreSQL."})
                     return
-                session_id = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
-                saved = _SESSION_STORE.upsert_session(session_id=session_id, user_id=str(user["id"]), payload=body)
-                self._send_json(200, {"status": "OK", "session": saved})
+                raw_sid = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
+                if not raw_sid:
+                    raise ValueError("Thiếu session_id.")
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                saved = _SESSION_STORE.upsert_session(session_id=thread_id, user_id=uid, payload=body)
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "session": {
+                            "session_id": raw_sid,
+                            "thread_id": thread_id,
+                            "title": saved["title"],
+                            "retention_days": saved["retention_days"],
+                        },
+                    },
+                )
                 return
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
         except Exception as err:
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
     def do_DELETE(self) -> None:
-        """Xóa phiên chat và toàn bộ checkpoint LangGraph của chính người dùng đã đăng nhập."""
+        """Xóa phiên chat và toàn bộ checkpoint LangGraph theo đúng khóa u_<user_id>_<session_id>."""
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         if path.startswith("/api/"):
@@ -597,11 +635,15 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để xóa phiên trên Supabase PostgreSQL."})
                     return
-                session_id = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
-                deleted = _SESSION_STORE.delete_session(session_id=session_id, user_id=str(user["id"]))
-                self._send_json(200, {"status": "OK", "deleted": deleted, "session_id": session_id})
+                raw_sid = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                deleted = _SESSION_STORE.delete_session(session_id=thread_id, user_id=uid)
+                self._send_json(200, {"status": "OK", "deleted": deleted, "session_id": raw_sid, "thread_id": thread_id})
                 return
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
         except Exception as err:
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
@@ -640,7 +682,15 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để đọc danh sách phiên trên Supabase."})
                     return
-                items = _SESSION_STORE.list_sessions(user_id=str(user["id"]))
+                uid = str(user["id"])
+                raw_items = _SESSION_STORE.list_sessions(user_id=uid)
+                items: list[dict[str, Any]] = []
+                # Tách tiền tố u_<user_id>_ để trả về mã phiên gọn thống nhất cho giao diện
+                for muc in raw_items:
+                    ban_sao = dict(muc)
+                    ban_sao["thread_id"] = ban_sao["id"]
+                    ban_sao["id"] = strip_user_thread_prefix(uid, str(ban_sao["id"]))
+                    items.append(ban_sao)
                 self._send_json(
                     200,
                     {
@@ -868,8 +918,9 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api
         if path.startswith("/api/"):
             path = path[4:]
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        body = self._doc_json_body()
+        if body is None:
+            return
 
         try:
             # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
@@ -964,11 +1015,24 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để tạo/lưu phiên trên Supabase."})
                     return
-                session_id = str(body.get("id") or body.get("session_id") or "").strip()
-                if not session_id:
+                raw_sid = str(body.get("id") or body.get("session_id") or "").strip()
+                if not raw_sid:
                     raise ValueError("Thiếu session_id.")
-                saved = _SESSION_STORE.upsert_session(session_id=session_id, user_id=str(user["id"]), payload=body)
-                self._send_json(200, {"status": "OK", "session": saved})
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                saved = _SESSION_STORE.upsert_session(session_id=thread_id, user_id=uid, payload=body)
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "session": {
+                            "session_id": raw_sid,
+                            "thread_id": thread_id,
+                            "title": saved["title"],
+                            "retention_days": saved["retention_days"],
+                        },
+                    },
+                )
                 return
 
             # --- 2. Chat Pipeline API (nối toàn luồng 1 -> 2 -> 3 -> 6 -> 10c -> 10a) ---
@@ -1025,6 +1089,8 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
         except Exception as err:
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
@@ -1039,7 +1105,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         is_guest = bool(body.get("is_guest", _SESSION_STORE.backend_name == "supabase_postgres" and auth_user is None))
         if auth_user is not None:
             uid = str(auth_user["id"])
-            ctx = _SESSION_STORE.get_context(sanitize_thread_id(f"u_{uid}_{session_id}"), user_id=uid)
+            ctx = _SESSION_STORE.get_context(make_user_thread_id(uid, session_id), user_id=uid)
         elif is_guest:
             ctx = {
                 "conversation_summary": str(body.get("guest_conversation_summary") or ""),
@@ -1116,7 +1182,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         # Bước 2: Cô lập context & thread_id theo người dùng/phiên (Khách không ghi xuống server DB)
         if auth_user is not None:
             owner_id = str(auth_user["id"])
-            thread_id = sanitize_thread_id(f"u_{owner_id}_{session_id}")
+            thread_id = make_user_thread_id(owner_id, session_id)
             ctx = _SESSION_STORE.get_context(thread_id, user_id=owner_id)
             persist_server = True
             graph_to_use = None if use_mock else _SHARED_DOWNSTREAM_GRAPH  # Tái dùng graph chung + PostgresSaver

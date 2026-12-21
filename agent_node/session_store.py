@@ -41,6 +41,29 @@ def sanitize_thread_id(raw_id: str) -> str:
     return f"{cleaned[:238]}_{digest}"
 
 
+def make_user_thread_id(user_id: str, session_id: str) -> str:
+    """Tạo khóa phiên/thread_id duy nhất theo từng người dùng (dùng chung cho /chat/* và /sessions*)."""
+    # Toán tử 'or ""' tránh None trước khi làm sạch mã người dùng và mã phiên
+    safe_uid = re.sub(r"[^A-Za-z0-9_\-:.]", "_", str(user_id or "").strip())
+    # Toán tử 'or ""' tránh None trước khi làm sạch mã phiên giao diện
+    safe_sid = re.sub(r"[^A-Za-z0-9_\-:.]", "_", str(session_id or "").strip())
+    return sanitize_thread_id(f"u_{safe_uid}_{safe_sid}")
+
+
+def strip_user_thread_prefix(user_id: str, thread_id: str) -> str:
+    """Tách tiền tố u_<user_id>_ khỏi thread_id khi trả mã phiên gọn cho giao diện React."""
+    # Toán tử 'or ""' tránh None trước khi tạo tiền tố chuẩn
+    safe_uid = re.sub(r"[^A-Za-z0-9_\-:.]", "_", str(user_id or "").strip())
+    prefix = f"u_{safe_uid}_"
+    # Toán tử 'or ""' tránh None trước khi cắt tiền tố
+    raw = str(thread_id or "")
+    # Nếu khóa bắt đầu đúng tiền tố của user này thì cắt bỏ tiền tố để trả về id gốc cho UI
+    if raw.startswith(prefix):
+        # Cú pháp [len(prefix):] lấy phần mã phiên nằm sau tiền tố u_<user_id>_
+        return raw[len(prefix) :]
+    return raw
+
+
 def _kiem_tra_url_an_toan(url: str, ten_bien: str) -> str:
     """Kiểm tra URL Supabase an toàn theo RULES.md (https://, http://localhost, http://127.0.0.1)."""
     chuoi = str(url or "").strip().rstrip("/")
@@ -454,7 +477,7 @@ class SessionStore:
             # Toán tử if/else giữ lại lịch sử backend nếu UI không gửi đè
             final_hist = existing["conversation_history"] if conv_history is None else list(conv_history)
             with self._pg_pool.connection() as conn:
-                conn.execute(
+                row = conn.execute(
                     """
                     INSERT INTO public.chat_sessions (
                         session_id, user_id, title, context_docs, messages, real_docs,
@@ -470,6 +493,7 @@ class SessionStore:
                         conversation_history = EXCLUDED.conversation_history,
                         last_activity_at = NOW()
                     WHERE public.chat_sessions.user_id = EXCLUDED.user_id
+                    RETURNING session_id
                     """,
                     (
                         sid,
@@ -481,7 +505,10 @@ class SessionStore:
                         final_sum,
                         json.dumps(final_hist, ensure_ascii=False),
                     ),
-                )
+                ).fetchone()
+            # Nếu RETURNING không có dòng nào tức là session_id đang thuộc người dùng khác
+            if not row:
+                raise PermissionError("Không có quyền ghi đè phiên chat của người dùng khác.")
             return {"session_id": sid, "title": title, "retention_days": self.ttl_days}
 
         existing = self.get_context(sid, user_id)
@@ -492,7 +519,7 @@ class SessionStore:
         now_ts = time.time()
         with self._lock:
             with self._mo_sqlite() as conn:
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO chat_sessions (
                         session_id, user_id, title, context_docs, messages, real_docs,
@@ -521,6 +548,9 @@ class SessionStore:
                         now_ts,
                     ),
                 )
+        # Nếu rowcount == 0 nghĩa là session_id đã thuộc user khác, chặn trả 200 OK giả
+        if cur.rowcount != 1:
+            raise PermissionError("Không có quyền ghi đè phiên chat của người dùng khác.")
         return {"session_id": sid, "title": title, "retention_days": self.ttl_days}
 
     def list_sessions(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:

@@ -156,7 +156,7 @@ export function LawChatApp({ onOpenAdmin }) {
               date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
             };
           });
-          setRealDocs((prev) => ({ ...prev, ...mergedDocs }));
+          setRealDocs(mergedDocs);
           if (formatted.length > 0) {
             setSessions(formatted);
             setActiveSessionId(formatted[0].id);
@@ -503,29 +503,24 @@ export function LawChatApp({ onOpenAdmin }) {
           : activeSession?.conversationHistory || []
         : activeSession?.conversationHistory || [];
 
-      let updatedSessionSnapshot = null;
-      setSessions((prev) =>
-        prev.map((s) => {
-          if (s.id !== sessionId) return s;
-          const mergedDocs = [...(s.contextDocs || [])];
-          newCiteKeys.forEach((k) => {
-            if (!mergedDocs.includes(k)) mergedDocs.push(k);
-          });
-          const nextMsgs = s.messages.map((m) => (m.id === loadingMsgId ? aiMsg : m));
-          updatedSessionSnapshot = {
-            ...s,
-            contextDocs: mergedDocs,
-            messages: nextMsgs,
-            conversationSummary: nextSummary,
-            conversationHistory: nextHistory,
-            lastActivityAt: Date.now(),
-          };
-          return updatedSessionSnapshot;
-        })
-      );
+      // Tính snapshot đồng bộ TRƯỚC setSessions (tránh React 18+ batching làm biến bị null)
+      const mergedDocs = [...(activeSession.contextDocs || [])];
+      newCiteKeys.forEach((k) => {
+        if (!mergedDocs.includes(k)) mergedDocs.push(k);
+      });
+      const nextMsgs = activeSession.messages.map((m) => (m.id === loadingMsgId ? aiMsg : m));
+      const updatedSessionSnapshot = {
+        ...activeSession,
+        contextDocs: mergedDocs,
+        messages: nextMsgs,
+        conversationSummary: nextSummary,
+        conversationHistory: nextHistory,
+        lastActivityAt: Date.now(),
+      };
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updatedSessionSnapshot : s)));
 
       // Nếu đã đăng nhập Supabase: đồng bộ nguyên phiên chat (chỉ docs của phiên đó) lên Postgres
-      if (loggedIn && accessToken && updatedSessionSnapshot) {
+      if (loggedIn && accessToken) {
         const docsSubset = {};
         (updatedSessionSnapshot.contextDocs || []).forEach((k) => {
           if (updatedAllDocs[k]) docsSubset[k] = updatedAllDocs[k];
@@ -578,7 +573,15 @@ export function LawChatApp({ onOpenAdmin }) {
   const handleDeleteSession = async (sessionId) => {
     if (isLoading) handleStopLoading();
     if (loggedIn && accessToken) {
-      await deleteCloudSession(accessToken, sessionId);
+      try {
+        const deleted = await deleteCloudSession(accessToken, sessionId);
+        if (!deleted) {
+          showToast("Không xóa được phiên trên máy chủ (có thể phiên không tồn tại).");
+        }
+      } catch (err) {
+        showToast(`Chưa xóa được phiên trên máy chủ: ${err.message}`);
+        return;
+      }
     }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== sessionId);
@@ -687,7 +690,7 @@ export function LawChatApp({ onOpenAdmin }) {
           date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
         };
       });
-      setRealDocs((prev) => ({ ...prev, ...mergedDocs }));
+      setRealDocs(mergedDocs);
       if (formatted.length > 0) {
         setSessions(formatted);
         setActiveSessionId(formatted[0].id);
