@@ -60,7 +60,8 @@ for duong_dan in (
         sys.path.insert(0, duong_dan)
 
 import edu_rag_pipeline as rag_pipeline
-from session_store import SessionStore, SupabaseAuthClient, sanitize_thread_id
+from auth_service import AuthService
+from session_store import SessionStore, sanitize_thread_id
 
 from admin_log import (
     doc_phien_cho_duyet,
@@ -99,7 +100,8 @@ _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
 
 # Khởi tạo SessionStore (ưu tiên Supabase Postgres + LangGraph PostgresSaver, tự xóa sau 30 ngày)
 _SESSION_STORE = SessionStore(sqlite_path=OUTPUT_DIR / "chat_sessions.sqlite3")
-_SUPABASE_AUTH = SupabaseAuthClient()
+# Dịch vụ xác thực tài khoản (Họ tên, username, email, mật khẩu scrypt + OTP 6 số SMTP) dùng chung kết nối DB
+_AUTH_SERVICE = AuthService(session_store=_SESSION_STORE)
 # Graph downstream compile ĐÚNG 1 LẦN dùng chung mọi phiên — mỗi phiên chỉ khác thread_id / context
 _SHARED_DOWNSTREAM_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=_SESSION_STORE.checkpointer)
 # Graph stateless riêng cho chế độ Khách (không ghi checkpoint xuống Supabase Postgres)
@@ -301,11 +303,11 @@ def _trich_bearer_token(headers: Any) -> str:
 
 
 def _xac_dinh_nguoi_dung(headers: Any) -> dict[str, Any] | None:
-    """Xác thực JWT qua Supabase Auth nếu client có gửi token hợp lệ."""
+    """Xác thực Bearer token trong bảng user_auth_sessions nếu client có gửi token hợp lệ."""
     token = _trich_bearer_token(headers)
     if not token:
         return None
-    return _SUPABASE_AUTH.get_user(token)
+    return _AUTH_SERVICE.get_user_by_token(token)
 
 
 def _kiem_tra_rate_limit(client_ip: str) -> bool:
@@ -619,7 +621,9 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/chat/storage-status":
                 info = _SESSION_STORE.status_info()
-                info["supabase_auth_configured"] = _SUPABASE_AUTH.configured
+                info["auth_backend"] = _AUTH_SERVICE.backend_name
+                info["smtp_configured"] = _AUTH_SERVICE.smtp_configured
+                info["supabase_auth_configured"] = _SESSION_STORE.backend_name == "supabase_postgres"
                 self._send_json(200, info)
                 return
 
@@ -628,7 +632,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Chưa đăng nhập hoặc phiên đã hết hạn."})
                     return
-                self._send_json(200, {"status": "OK", "user": {"id": user.get("id"), "email": user.get("email")}})
+                self._send_json(200, {"status": "OK", "user": user})
                 return
 
             if path == "/sessions":
@@ -906,36 +910,52 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "OK", "result": kq})
                 return
 
-            # --- 1b. Supabase Auth API (100% Python REST client) ---
-            if path == "/auth/signup":
-                data = _SUPABASE_AUTH.signup(str(body.get("email") or ""), str(body.get("password") or ""))
-                user = data.get("user") or {}
-                self._send_json(
-                    200,
-                    {
-                        "status": "OK",
-                        "access_token": data.get("access_token") or "",
-                        "user": {"id": user.get("id"), "email": user.get("email")},
-                        "needs_email_confirm": not bool(data.get("access_token")),
-                    },
-                )
-                return
+            # --- 1b. Auth API (Họ tên, username, email, scrypt + OTP 6 số SMTP, 100% Python) ---
+            if path in ("/auth/register", "/auth/verify-otp", "/auth/resend-otp", "/auth/login"):
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu xác thực trong 1 phút, vui lòng thử lại sau."})
+                    return
+                try:
+                    if path == "/auth/register":
+                        kq = _AUTH_SERVICE.register(
+                            full_name=str(body.get("full_name") or ""),
+                            username=str(body.get("username") or ""),
+                            email=str(body.get("email") or ""),
+                            password=str(body.get("password") or ""),
+                        )
+                        self._send_json(200, kq)
+                        return
 
-            if path == "/auth/login":
-                data = _SUPABASE_AUTH.login(str(body.get("email") or ""), str(body.get("password") or ""))
-                user = data.get("user") or {}
-                self._send_json(
-                    200,
-                    {
-                        "status": "OK",
-                        "access_token": data.get("access_token") or "",
-                        "user": {"id": user.get("id"), "email": user.get("email")},
-                    },
-                )
-                return
+                    if path == "/auth/verify-otp":
+                        kq = _AUTH_SERVICE.verify_otp(
+                            email=str(body.get("email") or ""),
+                            otp_code=str(body.get("otp_code") or ""),
+                        )
+                        self._send_json(200, kq)
+                        return
+
+                    if path == "/auth/resend-otp":
+                        kq = _AUTH_SERVICE.resend_otp(email=str(body.get("email") or ""))
+                        self._send_json(200, kq)
+                        return
+
+                    # Hỗ trợ đăng nhập bằng identifier, username hoặc email
+                    dinh_danh = str(body.get("identifier") or body.get("username") or body.get("email") or "")
+                    kq = _AUTH_SERVICE.login(identifier=dinh_danh, password=str(body.get("password") or ""))
+                    if kq.get("status") == "NEEDS_OTP":
+                        self._send_json(
+                            403,
+                            {"status": "NEEDS_OTP", "email": kq.get("email"), "error": kq.get("message")},
+                        )
+                        return
+                    self._send_json(200, kq)
+                    return
+                except RuntimeError as rt_err:
+                    self._send_json(503, {"status": "FAIL", "error": str(rt_err)})
+                    return
 
             if path == "/auth/logout":
-                _SUPABASE_AUTH.logout(_trich_bearer_token(self.headers))
+                _AUTH_SERVICE.logout(_trich_bearer_token(self.headers))
                 self._send_json(200, {"status": "OK"})
                 return
 

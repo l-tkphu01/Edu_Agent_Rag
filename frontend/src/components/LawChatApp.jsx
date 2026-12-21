@@ -39,20 +39,31 @@ function loadStoredJson(key, fallback) {
   }
 }
 
-function makeUserDisplay(email) {
-  const safeEmail = String(email || "user@edu.vn");
-  const namePart = safeEmail
-    .split("@")[0]
-    .replace(/[._-]/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+function makeUserDisplay(userObj) {
+  const safeEmail = String(userObj?.email || "user@edu.vn");
+  const safeUsername = String(userObj?.username || "").trim();
+  const fullName = String(userObj?.full_name || "").trim();
+  const displayName =
+    fullName ||
+    safeUsername ||
+    safeEmail
+      .split("@")[0]
+      .replace(/[._-]/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
   const initials =
-    namePart
-      .split(" ")
+    displayName
+      .split(/\s+/)
+      .filter(Boolean)
       .map((w) => w[0])
-      .slice(0, 2)
+      .slice(-2)
       .join("")
       .toUpperCase() || "LG";
-  return { name: namePart, email: safeEmail, initials };
+  return {
+    name: displayName,
+    username: safeUsername,
+    email: safeUsername ? `@${safeUsername} · ${safeEmail}` : safeEmail,
+    initials,
+  };
 }
 
 function buildNewBlankSession(isGuest) {
@@ -107,6 +118,7 @@ export function LawChatApp({ onOpenAdmin }) {
     storage_backend: "sqlite_local",
     supabase_postgres_configured: false,
     supabase_auth_configured: false,
+    smtp_configured: false,
     retention_days: 30,
   });
   const [loginOpen, setLoginOpen] = useState(false);
@@ -131,7 +143,7 @@ export function LawChatApp({ onOpenAdmin }) {
           return;
         }
         setAccessToken(savedAuth.accessToken);
-        setUser(makeUserDisplay(verifiedUser.email));
+        setUser(makeUserDisplay(verifiedUser));
         setLoggedIn(true);
         try {
           const cloud = await listCloudSessions(savedAuth.accessToken);
@@ -650,13 +662,21 @@ export function LawChatApp({ onOpenAdmin }) {
   };
 
   const handleAuthenticated = async ({ accessToken: token, user: authUser }) => {
-    const display = makeUserDisplay(authUser?.email);
+    const display = makeUserDisplay(authUser);
     setAccessToken(token);
     setUser(display);
     setLoggedIn(true);
     setLoginOpen(false);
     try {
-      window.localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ accessToken: token, email: authUser?.email }));
+      window.localStorage.setItem(
+        AUTH_STORAGE_KEY,
+        JSON.stringify({
+          accessToken: token,
+          email: authUser?.email,
+          full_name: authUser?.full_name,
+          username: authUser?.username,
+        })
+      );
       const cloud = await listCloudSessions(token);
       const mergedDocs = {};
       const formatted = cloud.map((c) => {
@@ -896,6 +916,7 @@ export function LawChatApp({ onOpenAdmin }) {
       <LoginModal
         open={loginOpen}
         supabaseReady={Boolean(storageInfo.supabase_auth_configured)}
+        smtpReady={Boolean(storageInfo.smtp_configured)}
         onClose={() => setLoginOpen(false)}
         onAuthenticated={handleAuthenticated}
       />

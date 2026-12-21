@@ -35,28 +35,65 @@ export async function fetchStorageStatus() {
   }
 }
 
-export async function authSignup(email, password) {
-  const resp = await fetch(`${API_BASE}/auth/signup`, {
+export async function authRegister({ fullName, username, email, password }) {
+  const resp = await fetch(`${API_BASE}/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({
+      full_name: fullName,
+      username,
+      email,
+      password,
+    }),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || data.status !== "OK") {
-    throw new Error(data.error || "Đăng ký thất bại.");
+  if (!resp.ok || data.status !== "OTP_SENT") {
+    throw new Error(data.error || "Đăng ký tài khoản thất bại.");
   }
   return data;
 }
 
-export async function authLogin(email, password) {
-  const resp = await fetch(`${API_BASE}/auth/login`, {
+export async function authVerifyOtp({ email, otpCode }) {
+  const resp = await fetch(`${API_BASE}/auth/verify-otp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify({ email, otp_code: otpCode }),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data.status !== "OK") {
-    throw new Error(data.error || "Email hoặc mật khẩu không đúng.");
+    throw new Error(data.error || "Xác thực mã OTP thất bại.");
+  }
+  return data;
+}
+
+export async function authResendOtp(email) {
+  const resp = await fetch(`${API_BASE}/auth/resend-otp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.status !== "OTP_SENT") {
+    throw new Error(data.error || "Không gửi lại được mã OTP.");
+  }
+  return data;
+}
+
+export async function authLogin(identifier, password) {
+  const resp = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifier, password }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 403 && data.status === "NEEDS_OTP") {
+    const err = new Error(data.error || "Tài khoản chưa xác thực email bằng mã OTP.");
+    err.needsOtp = true;
+    err.email = data.email || "";
+    throw err;
+  }
+  if (!resp.ok || data.status !== "OK") {
+    throw new Error(data.error || "Tên đăng nhập/email hoặc mật khẩu không đúng.");
   }
   return data;
 }
