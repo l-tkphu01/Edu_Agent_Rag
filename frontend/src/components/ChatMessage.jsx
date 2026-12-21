@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { LAW_DOCS } from "../data/lawDocs";
-import { getCitationKey } from "../services/pipelineApi";
+import { getCitationKey, runChatWebSearch } from "../services/pipelineApi";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -149,6 +149,7 @@ export function ChatMessage({
   const [taskIdx, setTaskIdx] = useState(0);
   // Đánh giá & trạng thái Tra cứu sâu Internet TÁCH BIỆT hoàn toàn theo từng taskId
   const [taskFeedback, setTaskFeedback] = useState({});
+  const [webResultsByTask, setWebResultsByTask] = useState({});
 
   if (message.role === "user") {
     return <div className="msg-user">{message.text}</div>;
@@ -297,12 +298,41 @@ export function ChatMessage({
     const citations = activeItem.citations || [];
     const canLike = activeItem.status === "ok" && activeItem.answer_status !== "error";
 
+    const webState = webResultsByTask[activeItem.task_id] || null;
+    const canWebSearch = activeItem.status !== "skipped" && Boolean(String(activeItem.q_main || "").trim());
+
     const handleMarkCorrectReal = () => {
       setTaskFeedback((prev) => ({
         ...prev,
         [activeItem.task_id]: { ...prev[activeItem.task_id], liked: true },
       }));
       onNotify(`Đã ghi nhận đánh giá đúng cho câu ${safeIdx + 1}`);
+    };
+
+    const handleTriggerRealWebSearch = async () => {
+      if (!canWebSearch || webState?.loading) return;
+      const tid = activeItem.task_id;
+      setWebResultsByTask((prev) => ({
+        ...prev,
+        [tid]: { loading: true, error: "", data: null },
+      }));
+      try {
+        const res = await runChatWebSearch({
+          query: activeItem.q_main,
+          taskId: tid,
+          useMock: Boolean(message.isMock),
+        });
+        setWebResultsByTask((prev) => ({
+          ...prev,
+          [tid]: { loading: false, error: "", data: res },
+        }));
+      } catch (err) {
+        setWebResultsByTask((prev) => ({
+          ...prev,
+          [tid]: { loading: false, error: err.message || "Lỗi tra cứu web.", data: null },
+        }));
+        onNotify(`Tra cứu web lỗi: ${err.message}`);
+      }
     };
 
     return (
@@ -374,6 +404,115 @@ export function ChatMessage({
               </div>
             )}
 
+            {webState?.loading && (
+              <div className="task-web-note">
+                <ClockIcon size={13} />
+                <span>Đang tra cứu web trên 5 nguồn pháp luật ([MỚI NHẤT])…</span>
+              </div>
+            )}
+
+            {webState?.error && (
+              <div className="review-error" style={{ marginTop: 10 }}>
+                {webState.error}
+              </div>
+            )}
+
+            {webState?.data && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "12px 14px",
+                  borderRadius: 10,
+                  background: "#f8fafc",
+                  border: "1px solid var(--line)",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    marginBottom: 6,
+                    fontSize: 12,
+                    color: "var(--ink-muted)",
+                  }}
+                >
+                  <strong style={{ color: "var(--ink)" }}>
+                    Kết quả Tra cứu Web ({webState.data.search_query})
+                  </strong>
+                  <span>{webState.data.elapsed_ms} ms</span>
+                </div>
+
+                <div className="ai-prose" style={{ fontSize: 13.5 }}>
+                  <AnswerPlainBlocks text={webState.data.answer_text} />
+                </div>
+
+                {webState.data.missing_info_note && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      fontSize: 12.2,
+                      color: "#92400e",
+                      background: "#fffbeb",
+                      border: "1px solid #fde68a",
+                      borderRadius: 8,
+                      padding: "6px 10px",
+                    }}
+                  >
+                    {webState.data.missing_info_note}
+                  </div>
+                )}
+
+                {(webState.data.sources || []).length > 0 && (
+                  <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+                    {(webState.data.sources || []).map((src, sIdx) => (
+                      <a
+                        key={`${src.url}-${sIdx}`}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          background: "#fff",
+                          border: "1px solid var(--line)",
+                          color: "var(--ink)",
+                          textDecoration: "none",
+                          fontSize: 12.3,
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <strong>{src.domain}</strong> · {src.title}
+                        </span>
+                        <span
+                          style={{
+                            flexShrink: 0,
+                            fontSize: 11,
+                            padding: "2px 7px",
+                            borderRadius: 999,
+                            background: src.source_tier === "official" ? "#ecfdf5" : "#fffbeb",
+                            color: src.source_tier === "official" ? "#047857" : "#b45309",
+                            border: `1px solid ${src.source_tier === "official" ? "#a7f3d0" : "#fde68a"}`,
+                          }}
+                        >
+                          {src.source_tier === "official" ? "Chính thống" : "Tham khảo · đối chiếu vbpl.vn"}
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ marginTop: 8, fontSize: 11.4, color: "var(--ink-muted)" }}>
+                  {webState.data.disclaimer}
+                </div>
+              </div>
+            )}
+
             <div className="reply-feedback">
               <span>Thông tin câu {safeIdx + 1} có đúng với bạn không?</span>
               <div className="fb-actions">
@@ -387,11 +526,16 @@ export function ChatMessage({
                 </button>
                 <button
                   type="button"
-                  className="fb-btn is-unwired"
-                  disabled
-                  title="Luồng Tra cứu sâu Internet (Node 7–9) chưa được kết nối"
+                  className={`fb-btn ${webState?.data ? "is-web-active" : ""}`}
+                  disabled={!canWebSearch || Boolean(webState?.loading)}
+                  onClick={handleTriggerRealWebSearch}
+                  title="Tìm trực tiếp trên vbpl.vn, congbao.chinhphu.vn, moj.gov.vn, thuvienphapluat.vn, luatvietnam.vn kèm [MỚI NHẤT]"
                 >
-                  Tra cứu sâu Internet (chưa hoạt động)
+                  {webState?.loading
+                    ? "Đang tìm web…"
+                    : webState?.data
+                      ? "Tìm lại web [MỚI NHẤT]"
+                      : "Tra cứu sâu Internet"}
                 </button>
               </div>
             </div>

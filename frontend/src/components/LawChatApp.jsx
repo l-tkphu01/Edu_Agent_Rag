@@ -9,20 +9,24 @@ import {
   runChatRewrite,
 } from "../services/pipelineApi";
 import { submitNode1Review } from "../services/node1Api";
+import {
+  authLogout,
+  authMe,
+  deleteCloudSession,
+  fetchStorageStatus,
+  listCloudSessions,
+  pruneExpiredGuestSessions,
+  saveCloudSession,
+} from "../services/sessionApi";
 import { ChatMessage } from "./ChatMessage";
 import { BrandBookIcon, DocIcon, MenuIcon, SendIcon, StopIcon } from "./Icons";
 import { LoginModal } from "./LoginModal";
 import { ReferenceDrawer } from "./ReferenceDrawer";
 import { Sidebar } from "./Sidebar";
 
-const DEFAULT_USER = {
-  name: "Minh Nguyễn",
-  email: "minh.nguyen@hcmue.edu.vn",
-  initials: "MN",
-};
-
-const STORAGE_KEY_SESSIONS = "edu_rag_sessions_v1";
-const STORAGE_KEY_DOCS = "edu_rag_real_docs_v1";
+const GUEST_SESSIONS_KEY = "edu_rag_guest_sessions_v1";
+const GUEST_DOCS_KEY = "edu_rag_guest_docs_v1";
+const AUTH_STORAGE_KEY = "edu_rag_auth_v1";
 
 function loadStoredJson(key, fallback) {
   try {
@@ -35,14 +39,68 @@ function loadStoredJson(key, fallback) {
   }
 }
 
+function makeUserDisplay(userObj) {
+  const safeEmail = String(userObj?.email || "user@edu.vn");
+  const safeUsername = String(userObj?.username || "").trim();
+  const fullName = String(userObj?.full_name || "").trim();
+  const displayName =
+    fullName ||
+    safeUsername ||
+    safeEmail
+      .split("@")[0]
+      .replace(/[._-]/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  const initials =
+    displayName
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => w[0])
+      .slice(-2)
+      .join("")
+      .toUpperCase() || "LG";
+  return {
+    name: displayName,
+    username: safeUsername,
+    email: safeUsername ? `@${safeUsername} · ${safeEmail}` : safeEmail,
+    initials,
+  };
+}
+
+function buildNewBlankSession(isGuest) {
+  const uid = createPipelineRequestId().slice(0, 12);
+  return {
+    id: isGuest ? `guest-${uid}` : `s-${uid}`,
+    group: "today",
+    title: "Cuộc trò chuyện mới",
+    date: "Vừa xong",
+    contextDocs: [],
+    messages: [],
+    conversationSummary: "",
+    conversationHistory: [],
+    lastActivityAt: Date.now(),
+  };
+}
+
+function seedDemoSessions() {
+  return INITIAL_SESSIONS.map((s) => ({
+    ...s,
+    isDemo: true,
+    conversationSummary: "",
+    conversationHistory: [],
+    lastActivityAt: Date.now(),
+  }));
+}
+
 export function LawChatApp({ onOpenAdmin }) {
   const [sessions, setSessions] = useState(() => {
-    const saved = loadStoredJson(STORAGE_KEY_SESSIONS, null);
-    return Array.isArray(saved) && saved.length > 0 ? saved : INITIAL_SESSIONS;
+    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
+    const cleaned = pruneExpiredGuestSessions(saved);
+    return cleaned.length > 0 ? cleaned : seedDemoSessions();
   });
   const [activeSessionId, setActiveSessionId] = useState(() => {
-    const saved = loadStoredJson(STORAGE_KEY_SESSIONS, null);
-    return Array.isArray(saved) && saved.length > 0 ? saved[0].id : INITIAL_SESSIONS[0].id;
+    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
+    const cleaned = pruneExpiredGuestSessions(saved);
+    return cleaned.length > 0 ? cleaned[0].id : INITIAL_SESSIONS[0].id;
   });
   const [input, setInput] = useState("");
   const [refOpen, setRefOpen] = useState(false);
@@ -52,33 +110,87 @@ export function LawChatApp({ onOpenAdmin }) {
   const [activeCiteId, setActiveCiteId] = useState("lgd-85-k4");
   const [pdfZoom, setPdfZoom] = useState(1);
   const [mobileSideOpen, setMobileSideOpen] = useState(false);
-  const [loggedIn, setLoggedIn] = useState(true);
-  const [user, setUser] = useState(DEFAULT_USER);
+  // Mặc định là Khách (lưu riêng trong localStorage máy này); chỉ đồng bộ Supabase khi đã đăng nhập
+  const [accessToken, setAccessToken] = useState("");
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [user, setUser] = useState(null);
+  const [storageInfo, setStorageInfo] = useState({
+    storage_backend: "sqlite_local",
+    supabase_postgres_configured: false,
+    supabase_auth_configured: false,
+    smtp_configured: false,
+    retention_days: 30,
+  });
   const [loginOpen, setLoginOpen] = useState(false);
   const [toast, setToast] = useState("");
 
   // Bản đồ trích dẫn thật từ backend (chunk_id::start:end -> doc cho ReferenceDrawer & Sidebar)
   const [realDocs, setRealDocs] = useState(() => {
-    const saved = loadStoredJson(STORAGE_KEY_DOCS, {});
+    const saved = loadStoredJson(GUEST_DOCS_KEY, {});
     return saved && typeof saved === "object" ? saved : {};
   });
 
+  // Kiểm tra trạng thái backend Supabase & khôi phục token đã lưu (nếu có)
   useEffect(() => {
+    fetchStorageStatus().then((st) => {
+      if (st) setStorageInfo(st);
+    });
+    const savedAuth = loadStoredJson(AUTH_STORAGE_KEY, null);
+    if (savedAuth?.accessToken) {
+      authMe(savedAuth.accessToken).then(async (verifiedUser) => {
+        if (!verifiedUser) {
+          window.localStorage.removeItem(AUTH_STORAGE_KEY);
+          return;
+        }
+        setAccessToken(savedAuth.accessToken);
+        setUser(makeUserDisplay(verifiedUser));
+        setLoggedIn(true);
+        try {
+          const cloud = await listCloudSessions(savedAuth.accessToken);
+          const mergedDocs = {};
+          const formatted = cloud.map((c) => {
+            Object.assign(mergedDocs, c.realDocs || {});
+            return {
+              ...c,
+              group: "today",
+              date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
+            };
+          });
+          setRealDocs(mergedDocs);
+          if (formatted.length > 0) {
+            setSessions(formatted);
+            setActiveSessionId(formatted[0].id);
+          } else {
+            const first = buildNewBlankSession(false);
+            setSessions([first]);
+            setActiveSessionId(first.id);
+          }
+        } catch {
+          // Bỏ qua lỗi mạng khi khôi phục danh sách phiên
+        }
+      });
+    }
+  }, []);
+
+  // Ở chế độ Khách (chưa đăng nhập): chỉ lưu cục bộ trong localStorage và tự xóa phiên quá 30 ngày
+  useEffect(() => {
+    if (loggedIn) return;
     try {
-      // Giữ tối đa 20 phiên gần nhất trong localStorage tránh tràn quota trình duyệt
-      window.localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(sessions.slice(0, 20)));
+      const cleaned = pruneExpiredGuestSessions(sessions).slice(0, 30);
+      window.localStorage.setItem(GUEST_SESSIONS_KEY, JSON.stringify(cleaned));
     } catch {
       // Bỏ qua nếu trình duyệt chặn localStorage hoặc hết dung lượng
     }
-  }, [sessions]);
+  }, [sessions, loggedIn]);
 
   useEffect(() => {
+    if (loggedIn) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY_DOCS, JSON.stringify(realDocs));
+      window.localStorage.setItem(GUEST_DOCS_KEY, JSON.stringify(realDocs));
     } catch {
       // Bỏ qua nếu hết dung lượng localStorage
     }
-  }, [realDocs]);
+  }, [realDocs, loggedIn]);
   // Trạng thái lượt gọi backend đang chạy (không lưu vào phiên nếu người dùng bấm Tạm dừng)
   const [pendingTurn, setPendingTurn] = useState(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -132,6 +244,7 @@ export function LawChatApp({ onOpenAdmin }) {
           ...s,
           title: newTitleIfBlank && s.title === "Cuộc trò chuyện mới" ? newTitleIfBlank : s.title,
           messages: [...s.messages, ...newMsgs],
+          lastActivityAt: Date.now(),
         };
       })
     );
@@ -224,6 +337,10 @@ export function LawChatApp({ onOpenAdmin }) {
         requestId,
         signal: controller.signal,
         useMock: false,
+        accessToken: loggedIn ? accessToken : "",
+        isGuest: !loggedIn,
+        guestConversationSummary: !loggedIn ? activeSession?.conversationSummary || "" : "",
+        guestConversationHistory: !loggedIn ? activeSession?.conversationHistory || [] : [],
       });
 
       // Nếu người dùng đã bấm Tạm dừng đúng lúc response vừa về -> bỏ qua hoàn toàn
@@ -334,6 +451,10 @@ export function LawChatApp({ onOpenAdmin }) {
         requestId,
         signal: controller.signal,
         useMock: false,
+        accessToken: loggedIn ? accessToken : "",
+        isGuest: !loggedIn,
+        guestConversationSummary: !loggedIn ? activeSession?.conversationSummary || "" : "",
+        guestConversationHistory: !loggedIn ? activeSession?.conversationHistory || [] : [],
       });
 
       if (activeReqRef.current?.requestId !== requestId || data.status === "CANCELLED") {
@@ -355,23 +476,12 @@ export function LawChatApp({ onOpenAdmin }) {
           }
         });
       });
+      const updatedAllDocs = { ...realDocs, ...newDocs };
       if (Object.keys(newDocs).length > 0) {
-        setRealDocs((prev) => ({ ...prev, ...newDocs }));
-      }
-      if (newCiteKeys.length > 0) {
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.id !== sessionId) return s;
-            const merged = [...(s.contextDocs || [])];
-            newCiteKeys.forEach((k) => {
-              if (!merged.includes(k)) merged.push(k);
-            });
-            return { ...s, contextDocs: merged };
-          })
-        );
+        setRealDocs(updatedAllDocs);
       }
 
-      replaceMessage(sessionId, loadingMsgId, {
+      const aiMsg = {
         id: `ai-${requestId}`,
         role: "pipeline_ai",
         answerItems: data.answer_items || [],
@@ -382,7 +492,43 @@ export function LawChatApp({ onOpenAdmin }) {
         historySaved: Boolean(data.history_saved),
         elapsedMs: data.elapsed_ms || 0,
         isMock: Boolean(data.is_mock),
+      };
+
+      const nextSummary = data.history_saved
+        ? String(data.conversation_summary || "")
+        : activeSession?.conversationSummary || "";
+      const nextHistory = data.history_saved
+        ? Array.isArray(data.conversation_history)
+          ? data.conversation_history
+          : activeSession?.conversationHistory || []
+        : activeSession?.conversationHistory || [];
+
+      // Tính snapshot đồng bộ TRƯỚC setSessions (tránh React 18+ batching làm biến bị null)
+      const mergedDocs = [...(activeSession.contextDocs || [])];
+      newCiteKeys.forEach((k) => {
+        if (!mergedDocs.includes(k)) mergedDocs.push(k);
       });
+      const nextMsgs = activeSession.messages.map((m) => (m.id === loadingMsgId ? aiMsg : m));
+      const updatedSessionSnapshot = {
+        ...activeSession,
+        contextDocs: mergedDocs,
+        messages: nextMsgs,
+        conversationSummary: nextSummary,
+        conversationHistory: nextHistory,
+        lastActivityAt: Date.now(),
+      };
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updatedSessionSnapshot : s)));
+
+      // Nếu đã đăng nhập Supabase: đồng bộ nguyên phiên chat (chỉ docs của phiên đó) lên Postgres
+      if (loggedIn && accessToken) {
+        const docsSubset = {};
+        (updatedSessionSnapshot.contextDocs || []).forEach((k) => {
+          if (updatedAllDocs[k]) docsSubset[k] = updatedAllDocs[k];
+        });
+        saveCloudSession(accessToken, updatedSessionSnapshot, docsSubset).catch((err) => {
+          showToast(`Chưa đồng bộ được Supabase: ${err.message}`);
+        });
+      }
     } catch (err) {
       if (err.name === "AbortError" || activeReqRef.current?.requestId !== requestId) {
         return;
@@ -415,19 +561,41 @@ export function LawChatApp({ onOpenAdmin }) {
 
   const handleNewChat = () => {
     if (isLoading) handleStopLoading();
-    const blank = {
-      id: `new-${Date.now()}`,
-      group: "today",
-      title: "Cuộc trò chuyện mới",
-      date: "Vừa xong",
-      contextDocs: [],
-      messages: [],
-    };
+    const blank = buildNewBlankSession(!loggedIn);
     setSessions((prev) => [blank, ...prev]);
     setActiveSessionId(blank.id);
     setRefOpen(false);
     setMobileSideOpen(false);
     inputRef.current?.focus();
+    showToast("Đã tạo phiên mới (context sạch hoàn toàn)");
+  };
+
+  const handleDeleteSession = async (sessionId) => {
+    if (isLoading) handleStopLoading();
+    if (loggedIn && accessToken) {
+      try {
+        const deleted = await deleteCloudSession(accessToken, sessionId);
+        if (!deleted) {
+          showToast("Không xóa được phiên trên máy chủ (có thể phiên không tồn tại).");
+        }
+      } catch (err) {
+        showToast(`Chưa xóa được phiên trên máy chủ: ${err.message}`);
+        return;
+      }
+    }
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      if (remaining.length === 0) {
+        const blank = buildNewBlankSession(!loggedIn);
+        setActiveSessionId(blank.id);
+        return [blank];
+      }
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+    showToast("Đã xóa phiên chat");
   };
 
   const handleSelectSession = (id) => {
@@ -496,23 +664,65 @@ export function LawChatApp({ onOpenAdmin }) {
     showToast("Đã sao chép trích dẫn");
   };
 
-  const handleLogin = (email) => {
-    const namePart = email
-      .split("@")[0]
-      .replace(/[._-]/g, " ")
-      .replace(/\b\w/g, (c) => c.toUpperCase());
-    const initials =
-      namePart
-        .split(" ")
-        .map((w) => w[0])
-        .slice(0, 2)
-        .join("")
-        .toUpperCase() || "LG";
-    setUser({ name: namePart, email, initials });
+  const handleAuthenticated = async ({ accessToken: token, user: authUser }) => {
+    const display = makeUserDisplay(authUser);
+    setAccessToken(token);
+    setUser(display);
     setLoggedIn(true);
     setLoginOpen(false);
-    showToast(`Xin chào ${namePart}`);
+    try {
+      window.localStorage.setItem(
+        AUTH_STORAGE_KEY,
+        JSON.stringify({
+          accessToken: token,
+          email: authUser?.email,
+          full_name: authUser?.full_name,
+          username: authUser?.username,
+        })
+      );
+      const cloud = await listCloudSessions(token);
+      const mergedDocs = {};
+      const formatted = cloud.map((c) => {
+        Object.assign(mergedDocs, c.realDocs || {});
+        return {
+          ...c,
+          group: "today",
+          date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
+        };
+      });
+      setRealDocs(mergedDocs);
+      if (formatted.length > 0) {
+        setSessions(formatted);
+        setActiveSessionId(formatted[0].id);
+      } else {
+        const blank = buildNewBlankSession(false);
+        setSessions([blank]);
+        setActiveSessionId(blank.id);
+      }
+    } catch (err) {
+      showToast(`Đã đăng nhập nhưng lỗi tải phiên: ${err.message}`);
+    }
+    showToast(`Xin chào ${display.name} — đang đồng bộ Supabase`);
   };
+
+  const handleLogout = async () => {
+    await authLogout(accessToken);
+    window.localStorage.removeItem(AUTH_STORAGE_KEY);
+    setAccessToken("");
+    setUser(null);
+    setLoggedIn(false);
+    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
+    const cleaned = pruneExpiredGuestSessions(saved);
+    const nextSessions = cleaned.length > 0 ? cleaned : seedDemoSessions();
+    setSessions(nextSessions);
+    setActiveSessionId(nextSessions[0].id);
+    setRealDocs(loadStoredJson(GUEST_DOCS_KEY, {}));
+    showToast("Đã chuyển sang chế độ Khách (lưu trên máy)");
+  };
+
+  const storageLabel = loggedIn
+    ? `Supabase PostgreSQL · tự xóa sau ${storageInfo.retention_days || 30} ngày`
+    : `Lưu trên máy (Khách · tự xóa sau ${storageInfo.retention_days || 30} ngày)`;
 
   const activeDoc = docMap[activeCiteId] || LAW_DOCS["lgd-85-k4"];
   const visibleMessages = activeSession?.messages || [];
@@ -535,17 +745,16 @@ export function LawChatApp({ onOpenAdmin }) {
         sessions={sessions}
         activeSession={activeSession}
         docMap={docMap}
+        storageLabel={storageLabel}
         onSelectSession={handleSelectSession}
+        onDeleteSession={handleDeleteSession}
         onNewChat={handleNewChat}
         onOpenCite={handleOpenCite}
         onOpenAdmin={onOpenAdmin}
         loggedIn={loggedIn}
-        user={user}
+        user={user || { name: "Khách", email: "Lưu cục bộ trên máy", initials: "KH" }}
         onOpenLogin={() => setLoginOpen(true)}
-        onLogout={() => {
-          setLoggedIn(false);
-          showToast("Đã đăng xuất");
-        }}
+        onLogout={handleLogout}
       />
 
       <main className="chat-stage" aria-label="Khung hỏi đáp">
@@ -707,7 +916,13 @@ export function LawChatApp({ onOpenAdmin }) {
         onNotify={showToast}
       />
 
-      <LoginModal open={loginOpen} onClose={() => setLoginOpen(false)} onSubmit={handleLogin} />
+      <LoginModal
+        open={loginOpen}
+        supabaseReady={Boolean(storageInfo.supabase_auth_configured)}
+        smtpReady={Boolean(storageInfo.smtp_configured)}
+        onClose={() => setLoginOpen(false)}
+        onAuthenticated={handleAuthenticated}
+      />
 
       {toast && (
         <div className="toast" role="status" aria-live="polite">

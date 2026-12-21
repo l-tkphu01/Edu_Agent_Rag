@@ -1,4 +1,6 @@
 langgraph
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
 pyyaml
 langchain-openrouter
 langchain-deepseek

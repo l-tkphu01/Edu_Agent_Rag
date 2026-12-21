@@ -210,13 +210,18 @@ def build_edu_rag_graph(
 
 
 def build_downstream_graph(
+    checkpointer: Any = None,
     node2_llm_runner: Callable[..., Any] | None = None,
     node3_qdrant_client: Any = None,
     node3_embed_fn: Callable[..., Any] | None = None,
     node6_llm_runner: Callable[..., Any] | None = None,
     node10a_llm_runner: Callable[..., Any] | None = None,
 ):
-    """Dựng StateGraph phần sau cổng duyệt UI1: 2 -> 3 -> 6 -> 10c -> (nếu xong hết) -> 10a."""
+    """Dựng StateGraph phần sau cổng duyệt UI1: 2 -> 3 -> 6 -> 10c -> (nếu xong hết) -> 10a.
+
+    Khi truyền `checkpointer` (VD: PostgresSaver của Supabase), graph chỉ cần compile 1 lần
+    và dùng chung cho mọi phiên; từng phiên chỉ khác nhau ở `config={"configurable": {"thread_id": ...}}`.
+    """
     from langgraph.graph import END, START, StateGraph
 
     mods = load_pipeline_modules()
@@ -265,7 +270,8 @@ def build_downstream_graph(
         },
     )
     workflow.add_edge("10a_nodeChatHistory", END)
-    return workflow.compile()
+    # Toán tử if/else rút gọn: gắn checkpointer nếu caller truyền vào (VD: PostgresSaver Supabase)
+    return workflow.compile(checkpointer=checkpointer) if checkpointer is not None else workflow.compile()
 
 
 def chay_sau_duyet_list(
@@ -275,20 +281,26 @@ def chay_sau_duyet_list(
     turn_id: str = "",
     conversation_summary: str = "",
     conversation_history: list[dict[str, Any]] | None = None,
+    shared_graph: Any = None,
+    thread_id: str = "",
     node2_llm_runner: Callable[..., Any] | None = None,
     node3_qdrant_client: Any = None,
     node3_embed_fn: Callable[..., Any] | None = None,
     node6_llm_runner: Callable[..., Any] | None = None,
     node10a_llm_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Chạy thật luồng 2 -> 3 -> 6 -> 10c -> 10a sau khi người dùng xác nhận danh sách ở UI1."""
-    graph = build_downstream_graph(
-        node2_llm_runner=node2_llm_runner,
-        node3_qdrant_client=node3_qdrant_client,
-        node3_embed_fn=node3_embed_fn,
-        node6_llm_runner=node6_llm_runner,
-        node10a_llm_runner=node10a_llm_runner,
-    )
+    """Chạy thật luồng 2 -> 3 -> 6 -> 10c -> 10a (ưu tiên tái sử dụng shared_graph theo thread_id)."""
+    # Nếu caller truyền sẵn shared_graph (compile 1 lần dùng chung mọi phiên) thì chạy thẳng trên đó
+    if shared_graph is not None:
+        graph = shared_graph
+    else:
+        graph = build_downstream_graph(
+            node2_llm_runner=node2_llm_runner,
+            node3_qdrant_client=node3_qdrant_client,
+            node3_embed_fn=node3_embed_fn,
+            node6_llm_runner=node6_llm_runner,
+            node10a_llm_runner=node10a_llm_runner,
+        )
     input_state: EduRagState = {
         "session_id": session_id,
         "turn_id": turn_id,
@@ -309,6 +321,8 @@ def chay_sau_duyet_list(
         "all_list_done": False,
         "history_saved": False,
     }
+    if thread_id:
+        return graph.invoke(input_state, config={"configurable": {"thread_id": thread_id}})
     return graph.invoke(input_state)
 
 

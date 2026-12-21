@@ -24,7 +24,6 @@ import mimetypes
 import os
 import queue
 import re
-import sqlite3
 import sys
 import threading
 import time
@@ -61,6 +60,8 @@ for duong_dan in (
         sys.path.insert(0, duong_dan)
 
 import edu_rag_pipeline as rag_pipeline
+from auth_service import AuthService
+from session_store import SessionStore, make_user_thread_id, sanitize_thread_id, strip_user_thread_prefix
 
 from admin_log import (
     doc_phien_cho_duyet,
@@ -97,10 +98,14 @@ _VN_TZ = timezone(timedelta(hours=7))
 _CANCEL_LOCK = threading.Lock()
 _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
 
-# Kho lưu bền vững conversation_summary theo session_id bằng SQLite (WAL + TTL 7 ngày chống mất khi restart)
-_CHAT_LOCK = threading.Lock()
-CHAT_SESSIONS_DB_PATH = OUTPUT_DIR / "chat_sessions.sqlite3"
-CHAT_SESSION_TTL_SEC = int(os.getenv("CHAT_SESSION_TTL_SEC", str(7 * 86400)))
+# Khởi tạo SessionStore (ưu tiên Supabase Postgres + LangGraph PostgresSaver, tự xóa sau 30 ngày)
+_SESSION_STORE = SessionStore(sqlite_path=OUTPUT_DIR / "chat_sessions.sqlite3")
+# Dịch vụ xác thực tài khoản (Họ tên, username, email, mật khẩu scrypt + OTP 6 số SMTP) dùng chung kết nối DB
+_AUTH_SERVICE = AuthService(session_store=_SESSION_STORE)
+# Graph downstream compile ĐÚNG 1 LẦN dùng chung mọi phiên — mỗi phiên chỉ khác thread_id / context
+_SHARED_DOWNSTREAM_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=_SESSION_STORE.checkpointer)
+# Graph stateless riêng cho chế độ Khách (không ghi checkpoint xuống Supabase Postgres)
+_GUEST_STATELESS_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=None)
 
 # Giới hạn tần suất gọi API chat theo IP (sliding window 60s) chống spam đốt token
 _RATE_LOCK = threading.Lock()
@@ -261,6 +266,57 @@ def _doc_pending_effective() -> list[dict[str, Any]]:
     return []
 
 
+def _load_node7_module():
+    """Nạp module thật agent_node/7_nodeWebAgenticSearch/7_nodeWebAgenticSearch.py bằng importlib."""
+    node7_py = AGENT_NODE_DIR / "7_nodeWebAgenticSearch" / "7_nodeWebAgenticSearch.py"
+    spec = importlib.util.spec_from_file_location("node7_web_search_mod", node7_py)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _demo_mock_web_search_runner(tagged_query: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Kết quả Perplexity Search API giả lập chỉ dùng khi client chủ động truyền _use_mock=true."""
+    return {
+        "id": "mock-pplx-search",
+        "results": [
+            {
+                "title": "Nghị định quy định học phí và hỗ trợ sinh viên sư phạm",
+                "url": "https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1",
+                "snippet": "<b>Học sinh, sinh viên sư phạm</b> được hỗ trợ tiền đóng học phí và chi phí sinh hoạt theo quy định mới nhất.",
+                "date": "2026-04-23",
+            },
+            {
+                "title": "Trang giả mạo ngoài danh sách",
+                "url": "https://vbpl.vn.evil.com/spam",
+                "snippet": "Nội dung rác phải bị bộ lọc 2 lớp loại bỏ.",
+                "date": "2026-04-23",
+            },
+            {
+                "title": "Tổng hợp hướng dẫn trên Thư viện Pháp luật",
+                "url": "https://thuvienphapluat.vn/van-ban/Giao-duc/sample.aspx",
+                "snippet": "Tổng hợp bình luận tham khảo về chính sách hỗ trợ học phí.",
+                "date": "2026-03-10",
+            },
+        ],
+    }
+
+
+def _demo_mock_web_llm_runner(role: str, cfg: dict[str, Any], messages: Any, max_tokens: int) -> dict[str, Any]:
+    """LLM tổng hợp web giả lập chỉ dùng khi client chủ động truyền _use_mock=true."""
+    return {
+        "content": json.dumps(
+            {
+                "answer_status": "partial",
+                "answer_text": "Kết quả mô phỏng từ vbpl.vn cho thấy học sinh, sinh viên sư phạm được hỗ trợ học phí và chi phí sinh hoạt theo quy định mới nhất.",
+                "cited_urls": ["https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1"],
+                "missing_info_note": "Dữ liệu giả lập (_use_mock=true) dùng kiểm thử giao diện.",
+            },
+            ensure_ascii=False,
+        )
+    }
+
+
 # --- Giữ nguyên các hàm hỗ trợ Node 1 từ test_nodes/test_server.py ---
 def _load_node1_tester():
     """Nạp class QueryRewriteNodeTester từ file test của Node 1."""
@@ -288,75 +344,21 @@ def _demo_mock_llm_runner(role, cfg, messages, max_tokens):
     }
 
 
-def _mo_ket_noi_session_db() -> sqlite3.Connection:
-    """Mở kết nối SQLite lưu tóm tắt hội thoại theo phiên (tự tạo bảng & bật WAL bền vững)."""
-    CHAT_SESSIONS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(CHAT_SESSIONS_DB_PATH), timeout=5.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS chat_sessions (
-            session_id TEXT PRIMARY KEY,
-            conversation_summary TEXT NOT NULL DEFAULT '',
-            conversation_history TEXT NOT NULL DEFAULT '[]',
-            updated_ts REAL NOT NULL
-        )
-        """
-    )
-    return conn
+def _trich_bearer_token(headers: Any) -> str:
+    """Lấy JWT từ header Authorization: Bearer <token>."""
+    raw = str(headers.get("Authorization") or "").strip()
+    if raw.lower().startswith("bearer "):
+        # Cú pháp [7:] cắt bỏ tiền tố "Bearer "
+        return raw[7:].strip()
+    return ""
 
 
-def _lay_ngu_canh_phien(session_id: str) -> dict[str, Any]:
-    """Đọc conversation_summary và conversation_history của phiên từ SQLite (tự bỏ qua phiên hết hạn TTL)."""
-    sid = str(session_id or "").strip()
-    if not sid:
-        return {"conversation_summary": "", "conversation_history": []}
-    now_ts = time.time()
-    with _CHAT_LOCK:
-        with _mo_ket_noi_session_db() as conn:
-            row = conn.execute(
-                "SELECT conversation_summary, conversation_history, updated_ts FROM chat_sessions WHERE session_id = ?",
-                (sid,),
-            ).fetchone()
-    if not row:
-        return {"conversation_summary": "", "conversation_history": []}
-    summary_txt, hist_json, updated_ts = row
-    if (now_ts - float(updated_ts or 0.0)) > CHAT_SESSION_TTL_SEC:
-        return {"conversation_summary": "", "conversation_history": []}
-    try:
-        hist_obj = json.loads(hist_json or "[]")
-    except json.JSONDecodeError:
-        hist_obj = []
-    # Toán tử if/else rút gọn: bảo đảm trả list kể cả khi dữ liệu cũ bị lỗi định dạng
-    return {
-        "conversation_summary": str(summary_txt or ""),
-        "conversation_history": list(hist_obj) if isinstance(hist_obj, list) else [],
-    }
-
-
-def _luu_ngu_canh_phien(session_id: str, summary: str, history: list[dict[str, Any]]) -> None:
-    """Lưu bền vững bản tóm tắt tích lũy vào SQLite và tự dọn các phiên quá hạn TTL."""
-    sid = str(session_id or "").strip()
-    if not sid:
-        return
-    now_ts = time.time()
-    cutoff = now_ts - CHAT_SESSION_TTL_SEC
-    hist_json = json.dumps(list(history or []), ensure_ascii=False)
-    with _CHAT_LOCK:
-        with _mo_ket_noi_session_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO chat_sessions (session_id, conversation_summary, conversation_history, updated_ts)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    conversation_summary = excluded.conversation_summary,
-                    conversation_history = excluded.conversation_history,
-                    updated_ts = excluded.updated_ts
-                """,
-                (sid, str(summary or ""), hist_json, now_ts),
-            )
-            # Dọn các phiên đã quá hạn TTL tránh phình dung lượng file SQLite
-            conn.execute("DELETE FROM chat_sessions WHERE updated_ts < ?", (cutoff,))
+def _xac_dinh_nguoi_dung(headers: Any) -> dict[str, Any] | None:
+    """Xác thực Bearer token trong bảng user_auth_sessions nếu client có gửi token hợp lệ."""
+    token = _trich_bearer_token(headers)
+    if not token:
+        return None
+    return _AUTH_SERVICE.get_user_by_token(token)
 
 
 def _kiem_tra_rate_limit(client_ip: str) -> bool:
@@ -585,8 +587,8 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -608,9 +610,93 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
         self.end_headers()
+
+    def _doc_json_body(self) -> dict[str, Any] | None:
+        """Đọc và giải mã JSON body an toàn; tự trả HTTP 400 nếu sai định dạng hoặc vượt 25 MB."""
+        # Bắt lỗi Content-Length, UTF-8 hoặc JSON hỏng để không làm đứt socket TCP
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 25 * 1024 * 1024:
+                self._send_json(400, {"status": "FAIL", "error": "Kích thước dữ liệu gửi lên không hợp lệ."})
+                return None
+            # Toán tử if/else chỉ đọc luồng socket khi Content-Length > 0
+            raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+            # Toán tử 'or "{}"' coi body rỗng là JSON object rỗng
+            data = json.loads(raw or "{}")
+            if not isinstance(data, dict):
+                self._send_json(400, {"status": "FAIL", "error": "Dữ liệu JSON phải là đối tượng (object)."})
+                return None
+            return data
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"status": "FAIL", "error": "Nội dung JSON không hợp lệ."})
+            return None
+
+    def do_PUT(self) -> None:
+        """Cập nhật toàn bộ nội dung phiên chat (dùng khóa u_<user_id>_<session_id> thống nhất)."""
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if path.startswith("/api/"):
+            path = path[4:]  # Cắt bỏ tiền tố "/api"
+        body = self._doc_json_body()
+        if body is None:
+            return
+        try:
+            if path.startswith("/sessions/"):
+                user = _xac_dinh_nguoi_dung(self.headers)
+                if not user:
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để lưu phiên lên Supabase PostgreSQL."})
+                    return
+                raw_sid = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
+                if not raw_sid:
+                    raise ValueError("Thiếu session_id.")
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                saved = _SESSION_STORE.upsert_session(session_id=thread_id, user_id=uid, payload=body)
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "session": {
+                            "session_id": raw_sid,
+                            "thread_id": thread_id,
+                            "title": saved["title"],
+                            "retention_days": saved["retention_days"],
+                        },
+                    },
+                )
+                return
+            self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
+        except Exception as err:
+            self._send_json(400, {"status": "FAIL", "error": str(err)})
+
+    def do_DELETE(self) -> None:
+        """Xóa phiên chat và toàn bộ checkpoint LangGraph theo đúng khóa u_<user_id>_<session_id>."""
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if path.startswith("/api/"):
+            path = path[4:]  # Cắt bỏ tiền tố "/api"
+        try:
+            if path.startswith("/sessions/"):
+                user = _xac_dinh_nguoi_dung(self.headers)
+                if not user:
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để xóa phiên trên Supabase PostgreSQL."})
+                    return
+                raw_sid = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                deleted = _SESSION_STORE.delete_session(session_id=thread_id, user_id=uid)
+                self._send_json(200, {"status": "OK", "deleted": deleted, "session_id": raw_sid, "thread_id": thread_id})
+                return
+            self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
+        except Exception as err:
+            self._send_json(400, {"status": "FAIL", "error": str(err)})
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -624,6 +710,48 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/health":
                 self._send_json(200, {"status": "ok"})
+                return
+
+            if path == "/chat/storage-status":
+                info = _SESSION_STORE.status_info()
+                info["auth_backend"] = _AUTH_SERVICE.backend_name
+                info["smtp_configured"] = _AUTH_SERVICE.smtp_configured
+                info["supabase_auth_configured"] = _SESSION_STORE.backend_name == "supabase_postgres"
+                info["web_search_configured"] = bool((os.getenv("PERPLEXITY_API_KEY") or "").strip())
+                self._send_json(200, info)
+                return
+
+            if path == "/auth/me":
+                user = _xac_dinh_nguoi_dung(self.headers)
+                if not user:
+                    self._send_json(401, {"status": "FAIL", "error": "Chưa đăng nhập hoặc phiên đã hết hạn."})
+                    return
+                self._send_json(200, {"status": "OK", "user": user})
+                return
+
+            if path == "/sessions":
+                user = _xac_dinh_nguoi_dung(self.headers)
+                if not user:
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để đọc danh sách phiên trên Supabase."})
+                    return
+                uid = str(user["id"])
+                raw_items = _SESSION_STORE.list_sessions(user_id=uid)
+                items: list[dict[str, Any]] = []
+                # Tách tiền tố u_<user_id>_ để trả về mã phiên gọn thống nhất cho giao diện
+                for muc in raw_items:
+                    ban_sao = dict(muc)
+                    ban_sao["thread_id"] = ban_sao["id"]
+                    ban_sao["id"] = strip_user_thread_prefix(uid, str(ban_sao["id"]))
+                    items.append(ban_sao)
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "items": items,
+                        "retention_days": _SESSION_STORE.ttl_days,
+                        "storage_backend": _SESSION_STORE.backend_name,
+                    },
+                )
                 return
 
             # --- Nhóm endpoint Admin GET ---
@@ -842,8 +970,9 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api
         if path.startswith("/api/"):
             path = path[4:]
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        body = self._doc_json_body()
+        if body is None:
+            return
 
         try:
             # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
@@ -884,6 +1013,80 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "OK", "result": kq})
                 return
 
+            # --- 1b. Auth API (Họ tên, username, email, scrypt + OTP 6 số SMTP, 100% Python) ---
+            if path in ("/auth/register", "/auth/verify-otp", "/auth/resend-otp", "/auth/login"):
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu xác thực trong 1 phút, vui lòng thử lại sau."})
+                    return
+                try:
+                    if path == "/auth/register":
+                        kq = _AUTH_SERVICE.register(
+                            full_name=str(body.get("full_name") or ""),
+                            username=str(body.get("username") or ""),
+                            email=str(body.get("email") or ""),
+                            password=str(body.get("password") or ""),
+                        )
+                        self._send_json(200, kq)
+                        return
+
+                    if path == "/auth/verify-otp":
+                        kq = _AUTH_SERVICE.verify_otp(
+                            email=str(body.get("email") or ""),
+                            otp_code=str(body.get("otp_code") or ""),
+                        )
+                        self._send_json(200, kq)
+                        return
+
+                    if path == "/auth/resend-otp":
+                        kq = _AUTH_SERVICE.resend_otp(email=str(body.get("email") or ""))
+                        self._send_json(200, kq)
+                        return
+
+                    # Hỗ trợ đăng nhập bằng identifier, username hoặc email
+                    dinh_danh = str(body.get("identifier") or body.get("username") or body.get("email") or "")
+                    kq = _AUTH_SERVICE.login(identifier=dinh_danh, password=str(body.get("password") or ""))
+                    if kq.get("status") == "NEEDS_OTP":
+                        self._send_json(
+                            403,
+                            {"status": "NEEDS_OTP", "email": kq.get("email"), "error": kq.get("message")},
+                        )
+                        return
+                    self._send_json(200, kq)
+                    return
+                except RuntimeError as rt_err:
+                    self._send_json(503, {"status": "FAIL", "error": str(rt_err)})
+                    return
+
+            if path == "/auth/logout":
+                _AUTH_SERVICE.logout(_trich_bearer_token(self.headers))
+                self._send_json(200, {"status": "OK"})
+                return
+
+            if path == "/sessions":
+                user = _xac_dinh_nguoi_dung(self.headers)
+                if not user:
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để tạo/lưu phiên trên Supabase."})
+                    return
+                raw_sid = str(body.get("id") or body.get("session_id") or "").strip()
+                if not raw_sid:
+                    raise ValueError("Thiếu session_id.")
+                uid = str(user["id"])
+                thread_id = make_user_thread_id(uid, raw_sid)
+                saved = _SESSION_STORE.upsert_session(session_id=thread_id, user_id=uid, payload=body)
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "session": {
+                            "session_id": raw_sid,
+                            "thread_id": thread_id,
+                            "title": saved["title"],
+                            "retention_days": saved["retention_days"],
+                        },
+                    },
+                )
+                return
+
             # --- 2. Chat Pipeline API (nối toàn luồng 1 -> 2 -> 3 -> 6 -> 10c -> 10a) ---
             if path == "/chat/cancel" or path == "/test/1_nodeQueryRewrite/cancel":
                 request_id = str(body.get("request_id") or "").strip()
@@ -904,6 +1107,13 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
                     return
                 self._handle_chat_execute(body)
+                return
+
+            if path == "/chat/web-search":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu tìm kiếm web trong 1 phút, vui lòng thử lại sau."})
+                    return
+                self._handle_chat_web_search(body)
                 return
 
             # --- 3. Giữ nguyên các endpoint Node 1 tương thích ngược ---
@@ -938,16 +1148,30 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
+        except PermissionError as perm_err:
+            self._send_json(403, {"status": "FAIL", "error": str(perm_err)})
         except Exception as err:
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
     def _handle_chat_rewrite(self, body: dict[str, Any]) -> None:
-        """Gọi Node 1 kèm conversation_summary của phiên hiện tại (hỗ trợ nút Tạm dừng)."""
+        """Gọi Node 1 kèm conversation_summary của đúng phiên (Khách dùng localStorage, User đọc DB)."""
         session_id = str(body.get("session_id") or "").strip()
         request_id = str(body.get("request_id") or "").strip()
         user_query = str(body.get("user_query") or "")
         use_mock = bool(body.get("_use_mock", False))
-        ctx = _lay_ngu_canh_phien(session_id)
+        auth_user = _xac_dinh_nguoi_dung(self.headers)
+        # Khi đã bật Supabase Postgres mà không có JWT thì mặc định coi là Khách (không đụng DB)
+        is_guest = bool(body.get("is_guest", _SESSION_STORE.backend_name == "supabase_postgres" and auth_user is None))
+        if auth_user is not None:
+            uid = str(auth_user["id"])
+            ctx = _SESSION_STORE.get_context(make_user_thread_id(uid, session_id), user_id=uid)
+        elif is_guest:
+            ctx = {
+                "conversation_summary": str(body.get("guest_conversation_summary") or ""),
+                "conversation_history": list(body.get("guest_conversation_history") or []),
+            }
+        else:
+            ctx = _SESSION_STORE.get_context(session_id, user_id="__local__")
 
         mod1 = rag_pipeline.load_pipeline_modules()["node1"]
         # Toán tử if/else rút gọn: chỉ dùng mock khi client chủ động bật _use_mock=true
@@ -982,6 +1206,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": status,
                 "is_mock": use_mock,
+                "is_guest": is_guest and auth_user is None,
                 "elapsed_ms": elapsed_ms,
                 "session_id": session_id,
                 "output": output,
@@ -989,13 +1214,15 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_chat_execute(self, body: dict[str, Any]) -> None:
-        """Sau khi người dùng xác nhận List ở UI1 -> chạy 2 -> 3 -> 6 -> 10c -> 10a (có thể hủy)."""
+        """Chạy 2 -> 3 -> 6 -> 10c -> 10a trên shared_graph (chỉ khác thread_id/context từng phiên)."""
         session_id = str(body.get("session_id") or "").strip()
         turn_id = str(body.get("turn_id") or f"turn-{int(time.time())}").strip()
         request_id = str(body.get("request_id") or "").strip()
         user_query = str(body.get("user_query") or "").strip()
         ai_items = list(body.get("ai_items") or [])
         use_mock = bool(body.get("_use_mock", False))
+        auth_user = _xac_dinh_nguoi_dung(self.headers)
+        is_guest = bool(body.get("is_guest", _SESSION_STORE.backend_name == "supabase_postgres" and auth_user is None))
 
         # Bước 1: Kiểm tra lại danh sách người dùng xác nhận theo limits của Node 1 (chống prompt dài > 150 ký tự)
         mod1 = rag_pipeline.load_pipeline_modules()["node1"]
@@ -1011,8 +1238,29 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
             return
 
-        # Bước 2: Đọc conversation_summary cũ của phiên (tạo từ Node 10a ở các lượt trước)
-        ctx = _lay_ngu_canh_phien(session_id)
+        # Bước 2: Cô lập context & thread_id theo người dùng/phiên (Khách không ghi xuống server DB)
+        if auth_user is not None:
+            owner_id = str(auth_user["id"])
+            thread_id = make_user_thread_id(owner_id, session_id)
+            ctx = _SESSION_STORE.get_context(thread_id, user_id=owner_id)
+            persist_server = True
+            graph_to_use = None if use_mock else _SHARED_DOWNSTREAM_GRAPH  # Tái dùng graph chung + PostgresSaver
+        elif is_guest:
+            owner_id = ""
+            thread_id = ""
+            ctx = {
+                "conversation_summary": str(body.get("guest_conversation_summary") or ""),
+                "conversation_history": list(body.get("guest_conversation_history") or []),
+            }
+            persist_server = False
+            graph_to_use = None if use_mock else _GUEST_STATELESS_GRAPH  # Không ghi checkpoint của Khách lên DB
+        else:
+            owner_id = "__local__"
+            thread_id = sanitize_thread_id(session_id)
+            ctx = _SESSION_STORE.get_context(thread_id, user_id=owner_id)
+            persist_server = True
+            graph_to_use = None if use_mock else _SHARED_DOWNSTREAM_GRAPH
+
         # Toán tử if/else rút gọn: dùng mock runner nếu _use_mock=true, ngược lại chạy Qdrant & OpenRouter thật
         runners = _demo_mock_pipeline_runners() if use_mock else {}
 
@@ -1028,6 +1276,8 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                     turn_id=turn_id,
                     conversation_summary=ctx["conversation_summary"],
                     conversation_history=ctx["conversation_history"],
+                    shared_graph=graph_to_use,
+                    thread_id=thread_id if not use_mock else "",  # Chỉ gắn thread_id khi dùng shared_graph thật
                     **runners,  # Unpacking runners mock khi bật _use_mock=true
                 ),
                 cancel_event,
@@ -1042,10 +1292,11 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
             return
 
-        # Bước 3: Chỉ cập nhật trí nhớ phiên khi 10c hoàn tất và 10a lưu thành công
-        if out.get("history_saved"):
-            _luu_ngu_canh_phien(
-                session_id=session_id,
+        # Bước 3: CHỈ lưu Supabase/SQLite khi KHÔNG phải chế độ Khách và 10a lưu thành công
+        if persist_server and out.get("history_saved"):
+            _SESSION_STORE.save_context(
+                session_id=thread_id,
+                user_id=owner_id,
                 summary=str(out.get("conversation_summary") or ""),
                 history=list(out.get("conversation_history") or []),
             )
@@ -1055,7 +1306,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": "OK",
                 "is_mock": use_mock,
+                "is_guest": is_guest and auth_user is None,
+                "storage_backend": "local_storage_guest" if (is_guest and auth_user is None) else _SESSION_STORE.backend_name,
                 "session_id": session_id,
+                "thread_id": thread_id,
                 "turn_id": turn_id,
                 "elapsed_ms": elapsed_ms,
                 "review_result": review_result,
@@ -1065,14 +1319,43 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "completed_tasks": list(out.get("completed_tasks") or []),
                 "all_list_done": bool(out.get("all_list_done", False)),
                 "conversation_summary": str(out.get("conversation_summary") or ""),
+                "conversation_history": list(out.get("conversation_history") or []),
                 "history_saved": bool(out.get("history_saved", False)),
                 "conversation_summary_meta": out.get("conversation_summary_meta") or {},
                 "node2_meta": out.get("node2_meta") or {},
                 "node3_meta": out.get("node3_meta") or {},
                 "node6_meta": out.get("node6_meta") or {},
-                "web_search_status": "not_implemented",
+                "web_search_status": "ready" if bool((os.getenv("PERPLEXITY_API_KEY") or "").strip()) else "missing_api_key",
             },
         )
+
+    def _handle_chat_web_search(self, body: dict[str, Any]) -> None:
+        """Gọi Node 7 (Perplexity Search API 5 domain + [MỚI NHẤT] + LLM riêng) cho câu hỏi ĐÃ pass phân loại."""
+        query = str(body.get("query") or "").strip()
+        task_id = str(body.get("task_id") or "").strip()
+        session_id = str(body.get("session_id") or "").strip()
+        use_mock = bool(body.get("_use_mock", False))
+        if not query:
+            self._send_json(400, {"status": "FAIL", "error": "Thiếu câu hỏi đã phân loại để tra cứu web."})
+            return
+
+        mod7 = _load_node7_module()
+        # Chỉ dùng runner giả lập khi test chủ động truyền _use_mock=true
+        s_fn = _demo_mock_web_search_runner if use_mock else None
+        l_fn = _demo_mock_web_llm_runner if use_mock else None
+        try:
+            kq = mod7.run_web_search(query=query, search_fn=s_fn, llm_runner=l_fn)
+        except ValueError as val_err:
+            self._send_json(400, {"status": "FAIL", "error": str(val_err)})
+            return
+        except RuntimeError as rt_err:
+            self._send_json(503, {"status": "FAIL", "error": str(rt_err)})
+            return
+
+        kq["task_id"] = task_id
+        kq["session_id"] = session_id
+        kq["is_mock"] = use_mock
+        self._send_json(200, kq)
 
     def _handle_admin_analyze(self, body: dict[str, Any]) -> None:
         """Nhận văn bản .md mới -> tách chunk + chạy DeepSeek tool-calling trên Qdrant thật -> DỪNG chờ duyệt."""

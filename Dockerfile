@@ -9,7 +9,7 @@ WORKDIR /app
 
 # Cài các thư viện runtime nhẹ cho server & Qdrant (không kéo onnxruntime/pymupdf 2.x gây tràn RAM Docker)
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir langgraph pyyaml langchain-openrouter langchain-deepseek requests qdrant-client
+RUN pip install --no-cache-dir langgraph langgraph-checkpoint-postgres "psycopg[binary,pool]" pyyaml langchain-openrouter langchain-deepseek requests qdrant-client
 
 # Copy mã nguồn backend, agent cập nhật chunk, pipeline chunking, test và giao diện đã build
 # (Dữ liệu lớn raw_data_chunk/, output/, public/laws/ được mount qua volume trong docker-compose.yml)

@@ -19,15 +19,26 @@ export async function runChatRewrite({
   requestId,
   signal,
   useMock = false,
+  accessToken = "",
+  isGuest = true,
+  guestConversationSummary = "",
+  guestConversationHistory = [],
 }) {
+  const headers = { "Content-Type": "application/json" };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
   const response = await fetch(`${API_BASE}/chat/rewrite`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       session_id: sessionId,
       user_query: userQuery,
       request_id: requestId,
       _use_mock: useMock,
+      is_guest: isGuest,
+      guest_conversation_summary: isGuest ? guestConversationSummary : "",
+      guest_conversation_history: isGuest ? guestConversationHistory : [],
     }),
     signal,
   });
@@ -52,10 +63,18 @@ export async function runChatExecute({
   requestId,
   signal,
   useMock = false,
+  accessToken = "",
+  isGuest = true,
+  guestConversationSummary = "",
+  guestConversationHistory = [],
 }) {
+  const headers = { "Content-Type": "application/json" };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
   const response = await fetch(`${API_BASE}/chat/execute`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({
       session_id: sessionId,
       turn_id: turnId,
@@ -66,6 +85,9 @@ export async function runChatExecute({
       user_note: userNote,
       request_id: requestId,
       _use_mock: useMock,
+      is_guest: isGuest,
+      guest_conversation_summary: isGuest ? guestConversationSummary : "",
+      guest_conversation_history: isGuest ? guestConversationHistory : [],
     }),
     signal,
   });
@@ -80,6 +102,24 @@ export async function runChatExecute({
 /**
  * Báo backend ngắt request đang chạy (không lưu conversation_summary).
  */
+export async function runChatWebSearch({ query, taskId = "", sessionId = "", useMock = false }) {
+  const response = await fetch(`${API_BASE}/chat/web-search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query,
+      task_id: taskId,
+      session_id: sessionId,
+      _use_mock: useMock,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.status !== "OK") {
+    throw new Error(data.error || `Không thể tra cứu web (HTTP ${response.status}).`);
+  }
+  return data;
+}
+
 export async function cancelChatRequest(requestId) {
   if (!requestId) return;
   try {

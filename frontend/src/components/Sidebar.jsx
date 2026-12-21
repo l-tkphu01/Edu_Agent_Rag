@@ -6,7 +6,9 @@ export function Sidebar({
   sessions,
   activeSession,
   docMap = LAW_DOCS,
+  storageLabel = "Lưu trên máy (Khách · tự xóa 30 ngày)",
   onSelectSession,
+  onDeleteSession,
   onNewChat,
   onOpenCite,
   onOpenAdmin,
@@ -81,15 +83,31 @@ export function Sidebar({
               <h2 className="side-lbl">Hôm nay</h2>
               <div className="history-group">
                 {todayList.map((s) => (
-                  <button
-                    type="button"
+                  <div
                     key={s.id}
                     className={`hist-item ${s.id === activeSession?.id ? "active" : ""}`}
-                    onClick={() => onSelectSession(s.id)}
+                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
                   >
-                    <span className="hist-title">{s.title}</span>
-                    <span className="hist-date">{s.date}</span>
-                  </button>
+                    <button
+                      type="button"
+                      style={{ flex: 1, minWidth: 0, textAlign: "left", background: "transparent", border: "none", padding: 0, color: "inherit", cursor: "pointer" }}
+                      onClick={() => onSelectSession(s.id)}
+                    >
+                      <span className="hist-title" style={{ display: "block" }}>{s.title}</span>
+                      <span className="hist-date">{s.date}</span>
+                    </button>
+                    {onDeleteSession && (
+                      <button
+                        type="button"
+                        aria-label="Xóa phiên"
+                        title="Xóa phiên chat này"
+                        onClick={() => onDeleteSession(s.id)}
+                        style={{ background: "transparent", border: "none", color: "var(--ink-muted)", cursor: "pointer", padding: "2px 5px", fontSize: 14, lineHeight: 1 }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             </>
@@ -119,6 +137,20 @@ export function Sidebar({
       </div>
 
       <div className="side-footer">
+        <div
+          style={{
+            fontSize: 10.8,
+            color: loggedIn ? "#047857" : "var(--ink-muted)",
+            background: loggedIn ? "#ecfdf5" : "var(--bg-app)",
+            border: `1px solid ${loggedIn ? "#a7f3d0" : "var(--line)"}`,
+            borderRadius: 8,
+            padding: "5px 8px",
+            marginBottom: 8,
+            textAlign: "center",
+          }}
+        >
+          {storageLabel}
+        </div>
         {onOpenAdmin && (
           <button
             type="button"
