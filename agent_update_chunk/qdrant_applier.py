@@ -25,6 +25,7 @@ _INGESTION_DIR = _PROJECT_ROOT / "ingestion_chunk"
 if str(_INGESTION_DIR) not in sys.path:
     sys.path.insert(0, str(_INGESTION_DIR))
 
+from form_extractor import luu_cac_file_bieu_mau_doc_lap
 from legal_chunker import PARENT_REQUIRED_KEYS, SEMANTIC_REQUIRED_KEYS
 
 
@@ -226,8 +227,9 @@ def apply_human_batch_decision(
     audit_log_path: Path | None = None,
     pending_file: Path | None = None,
     lifecycle_file: Path | None = None,
+    new_form_chunks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Thực thi cập nhật hàng loạt đúng theo lựa chọn và cài đặt chi tiết của Human."""
+    """Thực thi cập nhật hàng loạt đúng theo lựa chọn và cài đặt chi tiết của Human (tách riêng Luật & Biểu mẫu)."""
     batch_id = str(review_batch.get("batch_id") or "upd-unknown")
     quyet_dinh = str(human_decision.get("decision") or "cancel").strip().lower()
     admin_note = str(human_decision.get("admin_note") or "").strip()
@@ -242,6 +244,7 @@ def apply_human_batch_decision(
             "is_mock_store": bool(getattr(store, "is_mock", False)),
             "inserted_parents": 0,
             "inserted_semantics": 0,
+            "inserted_forms": 0,
             "replaced_full_articles": 0,
             "partial_attached_refs": 0,
             "expired_immediate_parents": 0,
@@ -252,10 +255,15 @@ def apply_human_batch_decision(
             "admin_note": admin_note,
         }
 
-    # Lập bản đồ tra cứu nhanh Parent/Semantic mới
+    # Lập bản đồ tra cứu nhanh Parent/Semantic/Form mới
     ban_do_parent_moi: dict[str, dict[str, Any]] = {}
     for p in new_parent_chunks:
         ban_do_parent_moi[p["chunk_id"]] = p
+
+    ban_do_form_moi: dict[str, dict[str, Any]] = {}
+    for f in list(new_form_chunks or []):
+        if isinstance(f, dict) and f.get("chunk_id"):
+            ban_do_form_moi[f["chunk_id"]] = f
 
     nhom_sem_theo_parent: dict[str, list[dict[str, Any]]] = {}
     for s in new_semantic_chunks:
@@ -264,6 +272,7 @@ def apply_human_batch_decision(
 
     groups = review_batch.get("groups") or {}
     new_items_goc = groups.get("NEW") or []
+    form_items_goc = groups.get("FORM_TEMPLATE") or []
     upd_items_goc = groups.get("UPDATE_REPLACE") or []
     exp_items_goc = groups.get("EXPIRE") or []
     ocr_items_goc = groups.get("OCR_REVIEW") or []
@@ -277,12 +286,20 @@ def apply_human_batch_decision(
         if item.get("review_id") in tap_ocr_duyet_rev:
             tap_ocr_chan_id.discard(str(item.get("new_chunk_id") or ""))
 
-    # --- Bước chuẩn bị 1: Phân giải quyết định Human cho nhóm NEW ---
+    # --- Bước chuẩn bị 1: Phân giải quyết định Human cho nhóm NEW và FORM_TEMPLATE ---
     # Nếu Human không truyền approved_new_ids -> mặc định lấy tất cả mục selected=True
     if "approved_new_ids" in human_decision:
         tap_new_duyet = set(human_decision.get("approved_new_ids") or [])
     else:
         tap_new_duyet = {item["review_id"] for item in new_items_goc if item.get("selected", True)}
+
+    # Hỗ trợ cả approved_form_ids riêng lẫn chọn chung trong approved_new_ids (tương thích nguyên bản AdminApp.jsx)
+    if "approved_form_ids" in human_decision:
+        tap_form_duyet = set(human_decision.get("approved_form_ids") or [])
+    elif "approved_new_ids" in human_decision:
+        tap_form_duyet = set(human_decision.get("approved_new_ids") or [])
+    else:
+        tap_form_duyet = {item["review_id"] for item in form_items_goc if item.get("selected", True)}
 
     # --- Bước chuẩn bị 2: Phân giải quyết định Human cho nhóm UPDATE_REPLACE ---
     ban_do_upd_human: dict[str, dict[str, Any]] = {}
@@ -299,6 +316,8 @@ def apply_human_batch_decision(
     snapshot_before_semantics: dict[str, dict[str, Any]] = {}
     cac_parent_can_upsert: list[dict[str, Any]] = []
     tap_parent_upsert_id: set[str] = set()
+    cac_form_can_upsert: list[dict[str, Any]] = []
+    tap_form_upsert_id: set[str] = set()
 
     # Thống kê báo cáo kết quả
     dem_skipped_human = 0
@@ -309,7 +328,7 @@ def apply_human_batch_decision(
     dem_exp_scheduled = 0
     dem_kept_active = 0
 
-    # --- Lô 1A: Gom các chunk được duyệt trong nhóm NEW và các mục OCR đã được admin duyệt thủ công ---
+    # --- Lô 1A: Gom các chunk được duyệt trong nhóm NEW, FORM_TEMPLATE và các mục OCR đã được admin duyệt ---
     for item in new_items_goc:
         rev_id = item["review_id"]
         if rev_id not in tap_new_duyet:
@@ -319,6 +338,17 @@ def apply_human_batch_decision(
         if cid in ban_do_parent_moi and cid not in tap_parent_upsert_id and cid not in tap_ocr_chan_id:
             cac_parent_can_upsert.append(ban_do_parent_moi[cid])
             tap_parent_upsert_id.add(cid)
+
+    # Biểu mẫu được duyệt chỉ đi vào lô biểu mẫu riêng (TUYỆT ĐỐI KHÔNG trộn vào cac_parent_can_upsert)
+    for item in form_items_goc:
+        rev_id = item["review_id"]
+        if rev_id not in tap_form_duyet:
+            dem_skipped_human += 1
+            continue
+        fcid = str(item.get("new_chunk_id") or "")
+        if fcid in ban_do_form_moi and fcid not in tap_form_upsert_id:
+            cac_form_can_upsert.append(ban_do_form_moi[fcid])
+            tap_form_upsert_id.add(fcid)
 
     for item in ocr_items_goc:
         cid = str(item.get("new_chunk_id") or "")
@@ -499,12 +529,15 @@ def apply_human_batch_decision(
     ]
 
     # --- Bước 1: Ghi Snapshot Rollback TRƯỚC KHI thực hiện bất kỳ lệnh ghi nào ---
+    # List comprehension ghi nhận các form_chunk_id mới thêm trong batch này để rollback xóa sạch
+    inserted_form_ids = [str(f["chunk_id"]) for f in cac_form_can_upsert]
     ban_ghi_audit = {
         "batch_id": batch_id,
         "applied_at": thoi_diem,
         "new_so_hieu": so_hieu_moi,
         "admin_note": admin_note,
         "inserted_chunk_ids": inserted_new_ids,
+        "inserted_form_ids": inserted_form_ids,
         "before_parents": snapshot_before_parents,
         "before_semantics": snapshot_before_semantics,
         # Lưu đường dẫn tệp phụ để rollback_batch tự hoàn tác đồng bộ mà không cần truyền lại tham số
@@ -515,9 +548,15 @@ def apply_human_batch_decision(
     _ghi_audit_snapshot(ban_ghi_audit, store=store, audit_log_path=audit_log_path)
 
     # Bọc toàn bộ các bước ghi trong try/except để TỰ ĐỘNG ROLLBACK sạch nếu upsert/patch đứt giữa chừng
+    kq_upsert_form = {"upserted_forms": 0}
     try:
-        # --- Bước 2 (Lô 1): Upsert toàn bộ Parent + Semantic mới đã được Human duyệt ---
+        # --- Bước 2 (Lô 1): Upsert toàn bộ Parent + Semantic mới vào kho luật & Biểu mẫu vào kho biểu mẫu riêng ---
         kq_upsert = store.upsert_chunks(cac_parent_can_upsert, cac_semantic_can_upsert)
+        if cac_form_can_upsert and hasattr(store, "upsert_form_chunks"):
+            kq_upsert_form = store.upsert_form_chunks(cac_form_can_upsert)
+            # Khi chạy kho thật (không phải Mock), đồng thời xuất tệp mẫu đơn độc lập ra thư mục extracted_forms/
+            if not getattr(store, "is_mock", False):
+                luu_cac_file_bieu_mau_doc_lap(cac_form_can_upsert, _PROJECT_ROOT, xoa_file_cu=False)
 
         # --- Bước 3 (Lô 2): Cập nhật payload cho các chunk cũ thuộc nhóm UPDATE_REPLACE ($0 re-embed) ---
         for muc in ke_hoach_patch_cu:
@@ -601,6 +640,7 @@ def apply_human_batch_decision(
         "is_mock_store": bool(getattr(store, "is_mock", False)),
         "inserted_parents": kq_upsert["upserted_parents"],
         "inserted_semantics": kq_upsert["upserted_semantics"],
+        "inserted_forms": kq_upsert_form["upserted_forms"],
         "replaced_full_articles": dem_replaced,
         "partial_attached_refs": dem_partial,
         "expired_immediate_parents": dem_exp_now_parents,
@@ -646,9 +686,17 @@ def rollback_batch(
     if ban_ghi is None:
         raise KeyError(f"Không tìm thấy snapshot rollback cho batch_id: '{batch_id}'.")
 
-    # Bước 1: Xóa sạch các chunk mới hoàn toàn đã thêm trong lô này
+    # Bước 1: Xóa sạch các chunk luật & biểu mẫu mới hoàn toàn đã thêm trong lô này
     inserted_ids = list(ban_ghi.get("inserted_chunk_ids") or [])
     so_da_xoa = store.delete_chunks(inserted_ids)
+    inserted_form_ids = list(ban_ghi.get("inserted_form_ids") or [])
+    so_form_da_xoa = 0
+    if inserted_form_ids and hasattr(store, "delete_form_chunks"):
+        so_form_da_xoa = store.delete_form_chunks(inserted_form_ids)
+        if not is_mock:
+            # Xóa tệp biểu mẫu độc lập vừa sinh trong batch rollback
+            for fcid in inserted_form_ids:
+                (_PROJECT_ROOT / "ingestion_chunk" / "output" / "extracted_forms" / f"{fcid}.md").unlink(missing_ok=True)
 
     # Bước 2: Khôi phục nguyên trạng 13 field Parent và 5 field Semantic trước thời điểm chạy batch
     before_parents = ban_ghi.get("before_parents") or {}
@@ -728,6 +776,7 @@ def rollback_batch(
         "batch_id": batch_id,
         "status": "rolled_back",
         "deleted_new_chunks": so_da_xoa,
+        "deleted_new_forms": so_form_da_xoa,
         "restored_parents": len(before_parents),
         "restored_semantics": len(before_semantics),
     }

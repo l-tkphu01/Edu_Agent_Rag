@@ -29,6 +29,7 @@ for _duong_dan in (str(_PROJECT_ROOT), str(_INGESTION_DIR)):
 
 from agent_node.backend_utils import normalize_vn_text
 from bm25_vietnamese import ma_hoa_bm25_sparse, tao_chuoi_dau_vao_vector
+from form_extractor import FORM_REQUIRED_KEYS, tao_chuoi_dau_vao_vector_form
 from legal_chunker import (
     PARENT_REQUIRED_KEYS,
     SEMANTIC_REQUIRED_KEYS,
@@ -156,12 +157,14 @@ class MockInMemoryChunkStore:
         self,
         parent_chunks: list[dict[str, Any]] | None = None,
         semantic_chunks: list[dict[str, Any]] | None = None,
+        form_chunks: list[dict[str, Any]] | None = None,
     ):
         # Đánh dấu rõ đây là kho mock trong RAM để các bước apply không ghi xuống file thật
         self.is_mock = True
         # Lưu bản sao sâu (deepcopy) để mọi sửa đổi khi test không làm bẩn dữ liệu gốc truyền vào
         self.parents: dict[str, dict[str, Any]] = {}
         self.semantics: dict[str, dict[str, Any]] = {}
+        self.forms: dict[str, dict[str, Any]] = {}
 
         # Nhật ký toàn bộ lệnh tool đã gọi lên kho này (phục vụ kiểm tra test tool-calling DeepSeek)
         self.call_history: list[dict[str, Any]] = []
@@ -179,6 +182,11 @@ class MockInMemoryChunkStore:
         if semantic_chunks is not None:
             for item in semantic_chunks:
                 self.semantics[item["chunk_id"]] = copy.deepcopy(item)
+
+        # Nạp danh sách Form Template Chunk tách biệt ban đầu (nếu có)
+        if form_chunks is not None:
+            for item in form_chunks:
+                self.forms[item["chunk_id"]] = copy.deepcopy(item)
 
     @classmethod
     def from_jsonl_files(
@@ -467,9 +475,33 @@ class MockInMemoryChunkStore:
                 so_da_xoa += 1
         return so_da_xoa
 
+    def find_form_by_sha256(self, content_sha256: str) -> dict[str, Any] | None:
+        """Kiểm tra trong kho biểu mẫu RAM xem đã có mẫu đơn trùng SHA-256 này chưa."""
+        for form in self.forms.values():
+            if form.get("content_sha256") == content_sha256:
+                return copy.deepcopy(form)
+        return None
+
+    def upsert_form_chunks(self, form_chunks: list[dict[str, Any]]) -> dict[str, int]:
+        """Ghi mới / cập nhật lô Biểu mẫu (16 field) vào kho biểu mẫu RAM tách biệt hoàn toàn kho luật."""
+        for form in form_chunks:
+            if set(form.keys()) != FORM_REQUIRED_KEYS:
+                raise ValueError(f"Biểu mẫu {form.get('chunk_id')} sai schema 16 field.")
+            self.forms[form["chunk_id"]] = copy.deepcopy(form)
+        return {"upserted_forms": len(form_chunks)}
+
+    def delete_form_chunks(self, form_ids: list[str]) -> int:
+        """Xóa các biểu mẫu theo danh sách chunk_id (phục vụ rollback nguyên lô)."""
+        so_da_xoa = 0
+        for cid in form_ids:
+            if cid in self.forms:
+                del self.forms[cid]
+                so_da_xoa += 1
+        return so_da_xoa
+
 
 class QdrantChunkStore:
-    """Kho Chunk kết nối trực tiếp Qdrant Docker thật (edu_law_bge_m3) dùng khi vận hành chính thức."""
+    """Kho Chunk kết nối trực tiếp Qdrant Docker thật (edu_law_bge_m3 + edu_form_templates_bge_m3)."""
 
     def __init__(
         self,
@@ -479,13 +511,15 @@ class QdrantChunkStore:
         sparse_vector_name: str = "bm25",
         embedding_config: dict[str, Any] | None = None,
         upsert_batch_size: int = 64,
+        form_collection_name: str = "edu_form_templates_bge_m3",
     ):
-        """Khởi tạo kết nối QdrantChunkStore với cấu hình collection, vector và kích thước lô upsert."""
+        """Khởi tạo kết nối QdrantChunkStore với cấu hình collection luật, biểu mẫu và kích thước lô upsert."""
         from qdrant_client import QdrantClient
 
         self.is_mock = False
         self.qdrant_url = qdrant_url
         self.collection_name = collection_name
+        self.form_collection_name = form_collection_name
         self.dense_vector_name = dense_vector_name
         self.sparse_vector_name = sparse_vector_name
         self.embedding_config = embedding_config or {}  # Toán tử 'or {}' dùng dict rỗng khi chưa truyền cấu hình nhúng
@@ -860,6 +894,98 @@ class QdrantChunkStore:
         cac_uuid = [tao_uuid5_tu_chunk_id(cid) for cid in chunk_ids]
         self.client.delete(
             collection_name=self.collection_name,
+            points_selector=PointIdsList(points=cac_uuid),
+            wait=True,
+        )
+        return len(cac_uuid)
+
+    def _dam_bao_collection_bieu_mau(self) -> None:
+        """Tự khởi tạo collection `edu_form_templates_bge_m3` nếu chưa tồn tại trên Qdrant Docker."""
+        if self.client.collection_exists(self.form_collection_name):
+            return
+        from ingest_qdrant import khoi_tao_collection_bieu_mau
+
+        cau_hinh_tam = {
+            "qdrant": {
+                "form_collection_name": self.form_collection_name,
+                "dense_vector_name": self.dense_vector_name,
+                "sparse_vector_name": self.sparse_vector_name,
+            },
+            "embedding": {
+                "dimensions": int(self.embedding_config.get("dimensions", 1024)),
+            },
+        }
+        khoi_tao_collection_bieu_mau(self.client, cau_hinh_tam, recreate=False)
+
+    def find_form_by_sha256(self, content_sha256: str) -> dict[str, Any] | None:
+        """Kiểm tra trên collection biểu mẫu xem đã có mẫu đơn trùng SHA-256 này chưa."""
+        if not self.client.collection_exists(self.form_collection_name):
+            return None
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        bo_loc = Filter(must=[FieldCondition(key="content_sha256", match=MatchValue(value=content_sha256))])
+        cac_diem, _ = self.client.scroll(
+            collection_name=self.form_collection_name,
+            scroll_filter=bo_loc,
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        if cac_diem and cac_diem[0].payload:
+            return dict(cac_diem[0].payload)
+        return None
+
+    def upsert_form_chunks(self, form_chunks: list[dict[str, Any]]) -> dict[str, int]:
+        """Nhúng OpenRouter baai/bge-m3 + BM25 rồi upsert biểu mẫu vào collection riêng `edu_form_templates_bge_m3`."""
+        if not form_chunks:
+            return {"upserted_forms": 0}
+        from ingest_qdrant import goi_openrouter_embedding_batch
+        from qdrant_client.models import PointStruct, SparseVector
+
+        for form in form_chunks:
+            if set(form.keys()) != FORM_REQUIRED_KEYS:
+                raise ValueError(f"Biểu mẫu {form.get('chunk_id')} sai schema 16 field.")
+
+        self._dam_bao_collection_bieu_mau()
+        api_key = os.getenv(str(self.embedding_config.get("api_key_env", "OPENROUTER_API_KEY")), "").strip()
+        if not api_key:
+            raise RuntimeError("Thiếu OPENROUTER_API_KEY để nhúng biểu mẫu mới lên Qdrant thật.")
+
+        chuoi_nhung = [tao_chuoi_dau_vao_vector_form(f) for f in form_chunks]  # Tạo chuỗi sạch bỏ dấu chấm dài
+        batch_size = max(1, int(self.embedding_config.get("batch_size") or getattr(self, "upsert_batch_size", 64) or 64))
+        for chi_so in range(0, len(form_chunks), batch_size):
+            lo_form = form_chunks[chi_so : chi_so + batch_size]
+            lo_text = chuoi_nhung[chi_so : chi_so + batch_size]
+            vectors_dense = goi_openrouter_embedding_batch(lo_text, self.embedding_config, api_key)
+            cac_diem: list[PointStruct] = []
+            for form, vec_dense, van_ban_vec in zip(lo_form, vectors_dense, lo_text):
+                s_sparse = ma_hoa_bm25_sparse(van_ban_vec, is_query=False)
+                cac_diem.append(
+                    PointStruct(
+                        id=tao_uuid5_tu_chunk_id(form["chunk_id"]),
+                        vector={
+                            self.dense_vector_name: vec_dense,
+                            self.sparse_vector_name: SparseVector(
+                                indices=s_sparse["indices"],
+                                values=s_sparse["values"],
+                            ),
+                        },
+                        payload=form,
+                    )
+                )
+            self.client.upsert(collection_name=self.form_collection_name, points=cac_diem, wait=True)
+
+        return {"upserted_forms": len(form_chunks)}
+
+    def delete_form_chunks(self, form_ids: list[str]) -> int:
+        """Xóa các biểu mẫu theo danh sách chunk_id trong collection biểu mẫu (khi rollback nguyên lô)."""
+        if not form_ids or not self.client.collection_exists(self.form_collection_name):
+            return 0
+        from qdrant_client.models import PointIdsList
+
+        cac_uuid = [tao_uuid5_tu_chunk_id(cid) for cid in form_ids]  # Chuyển từng form chunk_id sang UUIDv5
+        self.client.delete(
+            collection_name=self.form_collection_name,
             points_selector=PointIdsList(points=cac_uuid),
             wait=True,
         )

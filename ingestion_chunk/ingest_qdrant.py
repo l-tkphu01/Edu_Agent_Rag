@@ -236,6 +236,85 @@ def khoi_tao_collection_qdrant(
         )
 
 
+def khoi_tao_collection_bieu_mau(
+    qdrant_client: Any,
+    cau_hinh: dict[str, Any],
+    recreate: bool = False,
+) -> str:
+    """Tạo hoặc kiểm tra collection biểu mẫu riêng `edu_form_templates_bge_m3` (tách biệt hoàn toàn kho luật)."""
+    from qdrant_client import models
+
+    cfg_qdrant = cau_hinh["qdrant"]
+    cfg_emb = cau_hinh["embedding"]
+    # Toán tử 'or' dùng tên collection biểu mẫu mặc định nếu config chưa khai báo
+    ten_collection = str(cfg_qdrant.get("form_collection_name") or "edu_form_templates_bge_m3")
+    ten_dense = str(cfg_qdrant["dense_vector_name"])
+    ten_sparse = str(cfg_qdrant["sparse_vector_name"])
+    so_chieu = int(cfg_emb["dimensions"])
+
+    da_ton_tai = qdrant_client.collection_exists(ten_collection)
+    if da_ton_tai and recreate:
+        print(f"[Qdrant] Xóa collection biểu mẫu cũ `{ten_collection}` do bật cờ --recreate...")
+        qdrant_client.delete_collection(ten_collection)
+        da_ton_tai = False
+
+    if not da_ton_tai:
+        print(f"[Qdrant] Tạo mới collection biểu mẫu `{ten_collection}` (dense={so_chieu}d COSINE, sparse={ten_sparse} IDF)...")
+        qdrant_client.create_collection(
+            collection_name=ten_collection,
+            vectors_config={
+                ten_dense: models.VectorParams(
+                    size=so_chieu,
+                    distance=models.Distance.COSINE,
+                )
+            },
+            sparse_vectors_config={
+                ten_sparse: models.SparseVectorParams(
+                    modifier=models.Modifier.IDF,
+                )
+            },
+        )
+    else:
+        print(f"[Qdrant] Collection biểu mẫu `{ten_collection}` đã tồn tại — tiến hành cập nhật / upsert an toàn.")
+
+    cac_index_form = [
+        ("chunk_id", models.PayloadSchemaType.KEYWORD),
+        ("chunk_kind", models.PayloadSchemaType.KEYWORD),
+        ("form_code", models.PayloadSchemaType.KEYWORD),
+        ("form_title", models.PayloadSchemaType.KEYWORD),
+        ("original_law_name", models.PayloadSchemaType.KEYWORD),
+        ("status", models.PayloadSchemaType.KEYWORD),
+        ("content_sha256", models.PayloadSchemaType.KEYWORD),
+        ("issue_date", models.PayloadSchemaType.DATETIME),
+    ]
+    for ten_truong, kieu_index in cac_index_form:
+        qdrant_client.create_payload_index(
+            collection_name=ten_collection,
+            field_name=ten_truong,
+            field_schema=kieu_index,
+        )
+    return ten_collection
+
+
+def chuan_bi_danh_sach_diem_bieu_mau(form_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chuẩn bị danh sách điểm biểu mẫu kèm chuỗi vector_input sạch (bỏ dấu chấm dài) để nạp collection riêng."""
+    from form_extractor import tao_chuoi_dau_vao_vector_form
+
+    danh_sach: list[dict[str, Any]] = []
+    for form in form_chunks:
+        chuoi_vector = tao_chuoi_dau_vao_vector_form(form)
+        danh_sach.append(
+            {
+                "point_id": tao_uuid5_tu_chunk_id(form["chunk_id"]),
+                "chunk_id": form["chunk_id"],
+                "vector_input": chuoi_vector,
+                "cache_key": hashlib.sha256(chuoi_vector.encode("utf-8")).hexdigest(),
+                "payload": form,
+            }
+        )
+    return danh_sach
+
+
 def chuan_bi_danh_sach_diem_nap(
     parent_chunks: list[dict[str, Any]],
     semantic_chunks: list[dict[str, Any]],
@@ -322,10 +401,11 @@ def chay_nhung_va_nap_qdrant(
     cau_hinh: dict[str, Any],
     parent_chunks: list[dict[str, Any]],
     semantic_chunks: list[dict[str, Any]],
+    form_chunks: list[dict[str, Any]] | None = None,
     limit: int | None = None,
     recreate: bool = False,
 ) -> dict[str, Any]:
-    """Nhúng Dense (`baai/bge-m3`) + Sparse (`bm25`) và upsert toàn bộ điểm vào Qdrant."""
+    """Nhúng Dense (`baai/bge-m3`) + Sparse (`bm25`) và upsert tách biệt Luật -> `edu_law_bge_m3` & Biểu mẫu -> `edu_form_templates_bge_m3`."""
     from qdrant_client import QdrantClient, models
 
     cfg_emb = cau_hinh["embedding"]
@@ -426,6 +506,65 @@ def chay_nhung_va_nap_qdrant(
         print(f"[Qdrant] Đã upsert {tong_da_upsert}/{len(tat_ca_diem)} điểm vào `{ten_collection}`...")
 
     thong_tin_col = client.get_collection(ten_collection)
+
+    # Bước 3: Nạp tách biệt toàn bộ Biểu mẫu / Mẫu đơn vào collection riêng `edu_form_templates_bge_m3`
+    ten_col_form = khoi_tao_collection_bieu_mau(client, cau_hinh, recreate=recreate)
+    tong_form_upsert = 0
+    form_newly_embedded = 0
+    form_reused_cache = 0
+    cac_form = list(form_chunks or [])
+    if cac_form:
+        tat_ca_diem_form = chuan_bi_danh_sach_diem_bieu_mau(cac_form)
+        if limit is not None and limit > 0:
+            tat_ca_diem_form = tat_ca_diem_form[:limit]  # Cắt giới hạn khi chạy thử --limit
+
+        cac_form_can_nhung = [d for d in tat_ca_diem_form if d["cache_key"] not in cache_emb]
+        form_reused_cache = len(tat_ca_diem_form) - len(cac_form_can_nhung)
+        form_newly_embedded = len(cac_form_can_nhung)
+        print(
+            f"[Form Embedding] Tổng biểu mẫu: {len(tat_ca_diem_form)} | Tái dùng cache: {form_reused_cache} | Cần gọi OpenRouter: {form_newly_embedded}"
+        )
+
+        for chi_so in range(0, len(cac_form_can_nhung), batch_emb):
+            lo_diem = cac_form_can_nhung[chi_so : chi_so + batch_emb]
+            lo_van_ban = [d["vector_input"] for d in lo_diem]
+            cac_vector = goi_openrouter_embedding_batch(lo_van_ban, cfg_emb, api_key)
+            cac_muc_cache_moi = []
+            for diem, vec in zip(lo_diem, cac_vector):
+                cache_emb[diem["cache_key"]] = vec
+                cac_muc_cache_moi.append((diem["cache_key"], vec))
+            ghi_bo_sung_cache_embedding(tep_cache, cac_muc_cache_moi)
+
+        for chi_so in range(0, len(tat_ca_diem_form), batch_upsert):
+            lo_diem = tat_ca_diem_form[chi_so : chi_so + batch_upsert]
+            cac_point_form: list[Any] = []
+            for diem in lo_diem:
+                sparse_dict = ma_hoa_bm25_sparse(
+                    diem["vector_input"],
+                    is_query=False,
+                    k1=k1,
+                    b=b_val,
+                    avg_doc_tokens=avg_dl,
+                    hash_space=hash_space,
+                )
+                cac_point_form.append(
+                    models.PointStruct(
+                        id=diem["point_id"],
+                        vector={
+                            ten_dense: cache_emb[diem["cache_key"]],
+                            ten_sparse: models.SparseVector(
+                                indices=sparse_dict["indices"],
+                                values=sparse_dict["values"],
+                            ),
+                        },
+                        payload=diem["payload"],
+                    )
+                )
+            client.upsert(collection_name=ten_col_form, points=cac_point_form, wait=True)
+            tong_form_upsert += len(cac_point_form)
+            print(f"[Qdrant Form] Đã upsert {tong_form_upsert}/{len(tat_ca_diem_form)} biểu mẫu vào `{ten_col_form}`...")
+
+    thong_tin_col_form = client.get_collection(ten_col_form)
     return {
         "status": "OK",
         "qdrant_url": qdrant_url,
@@ -434,6 +573,11 @@ def chay_nhung_va_nap_qdrant(
         "reused_cached_embeddings": so_diem_tu_cache,
         "newly_embedded": len(cac_diem_can_nhung),
         "collection_points_count": thong_tin_col.points_count,
+        "form_collection_name": ten_col_form,
+        "upserted_form_points": tong_form_upsert,
+        "form_reused_cached_embeddings": form_reused_cache,
+        "form_newly_embedded": form_newly_embedded,
+        "form_collection_points_count": thong_tin_col_form.points_count,
     }
 
 
@@ -485,6 +629,7 @@ def main() -> None:
     )
     parent_chunks = ket_qua_chunk["parent_chunks"]
     semantic_chunks = ket_qua_chunk["semantic_chunks"]
+    form_chunks = ket_qua_chunk.get("form_chunks") or []
     kiem_tra_hop_dong_metadata(parent_chunks, semantic_chunks)
 
     tom_tat: dict[str, Any] = {
@@ -505,13 +650,14 @@ def main() -> None:
     if tham_so.test_embedding_live:
         tom_tat["live_embedding_test"] = chay_test_embedding_that(goc_du_an, cau_hinh, parent_chunks)
 
-    # Bước 5: Nhúng toàn bộ (có cache) và nạp vào Qdrant
+    # Bước 5: Nhúng toàn bộ (có cache) và nạp tách biệt Luật + Biểu mẫu vào Qdrant
     if tham_so.embed_and_upsert:
         tom_tat["qdrant_ingestion"] = chay_nhung_va_nap_qdrant(
             thu_muc_goc_du_an=goc_du_an,
             cau_hinh=cau_hinh,
             parent_chunks=parent_chunks,
             semantic_chunks=semantic_chunks,
+            form_chunks=form_chunks,
             limit=tham_so.limit,
             recreate=tham_so.recreate,
         )

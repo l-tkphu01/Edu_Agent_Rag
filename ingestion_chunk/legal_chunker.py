@@ -89,6 +89,22 @@ _ANNEX_LINE_RE = re.compile(
     r"(?m)^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?(?:PHỤ LỤC|Phụ lục|BẢNG\s+PHỤ\s+LỤC|MẪU\s+SỐ|Mẫu\s+số)\b[^\n]*$"
 )
 
+# Biểu thức nhận diện dòng mở đầu khối chữ ký kết thúc văn bản quy phạm (dùng dò biểu mẫu đính liền không tiêu đề Phụ lục)
+_SIGNATURE_BLOCK_LINE_RE = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]*|\*{1,2})?"
+    r"(?:KT\.\s*BỘ\s+TRƯỞNG|TM\.\s*CHÍNH\s+PHỦ|BỘ\s+TRƯỞNG|THỦ\s+TƯỚNG|Q\.\s*BỘ\s+TRƯỞNG|CHỦ\s+TỊCH\s+QUỐC\s+HỘI)\b[^\n]*$"
+)
+
+# Tín hiệu chỗ điền khuyết và mở đầu biểu mẫu để tách chính xác biểu mẫu bám liền sau chữ ký cuối Điều luật
+_TRAILING_FORM_DOTS_RE = re.compile(r"(?:\.{4,}|…{2,}|_{5,})")
+_TRAILING_FORM_START_RE = re.compile(
+    r"(?i)(?:\.{4,}|…{2,}|_{5,}|^\s*(?:TRƯỜNG\s+|SỞ\s+GIÁO\s+DỤC|CỘNG\s+HÒA\s+XÃ\s+HỘI|HỌC\s+BẠ\b|SỔ\s+THEO\s+DÕI\b|ĐƠN\s+(?:XIN|ĐỀ\s+NGHỊ|ĐĂNG\s+K[ÝÍ])|MẪU\s+))"
+)
+_TRAILING_FORM_PROOF_RE = re.compile(
+    r"(?i)(?:mẫu\s+ban\s+hành\s+kèm\s+theo|học\s+bạ|sổ\s+theo\s+dõi\s+và\s+đánh\s+giá|kính\s+gửi\s*:|"
+    r"(?:cộng\s+hòa\s+xã\s+hội\s+chủ\s+nghĩa\s+việt\s+nam[\s\S]{0,120}độc\s+lập))"
+)
+
 # Biểu thức nhận diện Điều đã bị bãi bỏ trong Văn bản hợp nhất (VD: "### Điều 18.14 (được bãi bỏ)")
 _REPEALED_ARTICLE_RE = re.compile(r"(được\s+bãi\s+bỏ|bị\s+bãi\s+bỏ|^\s*bãi\s+bỏ\.?\s*$)", re.IGNORECASE)
 
@@ -251,17 +267,61 @@ def tim_ranh_gioi_dieu_trong_than(body: str) -> tuple[list[dict[str, Any]], int,
     danh_sach_dieu: list[dict[str, Any]] = []
     vi_tri_da_ghi: set[int] = set()
 
-    # Xác định ranh giới Phụ lục lớn ở cuối văn bản (nếu có tiêu đề Phụ lục đứng sau ít nhất 25% văn bản)
+    # Xác định ranh giới Phụ lục lớn ở cuối văn bản (hỗ trợ cả văn bản dài >= 2 Điều lẫn văn bản ngắn 1 Điều + Phụ lục mẫu đơn)
     vi_tri_cat_phu_luc = len(body)
     for khop_pl in _ANNEX_LINE_RE.finditer(body):
-        # Chỉ xem là khu vực Phụ lục cuối văn bản nếu nằm sau 20% đầu và có tiêu đề ngắn gọn
         dong_pl = khop_pl.group(0).strip()
-        if khop_pl.start() > int(len(body) * 0.2) and len(dong_pl) <= 140:
-            # Kiểm tra trước vị trí này đã có ít nhất 2 Điều luật thật chưa
-            so_dieu_truoc = len(_ARTICLE_LINE_RE.findall(body[: khop_pl.start()]))
-            if so_dieu_truoc >= 2:
+        if len(dong_pl) > 140:
+            continue
+        so_dieu_truoc = len(_ARTICLE_LINE_RE.findall(body[: khop_pl.start()]))
+        if khop_pl.start() > int(len(body) * 0.2) and so_dieu_truoc >= 2:
+            vi_tri_cat_phu_luc = khop_pl.start()
+            break
+        # Trường hợp văn bản ngắn (1 Điều chính + Phụ lục/Mẫu đơn ở cuối, không còn Điều nào phía sau)
+        if so_dieu_truoc >= 1 and len(dong_pl) <= 100:
+            so_dieu_sau = len(_ARTICLE_LINE_RE.findall(body[khop_pl.end() :]))
+            la_dong_dan_chieu = bool(
+                re.search(r"(?i)ban\s+hành\s+kèm\s+theo|quy\s+định\s+tại|theo\s+mẫu|tại\s+phụ\s+lục", dong_pl)
+            )
+            if so_dieu_sau == 0 and not la_dong_dan_chieu:
                 vi_tri_cat_phu_luc = khop_pl.start()
                 break
+
+    # Dự phòng cho văn bản OCR ghép liền biểu mẫu ngay sau chữ ký cuối Điều cuối mà KHÔNG có dòng "Phụ lục"
+    # (VD: Thông tư 22/2021/TT-BGDĐT ghép Học bạ & Sổ theo dõi THCS/THPT ngay sau tên người ký ở Điều 22)
+    if vi_tri_cat_phu_luc == len(body):
+        cac_dieu_tho = list(_ARTICLE_LINE_RE.finditer(body))
+        if cac_dieu_tho:
+            vi_tri_dieu_cuoi = cac_dieu_tho[-1].start()
+            duoi_van_ban = body[vi_tri_dieu_cuoi:]
+            khop_ky = _SIGNATURE_BLOCK_LINE_RE.search(duoi_van_ban)
+            if khop_ky:
+                # Duyệt từng dòng sau tiêu đề chức danh ký, bỏ qua chức danh/tên người ký & khối Nơi nhận ngắn
+                con_tro_abs = vi_tri_dieu_cuoi + khop_ky.end()
+                phan_sau_ky = body[con_tro_abs:]
+                so_dong_ky = 0
+                vi_tri_bat_dau_form: int | None = None
+                offset = 0
+                for dong in phan_sau_ky.splitlines(keepends=True):
+                    dong_sach = dong.strip()
+                    if not dong_sach:
+                        offset += len(dong)
+                        continue
+                    # Gặp dòng bắt đầu biểu mẫu rõ ràng (có chấm điền hoặc đầu bìa trường/Học bạ/Cộng hòa...)
+                    if _TRAILING_FORM_START_RE.search(dong_sach):
+                        vi_tri_bat_dau_form = con_tro_abs + offset
+                        break
+                    so_dong_ky += 1
+                    offset += len(dong)
+                    # Khối chữ ký + Nơi nhận thông thường không dài quá 18 dòng không rỗng
+                    if so_dong_ky > 18:
+                        break
+
+                if vi_tri_bat_dau_form is not None:
+                    doan_sau_form = body[vi_tri_bat_dau_form:]
+                    so_cham = len(_TRAILING_FORM_DOTS_RE.findall(doan_sau_form))
+                    if len(doan_sau_form.strip()) >= 400 and so_cham >= 6 and _TRAILING_FORM_PROOF_RE.search(doan_sau_form):
+                        vi_tri_cat_phu_luc = vi_tri_bat_dau_form
 
     # Chỉ quét Điều luật trong phần thân chính trước Phụ lục (tránh lấy nhầm "Điều 1..." trong mẫu quyết định Phụ lục)
     # Cú pháp [:vi_tri_cat_phu_luc] cắt lấy phần văn bản chính từ đầu đến trước Phụ lục
@@ -1287,20 +1347,42 @@ def tach_mot_van_ban_luat(
     min_parent_chars = int(cau_hinh_chunk["min_parent_chars"])
 
     cac_ung_vien_parent: list[dict[str, Any]] = []
+    form_chunks: list[dict[str, Any]] = []
+    used_form_ids: dict[str, int] = {}
+
+    from form_extractor import (
+        kiem_tra_file_bieu_mau_doc_lap,
+        tach_bieu_mau_va_phu_luc_luat,
+    )
 
     if not danh_sach_dieu:
-        # Trường hợp văn bản đặc biệt không đánh số Điều (VD: bảng/nghị quyết ngắn) -> chia theo ngân sách token
-        cac_phan = chia_doan_theo_ngan_sach_token(body, 0, len(body), max_parent_tokens)
-        for stt, (van_ban, vi_tri) in enumerate(cac_phan, start=1):
-            cac_ung_vien_parent.append(
-                {
-                    "text": van_ban,
-                    "char_start": vi_tri,
-                    "law_clause_title": f"Mục {stt}",
-                    "id_suffix": f"sec-{stt:02d}",
-                    "struct_key": (f"sec{stt}", None, None),
-                }
-            )
+        # Bước kiểm tra Biểu mẫu / Mẫu đơn độc lập: nếu tệp là đơn điền tay -> trích nguyên đơn, KHÔNG nạp kho luật
+        form_doc_lap = kiem_tra_file_bieu_mau_doc_lap(
+            body=body,
+            doc_slug=doc_slug,
+            so_hieu=so_hieu,
+            ten_van_ban=ten_van_ban,
+            original_law_name=original_law_name,
+            public_source_path=public_source_path,
+            issue_date=issue_date,
+            source_url=source_url,
+            updated_at=thoi_diem_cap_nhat,
+        )
+        if form_doc_lap:
+            form_chunks.extend(form_doc_lap)
+        else:
+            # Trường hợp văn bản đặc biệt không đánh số Điều (VD: bảng/nghị quyết ngắn) -> chia theo ngân sách token
+            cac_phan = chia_doan_theo_ngan_sach_token(body, 0, len(body), max_parent_tokens)
+            for stt, (van_ban, vi_tri) in enumerate(cac_phan, start=1):
+                cac_ung_vien_parent.append(
+                    {
+                        "text": van_ban,
+                        "char_start": vi_tri,
+                        "law_clause_title": f"Mục {stt}",
+                        "id_suffix": f"sec-{stt:02d}",
+                        "struct_key": (f"sec{stt}", None, None),
+                    }
+                )
     else:
         # Bước phụ đầu file: giữ chọn lọc Bảng biểu trước Điều 1 (VD 204/2004/NĐ-CP) & Lời nói đầu hợp nhất (11 VBHN)
         loai_vb = str(frontmatter.get("loai_van_ban") or "").strip()
@@ -1333,19 +1415,38 @@ def tach_mot_van_ban_luat(
             )
             cac_ung_vien_parent.extend(cac_parent_cua_dieu)
 
-        # Trường hợp 4: Phụ lục / Bảng biểu phía sau -> tách theo trần riêng max_annex_tokens (900 tok)
+        # Trường hợp 4: Phụ lục phía sau -> tách riêng Biểu mẫu/Mẫu đơn (trích nguyên đơn, KHÔNG vào kho luật)
+        # và chỉ giữ lại Phụ lục quy định/bảng số liệu pháp luật cho kho luật edu_law_bge_m3
         if vi_tri_phu_luc < len(body):
-            cac_phan_pl = chia_doan_theo_ngan_sach_token(body, vi_tri_phu_luc, len(body), max_annex_tokens)
-            for stt_pl, (vb_pl, vt_pl) in enumerate(cac_phan_pl, start=1):
-                cac_ung_vien_parent.append(
-                    {
-                        "text": vb_pl,
-                        "char_start": vt_pl,
-                        "law_clause_title": f"Phụ lục (Phần {stt_pl})",
-                        "id_suffix": f"pl-{stt_pl:02d}",
-                        "struct_key": (f"pl{stt_pl}", None, None),
-                    }
-                )
+            cac_form_pl, cac_span_luat_pl = tach_bieu_mau_va_phu_luc_luat(
+                body=body,
+                vi_tri_phu_luc=vi_tri_phu_luc,
+                doc_slug=doc_slug,
+                original_law_name=original_law_name,
+                public_source_path=public_source_path,
+                issue_date=issue_date,
+                source_url=source_url,
+                updated_at=thoi_diem_cap_nhat,
+                used_form_ids=used_form_ids,
+            )
+            form_chunks.extend(cac_form_pl)
+
+            stt_pl_toan_cuc = 0
+            for span_start, span_end, nhan_pl in cac_span_luat_pl:
+                cac_phan_pl = chia_doan_theo_ngan_sach_token(body, span_start, span_end, max_annex_tokens)
+                for stt_con, (vb_pl, vt_pl) in enumerate(cac_phan_pl, start=1):
+                    stt_pl_toan_cuc += 1
+                    co_nhieu = len(cac_phan_pl) > 1
+                    tieu_de_pl = f"{nhan_pl} (Phần {stt_con})" if co_nhieu else nhan_pl
+                    cac_ung_vien_parent.append(
+                        {
+                            "text": vb_pl,
+                            "char_start": vt_pl,
+                            "law_clause_title": tieu_de_pl,
+                            "id_suffix": f"pl-{stt_pl_toan_cuc:02d}",
+                            "struct_key": (f"pl{stt_pl_toan_cuc}", None, None),
+                        }
+                    )
 
     # Đóng gói đúng 13 field chuẩn cho từng Parent Chunk (đảm bảo chunk_id duy nhất tuyệt đối)
     parent_chunks: list[dict[str, Any]] = []
@@ -1406,6 +1507,7 @@ def tach_mot_van_ban_luat(
         "article_count": len(danh_sach_dieu),
         "repealed_articles": dieu_bi_bai_bo,
         "parent_chunks": parent_chunks,
+        "form_chunks": form_chunks,
         "parent_struct_index": parent_struct_index,
         "parent_id_to_struct": parent_id_to_struct,
     }
@@ -1433,13 +1535,15 @@ def ap_dung_vong_doi_van_ban(
     for doc in ket_qua_cac_van_ban:
         theo_so_hieu[doc["so_hieu"]] = doc
 
-    # Bước 1: Đánh dấu status = "expired" cho toàn bộ văn bản đã hết hiệu lực
+    # Bước 1: Đánh dấu status = "expired" cho toàn bộ văn bản (và biểu mẫu kèm theo) đã hết hiệu lực
     for muc_het_hl in du_lieu_vong_doi.get("expired_laws") or []:
         ma_het_hl = str(muc_het_hl.get("so_hieu") or "").strip()
         if ma_het_hl in theo_so_hieu:
             for parent in theo_so_hieu[ma_het_hl]["parent_chunks"]:
                 parent["status"] = "expired"
                 thong_ke["expired_parent_count"] += 1
+            for form in theo_so_hieu[ma_het_hl].get("form_chunks") or []:
+                form["status"] = "expired"
 
     # Bước 2: Ánh xạ văn bản gốc -> Văn bản hợp nhất (VBHN) qua cấu trúc (Điều, Khoản, Điểm)
     for anh_xa in du_lieu_vong_doi.get("consolidated_mappings") or []:
@@ -1644,10 +1748,12 @@ def chay_chunking_toan_bo_kho(
     # Bước 2: Áp dụng vòng đời văn bản (expired / amended + replaced_by_chunk_id)
     thong_ke_vong_doi = ap_dung_vong_doi_van_ban(ket_qua_tung_van_ban, tep_lifecycle)
 
-    # Bước 3A: Gom toàn bộ Parent Chunk và thu thập câu nguyên tử cần nhúng bge-m3 (nếu bật chế độ bge_m3)
+    # Bước 3A: Gom toàn bộ Parent Chunk luật và Form Template Chunk riêng biệt
     tat_ca_parent: list[dict[str, Any]] = []
+    tat_ca_form: list[dict[str, Any]] = []
     for doc_result in ket_qua_tung_van_ban:
         tat_ca_parent.extend(doc_result["parent_chunks"])
+        tat_ca_form.extend(doc_result.get("form_chunks") or [])
 
     che_do_semantic = "rule_based" if offline_semantic else str(cau_hinh_chunk.get("semantic_mode", "bge_m3"))
     ban_do_vector_cau: dict[str, list[float]] | None = None
@@ -1692,8 +1798,13 @@ def chay_chunking_toan_bo_kho(
         )
         tat_ca_semantic.extend(cac_semantic)
 
-    # Bước 4: Kiểm định nghiêm ngặt 100% hợp đồng 13 field Parent & 5 field Semantic
+    # Bước 4: Kiểm định nghiêm ngặt 100% hợp đồng 13 field Parent, 5 field Semantic & 16 field Biểu mẫu
     kiem_tra_hop_dong_metadata(tat_ca_parent, tat_ca_semantic)
+    from form_extractor import kiem_tra_hop_dong_form_chunks, luu_cac_file_bieu_mau_doc_lap
+
+    loi_form = kiem_tra_hop_dong_form_chunks(tat_ca_form)
+    if loi_form:
+        raise ValueError(f"Biểu mẫu vi phạm hợp đồng 16 field: {'; '.join(loi_form[:5])}")
 
     # Bước 5: Thống kê báo cáo chất lượng
     dem_status_parent: dict[str, int] = {"active": 0, "amended": 0, "expired": 0}
@@ -1704,6 +1815,10 @@ def chay_chunking_toan_bo_kho(
     for s in tat_ca_semantic:
         dem_status_semantic[s["status"]] += 1
 
+    dem_status_form: dict[str, int] = {"active": 0, "amended": 0, "expired": 0}
+    for f in tat_ca_form:
+        dem_status_form[f["status"]] += 1
+
     bao_cao = {
         "generated_at": thoi_diem_hien_tai,
         "semantic_mode_used": che_do_semantic,
@@ -1711,20 +1826,23 @@ def chay_chunking_toan_bo_kho(
         "total_documents": len(ket_qua_tung_van_ban),
         "total_parent_chunks": len(tat_ca_parent),
         "total_semantic_chunks": len(tat_ca_semantic),
+        "total_form_chunks": len(tat_ca_form),
         "total_qdrant_points": len(tat_ca_parent) + len(tat_ca_semantic),
         "parent_schema_fields": len(PARENT_REQUIRED_KEYS),
         "semantic_schema_fields": len(SEMANTIC_REQUIRED_KEYS),
         "parent_status_counts": dem_status_parent,
         "semantic_status_counts": dem_status_semantic,
+        "form_status_counts": dem_status_form,
         "lifecycle_stats": thong_ke_vong_doi,
         "low_diacritics_ocr_warnings": danh_sach_ocr_thieu_dau,
         "schema_validation": "PASS",
     }
 
-    # Bước 6: Xuất JSONL + báo cáo kiểm định vào ingestion_chunk/output/ nếu được yêu cầu
+    # Bước 6: Xuất JSONL luật + JSONL/tệp đơn độc lập biểu mẫu + báo cáo kiểm định vào ingestion_chunk/output/
     if xuat_jsonl:
         tep_parents = thu_muc_goc_du_an / duong_dan["parents_jsonl_file"]
         tep_semantics = thu_muc_goc_du_an / duong_dan["semantics_jsonl_file"]
+        tep_forms = thu_muc_goc_du_an / duong_dan.get("forms_jsonl_file", "ingestion_chunk/output/form_templates.jsonl")
         tep_report = thu_muc_goc_du_an / duong_dan["audit_report_file"]
         tep_parents.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1736,12 +1854,18 @@ def chay_chunking_toan_bo_kho(
             for s in tat_ca_semantic:
                 f_s.write(json.dumps(s, ensure_ascii=False) + "\n")
 
+        with tep_forms.open("w", encoding="utf-8") as f_f:
+            for form in tat_ca_form:
+                f_f.write(json.dumps(form, ensure_ascii=False) + "\n")
+
+        luu_cac_file_bieu_mau_doc_lap(tat_ca_form, thu_muc_goc_du_an, xoa_file_cu=True)
         tep_report.write_text(json.dumps(bao_cao, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "report": bao_cao,
         "parent_chunks": tat_ca_parent,
         "semantic_chunks": tat_ca_semantic,
+        "form_chunks": tat_ca_form,
     }
 
 

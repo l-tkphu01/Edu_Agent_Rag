@@ -136,6 +136,7 @@ def _tao_qdrant_store_that() -> QdrantChunkStore:
     return QdrantChunkStore(
         qdrant_url=qdrant_url,
         collection_name=str(cfg_qdrant["collection_name"]),
+        form_collection_name=str(cfg_qdrant.get("form_collection_name") or "edu_form_templates_bge_m3"),
         dense_vector_name=str(cfg_qdrant["dense_vector_name"]),
         sparse_vector_name=str(cfg_qdrant["sparse_vector_name"]),
         embedding_config=cfg_emb,
@@ -199,13 +200,20 @@ def _tach_nhom_duyet_admin(
     exp_list = list(groups.get("EXPIRE") or [])
     skip_list = list(groups.get("SKIPPED") or [])
     new_list = list(groups.get("NEW") or [])
+    form_list = list(groups.get("FORM_TEMPLATE") or [])
 
-    # Các chunk mới nằm trong danh sách NEW đều đã qua kiểm tra schema + OCR
+    # Các chunk mới nằm trong NEW và biểu mẫu trong FORM_TEMPLATE đều đưa vào danh sách cho phép chọn duyệt
     auto_pass: list[dict[str, Any]] = []
     for item in new_list:
         ban_sao = dict(item)
         ban_sao["selected"] = True
         ban_sao["auto_pass"] = True
+        auto_pass.append(ban_sao)
+    for item in form_list:
+        ban_sao = dict(item)
+        ban_sao["selected"] = True
+        ban_sao["auto_pass"] = True
+        ban_sao["is_form_template"] = True
         auto_pass.append(ban_sao)
 
     attention_required = {
@@ -213,6 +221,7 @@ def _tach_nhom_duyet_admin(
         "UPDATE_REPLACE": upd_list,
         "EXPIRE": exp_list,
         "SKIPPED": skip_list,
+        "FORM_TEMPLATE": form_list,
         "validation_errors": list(validation_errors or []),
         "total_attention": (
             len(ocr_list)
@@ -960,7 +969,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 tra_ve = {
                     k: v
                     for k, v in du_lieu.items()
-                    if k not in ("new_parent_chunks", "new_semantic_chunks")
+                    if k not in ("new_parent_chunks", "new_semantic_chunks", "new_form_chunks")
                 }
                 self._send_json(200, tra_ve)
                 return
@@ -1063,6 +1072,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         total_points = 0
         parent_count = 0
         semantic_count = 0
+        form_template_count = 0
         status_counts = {"active": 0, "amended": 0, "expired": 0}
         distinct_laws: set[str] = set()
         error_msg = ""
@@ -1086,6 +1096,9 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                             distinct_laws.add(ten)
             else:
                 error_msg = f"Chưa có collection '{store.collection_name}' trong Qdrant."
+            if store.client.collection_exists(store.form_collection_name):
+                form_col_info = store.client.get_collection(store.form_collection_name)
+                form_template_count = int(form_col_info.points_count or 0)
         except Exception as err:
             error_msg = str(err)
 
@@ -1099,10 +1112,12 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "qdrant_ok": qdrant_ok,
                 "qdrant_url": store.qdrant_url,
                 "collection_name": store.collection_name,
+                "form_collection_name": store.form_collection_name,
                 "error": error_msg,
                 "total_points": total_points,
                 "parent_count": parent_count,
                 "semantic_count": semantic_count,
+                "form_template_count": form_template_count,
                 "distinct_laws_count": len(distinct_laws),
                 "status_counts": status_counts,
                 "pending_review_count": len(pending_reviews),
@@ -1616,6 +1631,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "conversation_summary_meta": out.get("conversation_summary_meta") or {},
                 "node2_meta": out.get("node2_meta") or {},
                 "node3_meta": out.get("node3_meta") or {},
+                "node3f_meta": out.get("node3f_meta") or {},
                 "node6_meta": out.get("node6_meta") or {},
                 "web_search_status": "ready" if bool((os.getenv("PERPLEXITY_API_KEY") or "").strip()) else "missing_api_key",
             },
@@ -1710,10 +1726,12 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             "audit_logs": list(ket_qua.get("audit_logs") or []),
             "new_parent_chunks": list(ket_qua.get("new_parent_chunks") or []),
             "new_semantic_chunks": list(ket_qua.get("new_semantic_chunks") or []),
+            "new_form_chunks": list(ket_qua.get("new_form_chunks") or []),
         }
         luu_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id, ban_luu)
 
         doc_info = review_batch.get("new_document") or {}
+        so_bieu_mau = len(ban_luu["new_form_chunks"])
         ghi_su_kien_admin(
             admin_events_path=ADMIN_EVENTS_PATH,
             event_type="REVIEW_CREATED",
@@ -1724,7 +1742,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 f"Thay thế/Bổ sung: {len(attention_required['UPDATE_REPLACE'])}, "
                 f"Hết hạn: {len(attention_required['EXPIRE'])}, "
                 f"Trùng: {len(attention_required['SKIPPED'])}) | "
-                f"Tự động hợp lệ: {len(auto_pass)} chunk mới."
+                f"Tự động hợp lệ: {len(auto_pass)} mục (gồm {so_bieu_mau} biểu mẫu tách riêng)."
             ),
             batch_id=str(review_batch.get("batch_id") or ""),
             details={
@@ -1733,14 +1751,15 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "elapsed_ms": elapsed_ms,
                 "attention_count": attention_required["total_attention"],
                 "auto_pass_count": len(auto_pass),
+                "form_template_count": so_bieu_mau,
             },
         )
 
-        # Trả về response không kèm mảng new_parent_chunks thô cho nhẹ băng thông
+        # Trả về response không kèm mảng new_parent_chunks / new_form_chunks thô cho nhẹ băng thông
         tra_ve = {
             k: v
             for k, v in ban_luu.items()
-            if k not in ("new_parent_chunks", "new_semantic_chunks")
+            if k not in ("new_parent_chunks", "new_semantic_chunks", "new_form_chunks")
         }
         tra_ve["status"] = "PAUSED_FOR_REVIEW"
         self._send_json(200, tra_ve)
@@ -1768,6 +1787,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             audit_log_path=AUDIT_LOG_PATH,
             pending_file=PENDING_EFFECTIVE_PATH,
             lifecycle_file=LIFECYCLE_PATH,
+            new_form_chunks=list(ban_luu.get("new_form_chunks") or []),
         )
 
         xoa_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
@@ -1779,7 +1799,8 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 event_type="BATCH_APPLIED",
                 title=f"Đã duyệt nạp: {doc_info.get('so_hieu') or ban_luu.get('filename')}",
                 summary=(
-                    f"Thêm {applied_summary['inserted_parents']} Parent + {applied_summary['inserted_semantics']} Semantic | "
+                    f"Thêm {applied_summary['inserted_parents']} Parent + {applied_summary['inserted_semantics']} Semantic + "
+                    f"{applied_summary.get('inserted_forms', 0)} Biểu mẫu | "
                     f"Thay thế: {applied_summary['replaced_full_articles']} | "
                     f"Bổ sung ref: {applied_summary['partial_attached_refs']} | "
                     f"Hết hạn ngay: {applied_summary['expired_immediate_parents']} | "

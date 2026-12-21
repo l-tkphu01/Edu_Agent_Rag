@@ -308,8 +308,8 @@ def _tach_van_ban_tu_file_md(
     md_path: Path,
     raw_file_path: Path | None = None,
     offline_semantic: bool = True,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, str]:
-    """Tái sử dụng trực tiếp legal_chunker.py (Cách B) để tách 1 văn bản .md mới thành Parent(13) + Semantic(5)."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str, str]:
+    """Tái sử dụng trực tiếp legal_chunker.py (Cách B) để tách 1 văn bản .md mới thành Parent(13), Semantic(5) và Biểu mẫu(16)."""
     from legal_chunker import (
         doc_url_du_phong_tu_nguon_dan,
         tach_mot_van_ban_luat,
@@ -336,13 +336,19 @@ def _tach_van_ban_tu_file_md(
         thoi_diem_cap_nhat=thoi_diem,
     )
     parents = doc_result["parent_chunks"]
+    forms = list(doc_result.get("form_chunks") or [])
     semantics: list[dict[str, Any]] = []
     for p in parents:
         semantics.extend(tach_semantic_tu_parent(p, cau_hinh_chunk=cau_hinh_chunk, ban_do_vector_cau=None))
 
     so_hieu = doc_result["so_hieu"]
-    ten_luat = parents[0]["original_law_name"] if parents else so_hieu
-    return (parents, semantics, so_hieu, ten_luat)
+    if parents:
+        ten_luat = parents[0]["original_law_name"]
+    elif forms:
+        ten_luat = forms[0]["original_law_name"]
+    else:
+        ten_luat = so_hieu
+    return (parents, semantics, forms, so_hieu, ten_luat)
 
 
 def build_update_chunk_graph(
@@ -352,6 +358,8 @@ def build_update_chunk_graph(
     llm_runner: Callable[..., Any] | None = None,
     enable_interrupt: bool = True,
     enable_ocr_check: bool = False,
+    enable_form_classifier: bool = True,
+    form_classifier_llm_runner: Callable[..., Any] | None = None,
 ):
     """Dựng và biên dịch LangGraph StateGraph (5 Node + interrupt() duyệt hàng loạt).
 
@@ -388,17 +396,20 @@ def build_update_chunk_graph(
     # NODE 1: 1_parse_new_doc (Python thuần — 0 đồng token)
     # ------------------------------------------------------------------
     def node_1_parse_new_doc(state: UpdateAgentState) -> dict[str, Any]:
-        """Tách hoặc nhận chunk văn bản mới, lọc trùng SHA-256 và chia Nhóm A thành từng lô <= chunks_per_agent_batch."""
+        """Tách hoặc nhận chunk văn bản mới, phân loại Biểu mẫu riêng, lọc trùng SHA-256 và chia Nhóm A."""
+        from form_classifier import phan_loai_va_tinh_chinh_bieu_mau_bang_agent
+
         today_iso = str(state.get("today_iso") or datetime.now(_VN_TZ).strftime("%Y-%m-%d")).strip()
         preparsed_parents = state.get("preparsed_parent_chunks")
         preparsed_semantics = state.get("preparsed_semantic_chunks")
+        new_forms: list[dict[str, Any]] = list(state.get("new_form_chunks") or [])
 
         if preparsed_parents is not None:
             new_parents = list(preparsed_parents)
             new_semantics = list(preparsed_semantics or [])
             ten_luat = str(
                 state.get("new_original_law_name")
-                or (new_parents[0]["original_law_name"] if new_parents else "")
+                or (new_parents[0]["original_law_name"] if new_parents else (new_forms[0]["original_law_name"] if new_forms else ""))
             ).strip()
             so_hieu = str(state.get("new_so_hieu") or trich_so_hieu_tu_ten_luat(ten_luat)).strip()
         else:
@@ -407,11 +418,28 @@ def build_update_chunk_graph(
                 raise ValueError("Cần cung cấp 'new_markdown_path' hoặc 'preparsed_parent_chunks'.")
             raw_str = str(state.get("new_raw_file_path") or "").strip()
             raw_path = Path(raw_str) if raw_str else None
-            new_parents, new_semantics, so_hieu, ten_luat = _tach_van_ban_tu_file_md(
+            new_parents, new_semantics, new_forms, so_hieu, ten_luat = _tach_van_ban_tu_file_md(
                 md_path=Path(md_str),
                 raw_file_path=raw_path,
                 offline_semantic=True,
             )
+
+        # Cho Agent đánh giá & tinh chỉnh phân loại Biểu mẫu/Mẫu đơn (tách khỏi kho luật; fail-safe về bộ tách Python)
+        # Khi chạy preparsed mock test không có form_classifier_llm_runner thì không gọi mạng LLM thật
+        chay_llm_form = bool(
+            enable_form_classifier
+            and (form_classifier_llm_runner is not None or (preparsed_parents is None and not getattr(store, "is_mock", False)))
+        )
+        new_parents, new_forms, form_cls_meta = phan_loai_va_tinh_chinh_bieu_mau_bang_agent(
+            parent_chunks=new_parents,
+            form_chunks=new_forms,
+            so_hieu=so_hieu,
+            use_llm=chay_llm_form,
+            llm_runner=form_classifier_llm_runner,
+        )
+        # Gỡ bỏ các Semantic Chunk có parent đã được rút sang nhóm Biểu mẫu
+        tap_parent_con_lai = {p["chunk_id"] for p in new_parents}
+        new_semantics = [s for s in new_semantics if s.get("parent_chunk_id") in tap_parent_con_lai]
 
         effective_date = str(state.get("document_effective_date") or "").strip()
         if not effective_date:
@@ -422,9 +450,10 @@ def build_update_chunk_graph(
         nhom_a_ids: list[str] = []
         nhom_b_ids: list[str] = []
         cac_trung: list[dict[str, Any]] = []
+        cac_form_hop_le: list[dict[str, Any]] = []
 
         for p in new_parents:
-            # Kiểm tra trùng lặp nguyên văn theo content_sha256 trên kho hiện có
+            # Kiểm tra trùng lặp nguyên văn theo content_sha256 trên kho luật hiện có
             ban_trung = store.find_by_sha256(p["content_sha256"])
             if ban_trung is not None:
                 cac_trung.append(
@@ -441,6 +470,21 @@ def build_update_chunk_graph(
                 nhom_a_ids.append(p["chunk_id"])
             else:
                 nhom_b_ids.append(p["chunk_id"])
+
+        # Khử trùng biểu mẫu trên collection biểu mẫu riêng (không bao giờ đẩy biểu mẫu sang Nhóm A luật)
+        for form in new_forms:
+            ban_trung_form = store.find_form_by_sha256(form["content_sha256"]) if hasattr(store, "find_form_by_sha256") else None
+            if ban_trung_form is not None:
+                cac_trung.append(
+                    {
+                        "new_chunk_id": form["chunk_id"],
+                        "existing_chunk_id": ban_trung_form["chunk_id"],
+                        "law_clause_title": f"[BIỂU MẪU] {form['form_title']}",
+                        "content_sha256": form["content_sha256"],
+                    }
+                )
+                continue
+            cac_form_hop_le.append(form)
 
         # Chia Nhóm A thành các lô nhỏ theo limits.chunks_per_agent_batch (tránh tràn max_tokens trên VBHN dài)
         cac_lo_nhom_a: list[list[str]] = []
@@ -464,7 +508,8 @@ def build_update_chunk_graph(
             tin_nhan_moi = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
 
         log_dong = (
-            f"[1_parse_new_doc] {so_hieu}: tổng={len(new_parents)} Parent, {len(new_semantics)} Semantic | "
+            f"[1_parse_new_doc] {so_hieu}: tổng={len(new_parents)} Parent luật, {len(new_semantics)} Semantic, "
+            f"{len(cac_form_hop_le)} Biểu mẫu | "
             f"Nhóm A (DeepSeek)={len(nhom_a_ids)} ({len(cac_lo_nhom_a)} lô x <= {chunks_per_batch}) | "
             f"Nhóm B (NEW thẳng)={len(nhom_b_ids)} | Trùng SHA256={len(cac_trung)} | "
             f"effective_date={effective_date or 'chưa rõ'} (today={today_iso})"
@@ -478,6 +523,8 @@ def build_update_chunk_graph(
             "document_effective_date": effective_date,
             "new_parent_chunks": new_parents,
             "new_semantic_chunks": new_semantics,
+            "new_form_chunks": cac_form_hop_le,
+            "form_classifier_meta": form_cls_meta,
             "amendment_candidate_ids": nhom_a_ids,
             "direct_new_ids": nhom_b_ids,
             "duplicate_chunks": cac_trung,
@@ -727,6 +774,7 @@ def build_update_chunk_graph(
             store=store,
             max_ref_hops=max_ref_hops,
             ocr_results=ket_qua_ocr,
+            new_form_chunks=list(state.get("new_form_chunks") or []),
         )
 
         # Nếu chạy chế độ thật (không phải mock), xuất file JSON ReviewBatch để lưu vết kiểm toán
@@ -813,6 +861,7 @@ def build_update_chunk_graph(
             audit_log_path=audit_path,
             pending_file=pending_path,
             lifecycle_file=lifecycle_path,
+            new_form_chunks=list(state.get("new_form_chunks") or []),
         )
 
         log_dong = (

@@ -31,6 +31,8 @@ if _AGENT_NODE_DIR not in sys.path:
 
 from backend_utils import (
     DEFAULT_XML_TAGS,
+    INTENT_FORM_TEMPLATE,
+    INTENT_LAW,
     LEGAL_DOC_CODE_RE,
     escape_xml_tags,
     extract_ai_content,
@@ -38,6 +40,7 @@ from backend_utils import (
     is_timeout_error,
     is_transient_network_error,
     normalize_vn_text,
+    phan_loai_intent_cau_hoi,
     trim_at_word_boundary,
     validate_safe_url,
 )
@@ -399,8 +402,8 @@ def chuan_hoa_task_list(
             raw_items = review_res.get("query_items")
             raw_sub = review_res.get("sub_queries")
 
-    nguon_dau_vao: list[tuple[str, str]] = []
-    # Nếu có query_items (giữ được origin: ai / user_edited / user_added) thì duyệt từng phần tử
+    nguon_dau_vao: list[tuple[str, str, Any]] = []
+    # Nếu có query_items (giữ được origin & intent từ Node 1) thì duyệt từng phần tử
     if isinstance(raw_items, list) and len(raw_items) > 0:
         # Duyệt từng phần tử query_items và chỉ chấp nhận str hoặc dict có text là str
         for entry in raw_items:
@@ -411,19 +414,22 @@ def chuan_hoa_task_list(
                 raw_origin = entry.get("origin")
                 # Toán tử if/else chỉ giữ origin dạng chuỗi hợp lệ, ngược lại mặc định "node1"
                 origin = normalize_vn_text(raw_origin).strip() if isinstance(raw_origin, str) else "node1"
+                raw_intent = entry.get("intent")
             elif isinstance(entry, str):
                 text = entry
                 origin = "node1"
+                raw_intent = None
             else:
                 text = ""
                 origin = "node1"
-            nguon_dau_vao.append((text, origin))
+                raw_intent = None
+            nguon_dau_vao.append((text, origin, raw_intent))
     elif isinstance(raw_sub, list):
         # Duyệt sub_queries và chỉ chấp nhận phần tử kiểu str (không ép int/bool/dict thành câu hỏi)
         for entry in raw_sub:
             # Toán tử if/else chỉ nhận chuỗi thật; phần tử sai kiểu thành chuỗi rỗng để đếm dropped_empty
             text = entry if isinstance(entry, str) else ""
-            nguon_dau_vao.append((text, "node1"))
+            nguon_dau_vao.append((text, "node1", None))
 
     stats = {
         "input_count": len(nguon_dau_vao),
@@ -435,8 +441,8 @@ def chuan_hoa_task_list(
     da_gap: set[str] = set()
     validated: list[dict[str, Any]] = []
 
-    # Chuẩn hóa NFC + xóa zero-width, lọc rỗng, chặn quá dài, khử trùng và cấp task_id cố định
-    for text_tho, origin in nguon_dau_vao:
+    # Chuẩn hóa NFC + xóa zero-width, lọc rỗng, chặn quá dài, khử trùng, phân loại intent và cấp task_id cố định
+    for text_tho, origin, raw_intent in nguon_dau_vao:
         text_sach = _chuan_hoa_khoang_trang(text_tho)
         # Bỏ qua mọi dòng rỗng, toàn khoảng trắng, chỉ zero-width hoặc sai kiểu dữ liệu
         if not text_sach:
@@ -461,6 +467,7 @@ def chuan_hoa_task_list(
             continue
 
         thu_tu = len(validated) + 1
+        item_intent = phan_loai_intent_cau_hoi(text_sach, llm_intent=raw_intent)
         validated.append(
             {
                 "task_id": f"t{thu_tu}",
@@ -468,6 +475,7 @@ def chuan_hoa_task_list(
                 "q_main": text_sach,
                 # Toán tử 'or "node1"' điền mặc định khi origin rỗng
                 "origin": origin or "node1",
+                "intent": item_intent,
             }
         )
 
@@ -506,13 +514,59 @@ def xu_ly_mot_task_policy(
     task_id = str(task_item["task_id"])
     order = int(task_item["order"])
     q_main_tho = _chuan_hoa_khoang_trang(str(task_item["q_main"]))
-    # Lọc sạch các thẻ XML điều khiển ra khỏi q_main trước khi đóng gói sang Node 3/6
+    # Lọc sạch các thẻ XML điều khiển ra khỏi q_main trước khi đóng gói sang Node 3/3f/6
     q_main = _lam_sach_the_xml_dieu_khien(q_main_tho)
     # Toán tử 'or "node1"' mặc định nguồn khi thiếu origin
     origin = str(task_item.get("origin") or "node1")
+    task_intent = phan_loai_intent_cau_hoi(q_main, llm_intent=task_item.get("intent"))
     max_policy_chars = int(limits.get("max_policy_chars", 600))
     max_tokens = int(model_cfg.get("max_tokens", 1536))
     retry_cap = int(model_cfg.get("max_tokens_retry_cap", 3072))
+
+    # Nhánh định tuyến Biểu mẫu / Mẫu đơn: KHÔNG cần gọi LLM viết lại q_policy chính sách luật ($0 token, 0ms)
+    if task_intent == INTENT_FORM_TEMPLATE:
+        # Cú pháp :.1f làm tròn thời gian chạy đến 1 chữ số thập phân (ms)
+        elapsed_ms_form = float(f"{(time.perf_counter() - start) * 1000:.1f}")
+        if not q_main:
+            return {
+                "task_id": task_id,
+                "order": order,
+                "q_main": "",
+                "q_policy": "",
+                "origin": origin,
+                "intent": INTENT_FORM_TEMPLATE,
+                "route": "form_template",
+                "status": "invalid_query",
+                "meta": {
+                    "provider": "form_router",
+                    "model": "rule_based",
+                    "fallback": False,
+                    "policy_fallback_used": False,
+                    "missing_facts": [],
+                    "elapsed_ms": elapsed_ms_form,
+                    "error": "Yêu cầu mẫu đơn rỗng sau khi làm sạch ký tự điều khiển.",
+                },
+            }
+        q_form_search = trim_at_word_boundary(f"Biểu mẫu đơn: {q_main}", max_policy_chars)
+        return {
+            "task_id": task_id,
+            "order": order,
+            "q_main": q_main,
+            "q_policy": q_form_search,
+            "origin": origin,
+            "intent": INTENT_FORM_TEMPLATE,
+            "route": "form_template",
+            "status": "ok",
+            "meta": {
+                "provider": "form_router",
+                "model": "rule_based",
+                "fallback": False,
+                "policy_fallback_used": False,
+                "missing_facts": [],
+                "elapsed_ms": elapsed_ms_form,
+                "error": "",
+            },
+        }
 
     # Thoát mọi biến thể thẻ XML nhạy cảm khi đưa vào khung <user_query_item> gửi LLM
     safe_item = _vo_hieu_hoa_the_query(q_main_tho)
@@ -638,6 +692,8 @@ def xu_ly_mot_task_policy(
         "q_main": q_main,
         "q_policy": q_policy,
         "origin": origin,
+        "intent": INTENT_LAW,
+        "route": "law_hybrid",
         "status": status,
         "meta": {
             "provider": provider,
@@ -659,11 +715,13 @@ def _tong_hop_meta_node2(
     error_override: str = "",
     status_override: str = "",
 ) -> dict[str, Any]:
-    """Tổng hợp số liệu thực thi toàn bộ Task List cho node2_meta."""
+    """Tổng hợp số liệu thực thi toàn bộ Task List cho node2_meta (kèm đếm nhánh luật vs mẫu đơn)."""
     ok_count = 0
     failed_count = 0
     fallback_count = 0
     policy_fallback_count = 0
+    form_task_count = 0
+    law_task_count = 0
 
     for pkg in task_packages:
         pkg_meta = pkg.get("meta") or {}
@@ -675,6 +733,10 @@ def _tong_hop_meta_node2(
             fallback_count += 1
         if pkg_meta.get("policy_fallback_used"):
             policy_fallback_count += 1
+        if pkg.get("intent") == INTENT_FORM_TEMPLATE:
+            form_task_count += 1
+        else:
+            law_task_count += 1
 
     if status_override:
         status = status_override
@@ -695,6 +757,8 @@ def _tong_hop_meta_node2(
         "valid_count": len(task_packages),
         "ok_count": ok_count,
         "failed_count": failed_count,
+        "law_task_count": law_task_count,
+        "form_task_count": form_task_count,
         "deduped_count": stats.get("deduped_count", 0),
         "truncated_count": stats.get("truncated_count", 0),
         "dropped_empty_count": stats.get("dropped_empty_count", 0),
