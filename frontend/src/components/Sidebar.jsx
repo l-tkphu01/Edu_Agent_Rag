@@ -1,6 +1,6 @@
 import React from "react";
 import { LAW_DOCS } from "../data/lawDocs";
-import { BrandBookIcon, NotebookCiteIcon, PlusIcon } from "./Icons";
+import { NotebookCiteIcon, PlusIcon } from "./Icons";
 
 export function Sidebar({
   sessions,
@@ -11,7 +11,6 @@ export function Sidebar({
   onDeleteSession,
   onNewChat,
   onOpenCite,
-  onOpenAdmin,
   loggedIn,
   user,
   onOpenLogin,
@@ -23,15 +22,23 @@ export function Sidebar({
 
   return (
     <aside className="sidebar" aria-label="Thanh bên ngữ cảnh và phiên chat">
-      <div className="brand">
-        <div className="brand-mark">
-          <BrandBookIcon />
-        </div>
-        <div>
-          <div className="brand-name">LuậtGD</div>
-          <div className="brand-sub">Trợ lý Luật Giáo dục VN</div>
-        </div>
-      </div>
+      <button
+        type="button"
+        className="brand brand-home-btn"
+        onClick={onNewChat}
+        title="Về trang chủ — Legal Education"
+        aria-label="Về trang chủ Legal Education"
+      >
+        <img
+          src="/logos/legal-education-round-home.svg"
+          alt="Logo Legal Education"
+          className="brand-logo-round"
+        />
+        <span className="brand-text">
+          <span className="brand-name">Legal Education</span>
+          <span className="brand-sub">Luật Giáo dục Việt Nam</span>
+        </span>
+      </button>
 
       <div className="side-action">
         <button type="button" className="btn-new-chat" onClick={onNewChat}>
@@ -151,16 +158,6 @@ export function Sidebar({
         >
           {storageLabel}
         </div>
-        {onOpenAdmin && (
-          <button
-            type="button"
-            className="btn-auth"
-            style={{ width: "100%", marginBottom: 10 }}
-            onClick={onOpenAdmin}
-          >
-            Quản trị Chunking
-          </button>
-        )}
         {loggedIn ? (
           <div className="account-row">
             <div className="avatar">{user.initials}</div>

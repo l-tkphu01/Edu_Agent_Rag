@@ -1,15 +1,98 @@
 const API_BASE = import.meta.env.VITE_API_BASE || "/api";
+const ADMIN_TOKEN_KEY = "edu_rag_admin_token_v1";
 
-async function requestJson(path, options = {}) {
+let unauthorizedHandler = null;
+
+export function setAdminUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === "function" ? fn : null;
+}
+
+export function getStoredAdminToken() {
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredAdminToken(token) {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    }
+  } catch {
+    // Bỏ qua nếu trình duyệt chặn sessionStorage
+  }
+}
+
+async function requestJson(path, options = {}, requiresAuth = true) {
+  const token = requiresAuth ? getStoredAdminToken() : "";
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && requiresAuth && unauthorizedHandler) {
+    setStoredAdminToken("");
+    unauthorizedHandler();
+  }
   if (!res.ok) {
     throw new Error(data.error || `Lỗi máy chủ (${res.status})`);
   }
   return data;
+}
+
+export async function adminLogin({ username, password, secretKey }) {
+  const data = await requestJson(
+    "/admin/auth/login",
+    {
+      method: "POST",
+      body: JSON.stringify({ username, password, secret_key: secretKey }),
+    },
+    false
+  );
+  if (data.access_token) {
+    setStoredAdminToken(data.access_token);
+  }
+  return data;
+}
+
+export async function adminMe() {
+  const token = getStoredAdminToken();
+  if (!token) return null;
+  try {
+    const res = await fetch(`${API_BASE}/admin/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      setStoredAdminToken("");
+      return null;
+    }
+    const data = await res.json().catch(() => ({}));
+    return data.status === "OK" ? data.admin : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function adminLogout() {
+  const token = getStoredAdminToken();
+  setStoredAdminToken("");
+  if (!token) return;
+  try {
+    await fetch(`${API_BASE}/admin/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    // Bỏ qua lỗi mạng khi đăng xuất Admin
+  }
 }
 
 export function fetchAdminOverview() {

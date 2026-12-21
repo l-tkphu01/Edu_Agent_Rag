@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import { AdminApp } from "./components/AdminApp";
 import { LawChatApp } from "./components/LawChatApp";
 
@@ -7,17 +7,17 @@ function isAdminPath() {
 }
 
 export default function App() {
-  const [view, setView] = useState(isAdminPath() ? "admin" : "chat");
-
-  const switchView = (next) => {
-    setView(next);
-    if (typeof window !== "undefined") {
-      window.history.pushState({}, "", next === "admin" ? "/admin" : "/");
-    }
-  };
-
-  if (view === "admin") {
-    return <AdminApp onOpenChat={() => switchView("chat")} />;
+  // Site Admin hoàn toàn tách biệt: chỉ mở khi người quản trị tự truy cập đúng URL /admin
+  if (isAdminPath()) {
+    return (
+      <AdminApp
+        onOpenChat={() => {
+          if (typeof window !== "undefined") {
+            window.location.assign("/");
+          }
+        }}
+      />
+    );
   }
-  return <LawChatApp onOpenAdmin={() => switchView("admin")} />;
+  return <LawChatApp />;
 }

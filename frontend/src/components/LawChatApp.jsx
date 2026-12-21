@@ -19,7 +19,7 @@ import {
   saveCloudSession,
 } from "../services/sessionApi";
 import { ChatMessage } from "./ChatMessage";
-import { BrandBookIcon, DocIcon, MenuIcon, SendIcon, StopIcon } from "./Icons";
+import { DocIcon, MenuIcon, SendIcon, StopIcon } from "./Icons";
 import { LoginModal } from "./LoginModal";
 import { ReferenceDrawer } from "./ReferenceDrawer";
 import { Sidebar } from "./Sidebar";
@@ -91,7 +91,7 @@ function seedDemoSessions() {
   }));
 }
 
-export function LawChatApp({ onOpenAdmin }) {
+export function LawChatApp() {
   const [sessions, setSessions] = useState(() => {
     const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
     const cleaned = pruneExpiredGuestSessions(saved);
@@ -750,7 +750,6 @@ export function LawChatApp({ onOpenAdmin }) {
         onDeleteSession={handleDeleteSession}
         onNewChat={handleNewChat}
         onOpenCite={handleOpenCite}
-        onOpenAdmin={onOpenAdmin}
         loggedIn={loggedIn}
         user={user || { name: "Khách", email: "Lưu cục bộ trên máy", initials: "KH" }}
         onOpenLogin={() => setLoginOpen(true)}
@@ -786,9 +785,11 @@ export function LawChatApp({ onOpenAdmin }) {
           <div className="chat-thread">
             {isEmpty ? (
               <div className="welcome">
-                <div className="welcome-emblem">
-                  <BrandBookIcon size={28} />
-                </div>
+                <img
+                  src="/logos/legal-education-horizontal-brand.svg"
+                  alt="Legal Education — Luật Giáo dục Việt Nam"
+                  className="welcome-brand-banner"
+                />
                 <h2>Bạn cần tra cứu quy định giáo dục nào?</h2>
                 <p>
                   Đặt câu hỏi để tách rõ từng yêu cầu, chỉnh sửa trực tiếp trước khi tra cứu văn

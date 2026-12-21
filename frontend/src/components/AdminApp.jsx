@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  adminLogin,
+  adminLogout,
+  adminMe,
   analyzeDocumentForIngest,
   fetchAdminChunks,
   fetchAdminLogs,
@@ -9,6 +12,7 @@ import {
   fetchScheduledExpiries,
   rollbackAdminBatch,
   runScheduledExpiries,
+  setAdminUnauthorizedHandler,
   submitIngestDecision,
 } from "../services/adminApi";
 import { BrandBookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, DocIcon, PlusIcon } from "./Icons";
@@ -44,6 +48,15 @@ function todayIsoVN() {
 }
 
 export function AdminApp({ onOpenChat }) {
+  // Cổng xác thực Admin riêng biệt (chỉ lưu token trong sessionStorage — đóng tab tự đăng xuất)
+  const [authChecking, setAuthChecking] = useState(true);
+  const [adminUser, setAdminUser] = useState(null);
+  const [loginUser, setLoginUser] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginSecret, setLoginSecret] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+
   const [tab, setTab] = useState("ingest");
   const [overview, setOverview] = useState(null);
   const [pendingList, setPendingList] = useState([]);
@@ -166,16 +179,62 @@ export function AdminApp({ onOpenChat }) {
   }, []);
 
   useEffect(() => {
-    refreshOverview();
-  }, [refreshOverview]);
+    setAdminUnauthorizedHandler(() => {
+      setAdminUser(null);
+      setLoginError("Phiên Admin đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại.");
+    });
+    adminMe().then((info) => {
+      setAdminUser(info);
+      setAuthChecking(false);
+    });
+    return () => setAdminUnauthorizedHandler(null);
+  }, []);
 
   useEffect(() => {
+    if (!adminUser) return;
+    refreshOverview();
+  }, [adminUser, refreshOverview]);
+
+  useEffect(() => {
+    if (!adminUser) return;
     if (tab === "chunks") loadChunks();
     if (tab === "logs") loadLogs();
     if (tab === "review" && !reviewDetail && pendingList.length > 0) {
       loadReviewDetail(pendingList[0].session_id);
     }
-  }, [tab, loadChunks, loadLogs, reviewDetail, pendingList, loadReviewDetail]);
+  }, [adminUser, tab, loadChunks, loadLogs, reviewDetail, pendingList, loadReviewDetail]);
+
+  const handleAdminLoginSubmit = async (e) => {
+    e.preventDefault();
+    setLoginError("");
+    setLoggingIn(true);
+    try {
+      const res = await adminLogin({
+        username: loginUser.trim(),
+        password: loginPassword,
+        secretKey: loginSecret.trim(),
+      });
+      setAdminUser(res.admin);
+      setLoginPassword("");
+      setLoginSecret("");
+      setErrorMsg("");
+    } catch (err) {
+      setLoginError(err.message || "Đăng nhập Admin thất bại.");
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    await adminLogout();
+    setAdminUser(null);
+    setOverview(null);
+    setPendingList([]);
+    setReviewDetail(null);
+    setChunksData({ items: [], total: 0, law_names: [] });
+    setLogsData({ events: [] });
+    setLoginError("");
+  };
 
   const handleUploadFile = (e) => {
     const file = e.target.files?.[0];
@@ -332,6 +391,87 @@ export function AdminApp({ onOpenChat }) {
     logs: "Nhật ký Admin",
   };
 
+  if (authChecking) {
+    return (
+      <div className="admin-shell" style={{ alignItems: "center", justifyContent: "center" }}>
+        <div style={{ fontSize: 13.5, color: "var(--ink-muted)" }}>Đang kiểm tra phiên quản trị…</div>
+      </div>
+    );
+  }
+
+  if (!adminUser) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "var(--bg-app)",
+          padding: 20,
+        }}
+      >
+        <form
+          onSubmit={handleAdminLoginSubmit}
+          className="modal-card"
+          style={{ width: "100%", maxWidth: 420, boxShadow: "0 16px 40px rgba(15, 23, 42, 0.1)" }}
+        >
+          <div>
+            <h3 style={{ margin: 0 }}>Cổng Quản Trị Hệ Thống</h3>
+            <div style={{ fontSize: 12.6, color: "var(--ink-muted)", marginTop: 4 }}>
+              Trang riêng biệt dành cho Admin nạp và duyệt văn bản luật (yêu cầu đủ Tài khoản, Mật khẩu và Secret Key).
+            </div>
+          </div>
+
+          <label className="field">
+            Tài khoản Admin
+            <input
+              type="text"
+              autoComplete="username"
+              value={loginUser}
+              placeholder="ADMIN_USERNAME"
+              onChange={(e) => setLoginUser(e.target.value)}
+              required
+            />
+          </label>
+          <label className="field">
+            Mật khẩu Admin
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={loginPassword}
+              placeholder="ADMIN_PASSWORD"
+              onChange={(e) => setLoginPassword(e.target.value)}
+              required
+            />
+          </label>
+          <label className="field">
+            Admin Secret Key
+            <input
+              type="password"
+              autoComplete="off"
+              value={loginSecret}
+              placeholder="ADMIN_SECRET_KEY"
+              onChange={(e) => setLoginSecret(e.target.value)}
+              required
+            />
+          </label>
+
+          {loginError && <div className="admin-error">{loginError}</div>}
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
+            <button type="button" className="btn-sm" onClick={onOpenChat}>
+              Về trang chủ
+            </button>
+            <button type="submit" className="btn-sm ok" disabled={loggingIn}>
+              {loggingIn ? "Đang xác thực…" : "Đăng nhập Admin"}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="admin-shell">
       <aside className="sidebar" aria-label="Điều hướng quản trị chunking">
@@ -395,6 +535,27 @@ export function AdminApp({ onOpenChat }) {
         </nav>
 
         <div className="side-footer">
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--ink-muted)",
+              padding: "6px 8px",
+              marginBottom: 8,
+              borderRadius: 8,
+              background: "var(--bg-app)",
+              border: "1px solid var(--line)",
+            }}
+          >
+            Admin: <strong style={{ color: "var(--ink)" }}>{adminUser.username}</strong>
+          </div>
+          <button
+            type="button"
+            className="admin-switch-btn"
+            style={{ marginBottom: 6, color: "#b91c1c" }}
+            onClick={handleAdminLogout}
+          >
+            <span>Đăng xuất Admin</span>
+          </button>
           <button type="button" className="admin-switch-btn" onClick={onOpenChat}>
             <ChevronLeftIcon size={14} />
             <span>Về giao diện hỏi đáp</span>
