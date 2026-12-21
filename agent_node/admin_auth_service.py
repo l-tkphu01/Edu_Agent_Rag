@@ -25,8 +25,8 @@ from auth_service import hash_password, hash_token, verify_password
 
 _ADMIN_USER_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 ADMIN_SESSION_TTL_SEC = 12 * 3600   # Phiên Admin ngắn hạn 12 giờ
-ADMIN_MIN_PASSWORD_LEN = 10         # Mật khẩu Admin tối thiểu 10 ký tự
-ADMIN_MIN_SECRET_LEN = 16           # Secret Key Admin tối thiểu 16 ký tự
+ADMIN_MIN_PASSWORD_LEN = 1          # Cho phép người vận hành tự đặt mật khẩu trong .env (chỉ cấm rỗng)
+ADMIN_MIN_SECRET_LEN = 1            # Cho phép người vận hành tự đặt Secret Key trong .env (chỉ cấm rỗng)
 ADMIN_MAX_FAIL_ATTEMPTS = 5         # Khóa tạm sau 5 lần đăng nhập Admin sai
 ADMIN_LOCK_WINDOW_SEC = 15 * 60     # Cửa sổ khóa brute-force 15 phút
 

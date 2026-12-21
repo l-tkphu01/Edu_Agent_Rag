@@ -79,10 +79,10 @@ def test_tc02_no_default_admin_and_strength_check() -> None:
                 raised_503 = True
             assert raised_503 is True
 
-        # Mật khẩu hoặc Secret Key quá ngắn phải bị từ chối
+        # Thiếu mật khẩu hoặc Secret Key (chuỗi rỗng) phải bị từ chối
         with mock.patch.dict(
             os.environ,
-            {"ADMIN_USERNAME": "boss", "ADMIN_PASSWORD": "short", "ADMIN_SECRET_KEY": "too-short"},
+            {"ADMIN_USERNAME": "boss", "ADMIN_PASSWORD": "", "ADMIN_SECRET_KEY": ""},
             clear=False,
         ):
             assert adm.sync_from_env() is False
