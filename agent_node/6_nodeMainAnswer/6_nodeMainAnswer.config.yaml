@@ -34,8 +34,9 @@ verifier_model:
   response_format: json_mode
 
 # Model tổng hợp sau khi Agentic Gate xác nhận đã xong đủ N/N câu trong List (OpenRouter DeepSeek)
+# Tắt mặc định để tránh Summarize kép với Node 10a (vẫn trả đủ schema summary tất định; bật true nếu cần LLM Summarize)
 summary_model:
-  enabled: true
+  enabled: false
   provider: openrouter
   model_name: deepseek/deepseek-v4.1-flash-1214
   api_address: https://openrouter.ai/api/v1

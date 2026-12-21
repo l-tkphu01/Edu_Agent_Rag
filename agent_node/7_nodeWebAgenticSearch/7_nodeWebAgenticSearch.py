@@ -19,16 +19,55 @@ import html
 import json
 import os
 import re
+import sys
 import time
 import requests
 import yaml
 
 NODE_DIR = Path(__file__).parent
 NODE_STEM = NODE_DIR.name  # Tên thư mục node: "7_nodeWebAgenticSearch"
-_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_\-]{20,}|[?&]key=)")
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_INJECTION_TAG_RE = re.compile(r"(?i)(</?(?:web_context|source_doc|user_question|system|assistant)(?:\s[^>]*)?>)")
+
+# Bảo đảm nạp được backend_utils dùng chung khi module bị import động qua importlib
+_AGENT_NODE_DIR = str(NODE_DIR.parent)
+if _AGENT_NODE_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_NODE_DIR)
+
+from backend_utils import (
+    SECRET_PATTERN,
+    coerce_str_list,
+    escape_xml_attr,
+    escape_xml_tags,
+    extract_ai_content,
+    is_timeout_error,
+    is_transient_network_error,
+    normalize_vn_text,
+    parse_int_safe,
+    validate_safe_url,
+)
+
+# Dùng chung biểu thức phát hiện API key (sk-or-v1-, sk-proj-, pplx-, AIza..., ?key=) từ backend_utils
+_SECRET_PATTERN = SECRET_PATTERN
+# Xóa trọn khối <script>...</script> và <style>...</style> trước khi lọc thẻ HTML để tránh rò payload
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>")
+# Chỉ khớp thẻ HTML thật bắt đầu bằng chữ cái (bảo toàn điều kiện toán học '< 2 triệu ... > 10m2' trong văn bản luật)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?/?>")
+# Tên miền DNS chuẩn RFC 1123 (chặn ký tự lạ, %2f, khoảng trắng trong hostname)
+_DNS_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+# Bảng giải mã chuỗi escape JSON trong 1 lượt quét duy nhất (tránh lỗi thứ tự giữa \\ và \n/\t)
+_JSON_ESC_MAP: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 _MAX_QUERY_CHARS = 300
+_MAX_TITLE_CHARS = 300
 LEGAL_DISCLAIMER = "Lưu ý: Thông tin mang tính tham khảo từ nguồn web đã lọc, không phải tư vấn pháp lý chính thức."
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -50,54 +89,49 @@ DEFAULT_SYSTEM_PROMPT = (
 
 
 def _loc_moc_trich_dan_hop_le(answer_text: str, total_sources: int) -> str:
-    """Giữ đúng các mốc [1]..[N] hợp lệ ngay sau câu và xóa mọi mốc vượt ngoài phạm vi nguồn."""
+    """Giữ đúng các mốc [1]..[N] hợp lệ ngay sau câu và xóa mọi mốc ảo (kể cả [100], [999])."""
     # Toán tử 'or ""' tránh None khi LLM trả chuỗi rỗng
     chuoi = str(answer_text or "")
-    # Nếu không có nguồn nào thì xóa sạch toàn bộ mốc [số]
+    # Nếu không có nguồn nào thì xóa sạch toàn bộ mốc [số] từ 1 đến 4 chữ số
     if total_sources <= 0:
-        return re.sub(r"\s*\[\d{1,2}\]", "", chuoi).strip()
+        return re.sub(r"\s*\[\d{1,4}\]", "", chuoi).strip()
 
     def _thay_moc(khop: re.Match[str]) -> str:
-        """Kiểm tra chỉ số trong dấu [n]; hợp lệ thì giữ nguyên, sai thì xóa bỏ."""
+        """Kiểm tra chỉ số trong dấu [n]; hợp lệ thì giữ nguyên, ngoài biên thì xóa bỏ."""
         so = int(khop.group(1))
         # Chỉ chấp nhận số thứ tự nằm đúng khoảng 1..total_sources
         if 1 <= so <= total_sources:
             return f"[{so}]"
         return ""
 
-    ket_qua = re.sub(r"\[(\d{1,2})\]", _thay_moc, chuoi)
+    ket_qua = re.sub(r"\[(\d{1,4})\]", _thay_moc, chuoi)
     return re.sub(r"[ \t]{2,}", " ", ket_qua).strip()
 
 
 def _kiem_tra_url_an_toan(url: str, ten_truong: str) -> str:
-    """Bảo đảm URL cấu hình chỉ dùng https:// hoặc localhost theo RULES.md."""
+    """Kiểm tra URL cấu hình an toàn qua validate_safe_url dùng chung (chặn localhost.evil.com, @, IP metadata)."""
     # Toán tử 'or ""' tránh None khi đọc URL cấu hình
     chuoi = str(url or "").strip()
-    # Nếu rỗng thì cho qua để kiểm tra sau
+    # Nếu trường cấu hình để trống thì trả rỗng (hàm gọi API sẽ kiểm tra bắt buộc khi thực thi)
     if not chuoi:
         return ""
-    # Toán tử 'or' kiểm tra giao thức https hoặc địa chỉ cục bộ an toàn
-    if not (
-        chuoi.startswith("https://")  # Cho phép HTTPS chuẩn
-        or chuoi.startswith("http://localhost")
-        or chuoi.startswith("http://127.0.0.1")
-    ):
-        raise ValueError(f"{ten_truong} không an toàn: {chuoi}")
-    return chuoi
+    return validate_safe_url(chuoi, field_name=ten_truong)
 
 
 def load_config() -> dict[str, Any]:
     """Đọc cấu hình Node 7 và kiểm tra chống lộ API key / URL không an toàn."""
     config_path = NODE_DIR / f"{NODE_STEM}.config.yaml"
     raw = config_path.read_text(encoding="utf-8")
-    # Chặn tuyệt đối việc dán API key thật vào file YAML
-    if _SECRET_PATTERN.search(raw):
+    # Chặn tuyệt đối việc dán API key thật vào file YAML (bao gồm sk-or-v1-, sk-proj-, pplx-, AIza...)
+    if SECRET_PATTERN.search(raw):
         raise ValueError(f"Phát hiện khả năng lộ API key trong {config_path.name}. Chỉ dùng api_key_env!")
     cfg = yaml.safe_load(raw)
-    # Toán tử 'or {}' tránh lỗi khi thiếu nhánh search hoặc model trong YAML
+    # Toán tử 'or {}' tránh lỗi khi thiếu nhánh search, model hoặc fallback_model trong YAML
     _kiem_tra_url_an_toan((cfg.get("search") or {}).get("api_address", ""), "search.api_address")
-    # Toán tử 'or {}' tránh lỗi khi thiếu nhánh model trong YAML
     _kiem_tra_url_an_toan((cfg.get("model") or {}).get("api_address", ""), "model.api_address")
+    fb_cfg = cfg.get("fallback_model") or cfg.get("deepseek_fallback") or {}
+    if isinstance(fb_cfg, dict) and fb_cfg.get("api_address"):
+        _kiem_tra_url_an_toan(fb_cfg.get("api_address", ""), "fallback_model.api_address")
     return cfg
 
 
@@ -124,36 +158,52 @@ def get_allowed_domains(cfg: dict[str, Any]) -> tuple[list[str], list[str], list
 
 
 def append_latest_tag(query: str, suffix: str = "[MỚI NHẤT]") -> str:
-    """Chuẩn hóa câu truy vấn đã qua phân loại và luôn nối hậu tố [MỚI NHẤT] đúng 1 lần."""
-    # Toán tử 'or ""' tránh None trước khi gộp khoảng trắng
-    sach = re.sub(r"\s+", " ", str(query or "")).strip()
-    # Cắt ngắn an toàn tránh lạm dụng độ dài câu hỏi gửi tới API ngoài
-    if len(sach) > _MAX_QUERY_CHARS:
-        # Cú pháp [:_MAX_QUERY_CHARS] giữ đúng giới hạn ký tự cho phép
-        sach = sach[:_MAX_QUERY_CHARS].strip()
-    # Trả rỗng nếu câu hỏi đầu vào không còn nội dung
-    if not sach:
+    """Chuẩn hóa NFC câu truy vấn, gỡ tag trùng, chặn query rỗng/chỉ có tag và nối hậu tố đúng 1 lần."""
+    # Chuẩn hóa Unicode NFC, loại ký tự điều khiển và gộp khoảng trắng thừa
+    sach_goc = normalize_vn_text(query, collapse_ws=True)
+    # Chuẩn hóa hậu tố; dùng mặc định '[MỚI NHẤT]' khi suffix rỗng hoặc chỉ chứa khoảng trắng
+    tag = normalize_vn_text(suffix, collapse_ws=True) or "[MỚI NHẤT]"
+    tag_re = re.compile(re.escape(tag), flags=re.IGNORECASE)
+    cac_khop = list(tag_re.finditer(sach_goc))
+    # Toán tử if/else giữ nguyên cách viết hoa/thường của tag sẵn có (VD: '[mới nhất]') nếu có đúng 1 lần
+    tag_dung = cac_khop[-1].group(0) if len(cac_khop) == 1 else tag
+    # Gỡ sạch mọi bản sao hậu tố trước để kiểm tra nội dung câu hỏi thật và tránh cắt đứt giữa tag
+    noi_dung = re.sub(r"\s+", " ", tag_re.sub(" ", sach_goc)).strip()
+    # Từ chối ngay câu hỏi rỗng hoặc chỉ chứa duy nhất '[MỚI NHẤT]'
+    if not noi_dung:
         return ""
-    # Toán tử 'or "[MỚI NHẤT]"' giữ hậu tố mặc định nếu caller truyền rỗng
-    tag = str(suffix or "[MỚI NHẤT]").strip()
-    # Chỉ nối hậu tố nếu câu hỏi chưa chứa cụm [mới nhất] (không phân biệt hoa thường)
-    if tag.lower() not in sach.lower():
-        return f"{sach} {tag}"
-    return sach
+    # Tính ngân sách tối đa cho nội dung sao cho tổng độ dài sau khi nối tag <= _MAX_QUERY_CHARS (300)
+    ngan_sach = max(1, _MAX_QUERY_CHARS - len(tag_dung) - 1)
+    if len(noi_dung) > ngan_sach:
+        # Cú pháp [:ngan_sach] cắt gọn phần nội dung mà không bao giờ cắt gãy hậu tố [MỚI NHẤT]
+        noi_dung = noi_dung[:ngan_sach].strip()
+    return f"{noi_dung} {tag_dung}"
 
 
 def _match_allowed_domain(raw_url: str, official: list[str], reference: list[str]) -> tuple[str, str]:
-    """Đối chiếu nghiêm ngặt hostname URL với allowlist 5 domain; trả (domain, tier) hoặc ('', '')."""
-    # Giải mã URL an toàn để chặn domain giả mạo kiểu vbpl.vn.evil.com hoặc javascript:
-    try:
-        # Toán tử 'or ""' tránh None khi giải mã URL
-        parsed = urlparse(str(raw_url or "").strip())
-    except Exception:
+    """Đối chiếu nghiêm ngặt hostname URL với allowlist 5 domain (chống WHATWG '\\', '@', CRLF, host bẩn)."""
+    # Toán tử 'or ""' tránh None trước khi cắt khoảng trắng
+    cleaned = str(raw_url or "").strip()
+    # Từ chối ngay URL rỗng hoặc chứa backslash / ký tự điều khiển gây lệch parser giữa urllib và trình duyệt
+    if not cleaned or any(ch in cleaned for ch in ("\\", "\r", "\n", "\t", "\x00")):
         return ("", "")
+    # Giải mã URL an toàn, bắt cả lỗi cú pháp IPv6 và cổng không hợp lệ
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return ("", "")
+    # Cấm tuyệt đối userinfo (@) để chặn giả mạo kiểu evil.com@vbpl.vn
+    if parsed.username is not None or parsed.password is not None:
+        return ("", "")
+    scheme = (parsed.scheme or "").lower()
     # Chỉ cho phép giao thức http/https hợp lệ và phải có hostname rõ ràng
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if scheme not in ("http", "https") or not parsed.hostname:
         return ("", "")
     host = parsed.hostname.lower().rstrip(".")
+    # Yêu cầu hostname khớp chuẩn DNS RFC 1123 (chặn %2f, khoảng trắng, ký tự đặc biệt)
+    if not _DNS_HOST_RE.match(host):
+        return ("", "")
     # Kiểm tra nhóm nguồn chính thống trước
     for dom in official:
         # Toán tử 'or' chấp nhận đúng domain gốc hoặc subdomain hợp lệ
@@ -168,12 +218,49 @@ def _match_allowed_domain(raw_url: str, official: list[str], reference: list[str
 
 
 def _chuan_hoa_url(raw_url: str) -> str:
-    """Xóa fragment #... và dấu '/' dư ở cuối để khử trùng URL chính xác."""
-    # Toán tử 'or ""' tránh None khi tách thành phần URL
-    parsed = urlparse(str(raw_url or "").strip())
+    """Chuẩn hóa URL an toàn: bỏ fragment, dấu '/' dư, port mặc định (:443/:80), dấu '.' cuối host; chặn URL lỗi."""
+    # Toán tử 'or ""' tránh None trước khi cắt khoảng trắng
+    cleaned = str(raw_url or "").strip()
+    # Từ chối ngay URL rỗng hoặc chứa backslash / ký tự điều khiển
+    if not cleaned or any(ch in cleaned for ch in ("\\", "\r", "\n", "\t", "\x00")):
+        return ""
+    # Bắt ValueError khi gặp URL IPv6 hoặc cổng sai cú pháp (không để crash toàn luồng)
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    # Chặn scheme lạ và cấm tuyệt đối userinfo (@)
+    if scheme not in ("http", "https") or parsed.username is not None or parsed.password is not None:
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    # Yêu cầu hostname hợp lệ chuẩn DNS
+    if not host or not _DNS_HOST_RE.match(host):
+        return ""
+    # Gỡ port mặc định (:443 cho https, :80 cho http) để khử trùng URL đồng nhất
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
     # Toán tử 'or "/"' giữ đường dẫn gốc khi path rỗng
     path_sach = parsed.path.rstrip("/") or "/"
-    return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), path_sach, "", parsed.query, ""))
+    return urlunparse((scheme, netloc, path_sach, "", parsed.query, ""))
+
+
+def _lam_sach_van_ban_web(raw_val: Any) -> str:
+    """Xóa trọn khối <script>/<style>, gỡ thẻ HTML thật (giữ nguyên '< 2 triệu ... > 10m2') và thoát thẻ XML nhạy cảm."""
+    # Toán tử 'or ""' tránh None hoặc số 0 khi đọc text từ kết quả tìm kiếm
+    raw_str = str(raw_val or "")
+    # Giải mã HTML entities trước để lộ các thẻ bị ẩn dạng &lt;web_context&gt;
+    unescaped = html.unescape(raw_str)
+    # Xóa trọn nội dung bên trong <script> và <style> để không lọt mã JS/CSS vào prompt
+    no_script = _SCRIPT_STYLE_RE.sub(" ", unescaped)
+    # Chỉ xóa thẻ HTML thật có tên thẻ bắt đầu bằng chữ cái (bảo toàn toán tử so sánh pháp lý '<' và '>')
+    no_html = _HTML_TAG_RE.sub(" ", no_script)
+    # Thoát các thẻ XML nhạy cảm còn sót lại và chuẩn hóa NFC
+    safe_xml = escape_xml_tags(no_html)
+    return re.sub(r"\s+", " ", safe_xml).strip()
 
 
 def clean_search_results(
@@ -200,30 +287,33 @@ def clean_search_results(
         if not matched_dom:
             continue
         canon_url = _chuan_hoa_url(url_goc)
-        # Bỏ qua nếu URL đã xuất hiện trước đó
-        if canon_url in seen_urls:
+        if not canon_url:
             continue
-        seen_urls.add(canon_url)
+        # Khóa khử trùng bỏ qua khác biệt http/https (cùng host/path/query chỉ giữ bản đầu tiên)
+        dedup_key = canon_url.split("://", 1)[-1]
+        # Bỏ qua nếu URL đã xuất hiện trước đó
+        if dedup_key in seen_urls:
+            continue
 
-        # Toán tử 'or ""' tránh None trước khi giải mã HTML tiêu đề
-        title_raw = html.unescape(str(item.get("title") or ""))
-        title_sach = re.sub(r"\s+", " ", _HTML_TAG_RE.sub(" ", title_raw)).strip()
-        # Toán tử 'or ""' tránh None trước khi làm sạch nội dung snippet
-        snip_raw = html.unescape(str(item.get("snippet") or ""))
-        snip_no_html = _HTML_TAG_RE.sub(" ", snip_raw)
-        # Thoát các thẻ XML nhạy cảm để phòng thủ Indirect Prompt Injection
-        snip_safe = _INJECTION_TAG_RE.sub("", snip_no_html)
-        snip_sach = re.sub(r"\s+", " ", snip_safe).strip()
-        # Loại bỏ kết quả không có nội dung snippet hữu ích
+        title_sach = _lam_sach_van_ban_web(item.get("title"))
+        # Giới hạn độ dài tiêu đề tối đa 300 ký tự chống phình token/DoS
+        if len(title_sach) > _MAX_TITLE_CHARS:
+            # Cú pháp [:_MAX_TITLE_CHARS] cắt gọn tiêu đề quá dài
+            title_sach = title_sach[:_MAX_TITLE_CHARS].strip()
+
+        snip_sach = _lam_sach_van_ban_web(item.get("snippet"))
+        # Loại bỏ kết quả không có nội dung snippet hữu ích (đặt TRƯỚC seen_urls.add để không đầu độc bộ khử trùng)
         if not snip_sach:
             continue
+        seen_urls.add(dedup_key)
+
         # Giới hạn độ dài từng snippet tránh phình token cho LLM
         if len(snip_sach) > max_snippet_chars:
             # Cú pháp [:max_snippet_chars] cắt gọn đoạn trích quá dài
             snip_sach = snip_sach[:max_snippet_chars].strip() + "…"
 
         # Toán tử 'or ""' giữ chuỗi rỗng nếu kết quả không có ngày đăng / cập nhật
-        date_str = str(item.get("last_updated") or item.get("date") or "").strip()
+        date_str = normalize_vn_text(item.get("last_updated") or item.get("date") or "", collapse_ws=True)
         cleaned.append(
             {
                 # Toán tử 'or matched_dom' dùng tên miền làm tiêu đề dự phòng nếu trang thiếu title
@@ -254,7 +344,7 @@ def call_perplexity_search_api(
     cfg: dict[str, Any],
     api_key: str = "",
 ) -> dict[str, Any]:
-    """Gọi trực tiếp Perplexity Search API (POST /search) kèm bộ lọc domain, ngôn ngữ vi và quốc gia VN."""
+    """Gọi trực tiếp Perplexity Search API (POST /search) kèm kiểm tra URL an toàn, retry mạng & bọc RuntimeError."""
     # Toán tử 'or {}' tránh None khi thiếu nhánh search trong config
     search_cfg = cfg.get("search") or {}
     # Toán tử 'or' đặt tên biến env mặc định khi YAML không khai báo
@@ -269,38 +359,75 @@ def call_perplexity_search_api(
 
     official, reference, allowed = get_allowed_domains(cfg)
     _ = (official, reference)
-    # Toán tử 'or' đặt URL Search API chuẩn nếu YAML không ghi đè
-    endpoint = str(search_cfg.get("api_address") or "https://api.perplexity.ai/search").strip()
+    # Kiểm tra an toàn URL đích ngay tại thời điểm gọi để tuyệt đối không gửi Bearer token qua HTTP không an toàn
+    raw_endpoint = str(search_cfg.get("api_address") or "https://api.perplexity.ai/search").strip()
+    endpoint = validate_safe_url(raw_endpoint, field_name="search.api_address")
+
     payload = {
         "query": query,
-        "max_results": int(search_cfg.get("max_results", 8)),
-        "max_tokens_per_page": int(search_cfg.get("max_tokens_per_page", 1024)),
+        "max_results": parse_int_safe(search_cfg.get("max_results"), 8),
+        "max_tokens_per_page": parse_int_safe(search_cfg.get("max_tokens_per_page"), 1024),
         "search_domain_filter": allowed,
         # Toán tử 'or ["vi"]' đặt ngôn ngữ tiếng Việt mặc định khi config rỗng
         "search_language_filter": list(search_cfg.get("search_language_filter") or ["vi"]),
         # Toán tử 'or "VN"' đặt quốc gia Việt Nam mặc định khi config rỗng
         "country": str(search_cfg.get("country") or "VN"),
     }
-    resp = requests.post(
-        endpoint,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=float(search_cfg.get("timeout_sec", 25)),
-    )
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    timeout_sec = float(search_cfg.get("timeout_sec", 25))
+
+    resp = None
+    # Thử tối đa 2 lần nếu gặp lỗi đứt kết nối mạng thoáng qua (không retry khi timeout hoặc lỗi 4xx)
+    for attempt in range(2):
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
+            break
+        except requests.RequestException as req_err:
+            if attempt == 0 and is_transient_network_error(req_err):
+                time.sleep(0.3)
+                continue
+            # Bọc mọi lỗi timeout/kết nối mạng thành RuntimeError để server.py trả 503 thay vì 500
+            raise RuntimeError(f"Lỗi kết nối/timeout khi gọi Perplexity Search API: {req_err}") from req_err
+
+    assert resp is not None
     # Ném lỗi rõ mã HTTP khi Perplexity API từ chối (401 sai key, 429 hết quota, 400 tham số sai...)
     if resp.status_code >= 400:
         # Cú pháp [:240] cắt gọn nội dung lỗi HTTP
         raise RuntimeError(f"Perplexity Search API lỗi HTTP {resp.status_code}: {resp.text[:240]}")
-    return resp.json()
+
+    # Bọc lỗi giải mã JSON (VD: proxy trả 200 HTML) thành RuntimeError để server.py không nhầm thành HTTP 400
+    try:
+        data = resp.json()
+    except (ValueError, json.JSONDecodeError) as parse_err:
+        raise RuntimeError(f"Perplexity Search API trả về phản hồi không phải JSON hợp lệ: {parse_err}") from parse_err
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Perplexity Search API trả về dữ liệu JSON không phải đối tượng dict.")
+    return data
+
+
+def _giai_ma_chuoi_escape_json(raw_fragment: str) -> str:
+    """Giải mã an toàn các chuỗi escape (\\\", \\\\, \\n, \\t...) trong đoạn answer_text bị cắt cụt."""
+    # Thử giải mã chuẩn bằng json.loads trước
+    try:
+        return json.loads(f'"{raw_fragment}"').strip()
+    except json.JSONDecodeError:
+        # Khi đoạn cắt cụt chứa newline thật hoặc escape dở ở cuối, giải mã 1 lượt qua bảng _JSON_ESC_MAP
+        return re.sub(
+            r'\\(["\\/bfnrt])',
+            # lambda ánh xạ từng chuỗi escape về đúng ký tự tương ứng mà không làm hỏng \\n
+            lambda m: _JSON_ESC_MAP[m.group(1)],
+            raw_fragment,
+        ).strip()
 
 
 def _boc_json_llm(raw_text: str) -> dict[str, Any]:
-    """Bóc tách đối tượng JSON từ phản hồi LLM (chịu được khối markdown ```json ... ```)."""
+    """Bóc tách đối tượng JSON từ phản hồi LLM (chịu markdown fence và cứu sạch nội dung bị cắt cụt)."""
     # Toán tử 'or ""' tránh None khi LLM trả content rỗng
-    chuoi = str(raw_text or "").strip()
+    chuoi = normalize_vn_text(raw_text).strip()
     # Thử giải mã trực tiếp JSON trước
     try:
         obj = json.loads(chuoi)
@@ -309,45 +436,92 @@ def _boc_json_llm(raw_text: str) -> dict[str, Any]:
             return obj
     except json.JSONDecodeError:
         pass
-    # Thử tìm cặp dấu ngoặc nhọn ngoài cùng nếu LLM bọc thêm văn bản phụ
-    start = chuoi.find("{")
-    end = chuoi.rfind("}")
-    # Chỉ cắt đoạn JSON khi phát hiện cặp dấu ngoặc hợp lệ
-    if start != -1 and end > start:
-        # Cố gắng giải mã đoạn chuỗi giữa dấu { đầu và } cuối
+
+    # Gỡ bỏ vỏ markdown fence ```json ... ``` (kể cả khi bị cắt cụt chưa có dấu ``` đóng)
+    chuoi_sach = re.sub(r"^\s*```(?:json)?\s*", "", chuoi, flags=re.IGNORECASE)
+    chuoi_sach = re.sub(r"\s*```\s*$", "", chuoi_sach).strip()
+
+    # Thử tìm đối tượng JSON hoàn chỉnh bằng JSONDecoder.raw_decode
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = chuoi_sach.find("{", pos)
+        if idx == -1:
+            break
         try:
-            # Cú pháp [start : end + 1] cắt đúng đoạn JSON nằm giữa dấu { đầu và } cuối
-            obj = json.loads(chuoi[start : end + 1])
+            obj, _ = decoder.raw_decode(chuoi_sach, idx)
             # Chỉ trả về nếu kết quả là dict hợp lệ
             if isinstance(obj, dict):
                 return obj
         except json.JSONDecodeError:
             pass
-    # Chống lộ chuỗi JSON thô lên giao diện khi model bị cắt cụt max_tokens hoặc gãy dấu ngoặc
-    if chuoi.startswith("{") and ('"answer_text"' in chuoi or '"answer_status"' in chuoi):
-        match_text = re.search(r'"answer_text"\s*:\s*"((?:\\.|[^"\\])*)', chuoi, flags=re.DOTALL)
-        # Cố gắng cứu phần nội dung đã sinh trọn trong trường answer_text nếu tách được
-        if match_text:
-            # Giải mã escape JSON an toàn; nếu gãy ký tự escape cuối thì giữ nguyên chuỗi đã cắt gọn
-            try:
-                recovered = json.loads(f'"{match_text.group(1)}"')
-            except json.JSONDecodeError:
-                recovered = match_text.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
-            # Chỉ trả nội dung đã cứu khi đủ dài (> 20 ký tự), kèm ghi chú cảnh báo bị cắt ngắn
-            if len(recovered.strip()) > 20:
-                return {
-                    "answer_status": "partial",
-                    "answer_text": recovered.strip(),
-                    "cited_urls": [],
-                    "missing_info_note": "Phản hồi tổng hợp web bị ngắt giữa chừng; bạn có thể bấm Chọn câu tìm web để thử lại.",
-                }
-        return {
-            "answer_status": "partial",
-            "answer_text": "Phản hồi tổng hợp từ nguồn web bị gián đoạn định dạng JSON. Vui lòng thử tra cứu lại câu này.",
-            "cited_urls": [],
-            "missing_info_note": "Phản hồi JSON từ model không đầy đủ.",
-        }
-    return {"answer_status": "partial", "answer_text": chuoi, "cited_urls": [], "missing_info_note": ""}
+        pos = idx + 1
+
+    # Chống rò chuỗi JSON thô lên UI khi model bị cắt cụt (kể cả bọc ```json hoặc có câu dẫn mở đầu)
+    brace_idx = chuoi_sach.find("{")
+    if brace_idx != -1:
+        # Cú pháp [brace_idx:] lấy phần bắt đầu từ dấu '{' đầu tiên để dò JSON cắt cụt
+        doan_json = chuoi_sach[brace_idx:]
+        if '"answer_text"' in doan_json or '"answer_status"' in doan_json:
+            match_text = re.search(r'"answer_text"\s*:\s*"((?:\\.|[^"\\])*)', doan_json, flags=re.DOTALL)
+            # Cố gắng cứu phần nội dung đã sinh trọn trong trường answer_text nếu tách được
+            if match_text:
+                recovered = _giai_ma_chuoi_escape_json(match_text.group(1))
+                # Chỉ trả nội dung đã cứu khi đủ dài (> 20 ký tự), kèm ghi chú cảnh báo bị cắt ngắn
+                if len(recovered) > 20:
+                    return {
+                        "answer_status": "partial",
+                        "answer_text": recovered,
+                        "cited_urls": [],
+                        "missing_info_note": "Phản hồi tổng hợp web bị ngắt giữa chừng; bạn có thể bấm Chọn câu tìm web để thử lại.",
+                    }
+            return {
+                "answer_status": "partial",
+                "answer_text": "Phản hồi tổng hợp từ nguồn web bị gián đoạn định dạng JSON. Vui lòng thử tra cứu lại câu này.",
+                "cited_urls": [],
+                "missing_info_note": "Phản hồi JSON từ model không đầy đủ.",
+            }
+    return {"answer_status": "partial", "answer_text": chuoi_sach, "cited_urls": [], "missing_info_note": ""}
+
+
+def _goi_deepseek_fallback(
+    fallback_cfg: dict[str, Any],
+    messages: list[tuple[str, str]],
+    max_tokens: int,
+) -> Any:
+    """Gọi model dự phòng DeepSeek Platform khi OpenRouter primary quá timeout hoặc đứt kết nối."""
+    # Kiểm tra an toàn URL đích của DeepSeek fallback trước khi gửi API key
+    raw_fb_url = str(fallback_cfg.get("api_address") or "https://api.deepseek.com").strip()
+    fb_url = validate_safe_url(raw_fb_url, field_name="fallback_model.api_address")
+    # Toán tử 'or' lấy tên biến env mặc định của DeepSeek Platform
+    fb_key_env = str(fallback_cfg.get("api_key_env") or "DEEPSEEK_API_KEY")
+    # Toán tử 'or ""' tránh None khi đọc khóa DeepSeek từ môi trường
+    fb_api_key = (os.getenv(fb_key_env) or "").strip()
+    # Nếu thiếu khóa dự phòng thì báo RuntimeError rõ ràng để server.py trả 503
+    if not fb_api_key:
+        raise RuntimeError(
+            f"OpenRouter quá thời gian/lỗi kết nối và máy chủ chưa cấu hình {fb_key_env} cho DeepSeek fallback."
+        )
+
+    from langchain_deepseek import ChatDeepSeek
+
+    # Bọc lỗi mạng/timeout của chính fallback thành RuntimeError
+    try:
+        client = ChatDeepSeek(
+            # Toán tử 'or "deepseek-chat"' đặt tên model dự phòng mặc định
+            model=str(fallback_cfg.get("model_name") or "deepseek-chat"),
+            api_base=fb_url,
+            api_key=fb_api_key,
+            temperature=float(fallback_cfg.get("temperature", 0.0)),
+            max_tokens=int(max_tokens),
+            top_p=float(fallback_cfg.get("top_p", 1.0)),
+            timeout=float(fallback_cfg.get("timeout_sec", 45)),
+            max_retries=parse_int_safe(fallback_cfg.get("max_retries"), 1),
+            model_kwargs={"response_format": {"type": "json_object"}},
+        )
+        return client.invoke(messages)
+    except Exception as fb_err:
+        raise RuntimeError(f"Model dự phòng DeepSeek tổng hợp web thất bại: {fb_err}") from fb_err
 
 
 def _call_synthesis_llm(
@@ -356,74 +530,107 @@ def _call_synthesis_llm(
     cfg: dict[str, Any],
     llm_runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Dùng OpenRouter DeepSeek (cùng chuẩn Node 6) để tổng hợp câu trả lời chỉ từ snippet đã lọc."""
+    """Dùng OpenRouter DeepSeek (có fallback DeepSeek Platform, retry đứt mạng & retry length) tổng hợp câu trả lời web."""
     # Toán tử 'or {}' tránh None khi thiếu nhánh model trong config
     model_cfg = cfg.get("model") or {}
+    # Hỗ trợ cả khóa fallback_model chuẩn Node 6 lẫn bí danh deepseek_fallback / model.fallback
+    raw_fb = cfg.get("fallback_model") or cfg.get("deepseek_fallback") or model_cfg.get("fallback")
+    fallback_cfg = raw_fb if isinstance(raw_fb, dict) else {}  # Đảm bảo fallback_cfg luôn là dict
+
     system_prompt = load_system_prompt()
     blocks: list[str] = []
-    # Đánh số và bọc từng nguồn web trong thẻ <source_doc> bên trong <web_context>
+    # Đánh số và bọc từng nguồn web trong thẻ <source_doc>, escape sạch toàn bộ thuộc tính & nội dung XML
     for idx, src in enumerate(sources, start=1):
         # Toán tử if/else gắn nhãn nguồn chính thống hoặc thương mại tham khảo
         tier_label = "CHÍNH THỐNG" if src["source_tier"] == "official" else "THƯƠNG MẠI THAM KHẢO (cần đối chiếu vbpl.vn)"
+        safe_domain = escape_xml_attr(src.get("domain") or "", max_chars=128)
+        safe_date = escape_xml_attr(src.get("date") or "", max_chars=32)
+        safe_url = escape_xml_attr(src.get("url") or "", max_chars=1024)
+        safe_title = escape_xml_tags(src.get("title") or "")
+        safe_snippet = escape_xml_tags(src.get("snippet") or "")
         blocks.append(
-            f'<source_doc index="{idx}" tier="{tier_label}" domain="{src["domain"]}" '
-            f'date="{src["date"]}" url="{src["url"]}">\n'
-            f'Tiêu đề: {src["title"]}\n'
-            f'Nội dung: {src["snippet"]}\n'
+            f'<source_doc index="{idx}" tier="{tier_label}" domain="{safe_domain}" '
+            f'date="{safe_date}" url="{safe_url}">\n'
+            f"Tiêu đề: {safe_title}\n"
+            f"Nội dung: {safe_snippet}\n"
             f"</source_doc>"
         )
+    # Thoát thẻ XML nhạy cảm trong câu hỏi người dùng chống Indirect Prompt Injection
+    safe_query = escape_xml_tags(query)
     human_prompt = (
-        f"<user_question>{query}</user_question>\n\n"
+        f"<user_question>{safe_query}</user_question>\n\n"
         f"<web_context>\n" + "\n\n".join(blocks) + "\n</web_context>"
     )
     messages = [("system", system_prompt), ("human", human_prompt)]
 
-    max_tokens = int(model_cfg.get("max_tokens", 4096))
-    retry_cap = int(model_cfg.get("max_tokens_retry_cap", max(max_tokens, 6144)))
+    max_tokens = parse_int_safe(model_cfg.get("max_tokens"), 4096)
+    retry_cap = parse_int_safe(model_cfg.get("max_tokens_retry_cap"), max(max_tokens, 6144))
 
-    # Ưu tiên llm_runner giả lập khi chạy unit test không cần tốn token API
-    if llm_runner is not None:
-        raw_res = llm_runner("web_synthesis", model_cfg, messages, max_tokens)
-        # Toán tử if/else đọc content từ dict hoặc ép chuỗi trực tiếp
-        content = raw_res.get("content", "") if isinstance(raw_res, dict) else str(raw_res)
-        return _boc_json_llm(content)
+    api_key = ""
+    base_url = ""
+    # Chỉ kiểm tra URL và API key OpenRouter khi chạy thật (không có llm_runner giả lập)
+    if llm_runner is None:
+        raw_base_url = str(model_cfg.get("api_address") or "https://openrouter.ai/api/v1").strip()
+        base_url = validate_safe_url(raw_base_url, field_name="model.api_address")
+        # Toán tử 'or' dùng tên biến env OpenRouter mặc định khi YAML rỗng
+        key_env = str(model_cfg.get("api_key_env") or "OPENROUTER_API_KEY")
+        # Toán tử 'or ""' tránh None khi đọc API key từ môi trường
+        api_key = (os.getenv(key_env) or "").strip()
+        # Nếu thiếu OPENROUTER_API_KEY thì báo rõ ràng để caller xử lý trung thực
+        if not api_key:
+            raise RuntimeError(f"Thiếu {key_env} để tổng hợp câu trả lời web.")
 
-    # Toán tử 'or' dùng tên biến env OpenRouter mặc định khi YAML rỗng
-    key_env = str(model_cfg.get("api_key_env") or "OPENROUTER_API_KEY")
-    # Toán tử 'or ""' tránh None khi đọc API key từ môi trường
-    api_key = (os.getenv(key_env) or "").strip()
-    # Nếu thiếu OPENROUTER_API_KEY thì báo rõ ràng để caller xử lý trung thực
-    if not api_key:
-        raise RuntimeError(f"Thiếu {key_env} để tổng hợp câu trả lời web.")
-
-    from langchain_openrouter import ChatOpenRouter
-
-    # Thử tối đa 2 lần: tự nâng max_tokens lên retry_cap nếu lần đầu bị cắt finish_reason == "length"
+    # Thử tối đa 2 lần (áp dụng đồng nhất cho cả llm_runner lẫn ChatOpenRouter thật khi gặp finish_reason == "length")
     for attempt in range(2):
-        # Cấu hình đúng tham số ChatOpenRouter như Node 6 (timeout tính theo mili-giây, reasoning ở cấp top-level)
-        client_kwargs: dict[str, Any] = {
-            # Toán tử 'or' đặt model DeepSeek mặc định khớp chuẩn Node 6
-            "model": str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
-            "api_key": api_key,
-            "temperature": float(model_cfg.get("temperature", 0.1)),
-            "max_tokens": max_tokens,
-            "top_p": float(model_cfg.get("top_p", 1.0)),
-            "timeout": int(float(model_cfg.get("timeout_sec", 35)) * 1000),  # ChatOpenRouter tính timeout theo ms
-            "max_retries": int(model_cfg.get("max_retries", 0)),
-            "model_kwargs": {"response_format": {"type": "json_object"}},
-        }
-        # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt suy luận ngầm)
-        if "reasoning_enabled" in model_cfg:
-            client_kwargs["reasoning"] = {"enabled": bool(model_cfg["reasoning_enabled"])}
-        # Unpacking **client_kwargs khởi tạo ChatOpenRouter đúng chuẩn Node 6
-        client = ChatOpenRouter(**client_kwargs)
-        res = client.invoke(messages)
-        # Toán tử 'or {}' tránh None khi đọc response_metadata của AIMessage
-        meta = getattr(res, "response_metadata", None) or {}
-        # Toán tử 'or ""' chuẩn hóa finish_reason về chữ thường
-        finish_reason = str(meta.get("finish_reason") or "").lower()
-        # Toán tử 'or ""' tránh None khi phản hồi thiếu thuộc tính content
-        content = str(getattr(res, "content", "") or "")
+        if llm_runner is not None:
+            res = llm_runner("web_synthesis", model_cfg, messages, max_tokens)
+        else:
+            from langchain_openrouter import ChatOpenRouter
+
+            # Cấu hình đúng tham số ChatOpenRouter như Node 6 (có base_url, timeout tính theo ms, reasoning top-level)
+            client_kwargs: dict[str, Any] = {
+                # Toán tử 'or' đặt model DeepSeek mặc định khớp chuẩn Node 6
+                "model": str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
+                "base_url": base_url,
+                "api_key": api_key,
+                "temperature": float(model_cfg.get("temperature", 0.1)),
+                "max_tokens": max_tokens,
+                "top_p": float(model_cfg.get("top_p", 1.0)),
+                "timeout": int(float(model_cfg.get("timeout_sec", 35)) * 1000),  # ChatOpenRouter tính timeout theo ms
+                "max_retries": parse_int_safe(model_cfg.get("max_retries"), 0),
+                "model_kwargs": {"response_format": {"type": "json_object"}},
+            }
+            # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt suy luận ngầm)
+            if "reasoning_enabled" in model_cfg:
+                client_kwargs["reasoning"] = {"enabled": bool(model_cfg["reasoning_enabled"])}
+            # Unpacking **client_kwargs khởi tạo ChatOpenRouter đúng chuẩn Node 6
+            client = ChatOpenRouter(**client_kwargs)
+
+            try:
+                res = client.invoke(messages)
+            except Exception as err:
+                # Nếu gặp lỗi đứt kết nối mạng thoáng qua -> thử lại nhanh 1 lần trên primary sau 0.3s
+                if is_transient_network_error(err):
+                    time.sleep(0.3)
+                    try:
+                        res = client.invoke(messages)
+                    except Exception as retry_err:
+                        if fallback_cfg.get("enabled") and (
+                            is_timeout_error(retry_err) or is_transient_network_error(retry_err)
+                        ):
+                            res = _goi_deepseek_fallback(fallback_cfg, messages, max_tokens)
+                        else:
+                            raise RuntimeError(f"Lỗi kết nối LLM tổng hợp web sau khi thử lại: {retry_err}") from retry_err
+                elif is_timeout_error(err):
+                    # Nếu primary quá thời gian timeout -> chuyển DeepSeek Platform nếu bật, ngược lại bọc RuntimeError
+                    if fallback_cfg.get("enabled"):
+                        res = _goi_deepseek_fallback(fallback_cfg, messages, max_tokens)
+                    else:
+                        raise RuntimeError(f"LLM tổng hợp web quá thời gian phản hồi: {err}") from err
+                else:
+                    raise RuntimeError(f"Lỗi gọi LLM tổng hợp web: {err}") from err
+
+        content, finish_reason = extract_ai_content(res)
         # Nếu phản hồi bị cắt vì chạm trần max_tokens ở lần đầu thì nâng trần và gọi lại đúng 1 lần
         if finish_reason == "length" and attempt == 0 and max_tokens < retry_cap:
             max_tokens = min(max_tokens * 2, retry_cap)
@@ -444,7 +651,7 @@ def run_web_search(
     official, reference, allowed = get_allowed_domains(cfg)
     # Toán tử 'or "[MỚI NHẤT]"' bảo đảm luôn gắn đúng hậu tố tìm kiếm mới nhất
     tagged_query = append_latest_tag(query, str(search_cfg.get("query_suffix") or "[MỚI NHẤT]"))
-    # Từ chối ngay nếu câu hỏi sau làm sạch bị rỗng
+    # Từ chối ngay nếu câu hỏi sau làm sạch bị rỗng hoặc chỉ chứa hậu tố [MỚI NHẤT]
     if not tagged_query:
         raise ValueError("Câu hỏi tra cứu web không được để trống.")
 
@@ -455,12 +662,18 @@ def run_web_search(
     else:
         raw_resp = call_perplexity_search_api(tagged_query, cfg)
 
+    # Kiểm tra raw_resp đúng kiểu dict để tránh crash AttributeError khi nguồn trả về None hoặc kiểu lạ
+    if isinstance(raw_resp, dict):
+        raw_results_val = raw_resp.get("results") or []
+        raw_results = list(raw_results_val) if isinstance(raw_results_val, list) else []  # Chỉ lấy nếu results là list
+    else:
+        raw_results = []
+
     sources = clean_search_results(
-        # Toán tử 'or []' tránh lỗi nếu phản hồi Search API thiếu khóa results
-        list(raw_resp.get("results") or []),
+        raw_results,
         official=official,
         reference=reference,
-        max_snippet_chars=int(search_cfg.get("max_snippet_chars", 1400)),
+        max_snippet_chars=parse_int_safe(search_cfg.get("max_snippet_chars"), 1400),
     )
     # Định dạng :.1f làm tròn mili-giây còn đúng 1 chữ số thập phân
     elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
@@ -483,15 +696,20 @@ def run_web_search(
 
     # Tổng hợp câu trả lời bằng OpenRouter DeepSeek dựa chặt vào sources đã làm sạch
     synthesis = _call_synthesis_llm(tagged_query, sources, cfg, llm_runner=llm_runner)
-    # Set comprehension tạo tập URL hợp lệ để hậu kiểm chống LLM bịa liên kết ngoài
-    valid_urls = {src["url"] for src in sources}
+    # Dict comprehension lập bảng đối chiếu URL chuẩn (cả khớp chính xác lẫn bỏ qua khác biệt http/https)
+    valid_by_exact = {src["url"]: src["url"] for src in sources}
+    valid_by_key = {src["url"].split("://", 1)[-1]: src["url"] for src in sources}
     cited_urls: list[str] = []
-    # Toán tử 'or []' tránh lỗi khi LLM không trả khóa cited_urls
-    for u in synthesis.get("cited_urls") or []:
-        u_clean = _chuan_hoa_url(str(u))
+    # Chuẩn hóa cited_urls qua coerce_str_list (chịu được str đơn, bỏ qua int/None) và bỏ URL sai cú pháp
+    for u in coerce_str_list(synthesis.get("cited_urls")):
+        u_clean = _chuan_hoa_url(u)
+        if not u_clean:
+            continue
+        # Toán tử 'or' ưu tiên khớp URL chính xác trước, sau đó đối chiếu khóa bỏ qua http/https
+        matched_url = valid_by_exact.get(u_clean) or valid_by_key.get(u_clean.split("://", 1)[-1])
         # Chỉ giữ lại các URL thực sự nằm trong kết quả sạch trả về
-        if u_clean in valid_urls and u_clean not in cited_urls:
-            cited_urls.append(u_clean)
+        if matched_url and matched_url not in cited_urls:
+            cited_urls.append(matched_url)
 
     # Kiểm tra xem có ít nhất 1 nguồn chính thống hay chỉ toàn nguồn thương mại tham khảo
     has_official = any(src["source_tier"] == "official" for src in sources)
@@ -504,12 +722,21 @@ def run_web_search(
         # Toán tử if/else nối cảnh báo đối chiếu vào note hiện có
         missing_note = f"{missing_note} {ref_note}".strip() if missing_note else ref_note
 
+    # Khóa answer_status chỉ thuộc đúng 3 giá trị hợp lệ (mặc định 'partial' nếu LLM trả trạng thái lạ)
+    ans_status = str(synthesis.get("answer_status") or "partial").strip().lower()
+    if ans_status not in ("sufficient", "partial", "insufficient"):
+        ans_status = "partial"
+
     # Lọc mốc [1]..[N] hợp lệ ngay sau dấu chấm câu và xóa mọi mốc ảo vượt ngoài số nguồn
     clean_answer_text = _loc_moc_trich_dan_hop_le(
         # Toán tử 'or ""' tránh None khi đọc nội dung câu trả lời
         str(synthesis.get("answer_text") or ""),
         len(sources),
     )
+    # Nếu câu trả lời rỗng sau hậu kiểm -> ép insufficient kèm thông báo thân thiện
+    if not clean_answer_text:
+        ans_status = "insufficient"
+        clean_answer_text = "Chưa tổng hợp được nội dung trả lời đầy đủ từ các nguồn web đã tìm thấy. Vui lòng thử tra cứu lại."
 
     # Định dạng :.1f làm tròn tổng thời gian (search + synthesis) còn 1 chữ số thập phân
     total_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
@@ -517,8 +744,7 @@ def run_web_search(
         "status": "OK",
         "search_query": tagged_query,
         "allowed_domains": allowed,
-        # Toán tử 'or "partial"' đặt trạng thái mặc định an toàn nếu LLM thiếu trường này
-        "answer_status": str(synthesis.get("answer_status") or "partial"),
+        "answer_status": ans_status,
         "answer_text": clean_answer_text,
         "sources": sources,
         "cited_urls": cited_urls,
@@ -537,12 +763,12 @@ def run_node(
     """Điểm vào chuẩn LangGraph của node 7_nodeWebAgenticSearch (chỉ trả partial update)."""
     # Toán tử 'or ""' tránh None khi đọc web_query từ state
     raw_query = str(state.get("web_query") or "").strip()
-    # Nếu state chưa có web_query thì lấy câu đầu từ danh sách đã pass phân loại
+    # Nếu state chưa có web_query thì lấy câu hợp lệ đầu tiên từ final_queries hoặc sub_queries
     if not raw_query:
-        # Toán tử 'or' ưu tiên final_queries rồi tới sub_queries và cuối cùng danh sách rỗng
-        ds = state.get("final_queries") or state.get("sub_queries") or []
-        # Toán tử if/else lấy phần tử đầu danh sách câu hỏi nếu không rỗng
-        raw_query = str(ds[0] if ds else "").strip()
+        # coerce_str_list xử lý an toàn cả final_queries dạng str đơn lẫn mảng có phần tử rỗng ở đầu
+        ds = coerce_str_list(state.get("final_queries")) or coerce_str_list(state.get("sub_queries"))
+        # Toán tử if/else lấy phần tử đầu hợp lệ nếu danh sách không rỗng
+        raw_query = ds[0] if ds else ""
     ket_qua = run_web_search(raw_query, search_fn=search_fn, llm_runner=llm_runner)
     return {
         "raw_web_results": ket_qua["sources"],

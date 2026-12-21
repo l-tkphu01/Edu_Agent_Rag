@@ -202,11 +202,13 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
         return res
 
     def run_tc08_truncated_length_retries_to_1024(self) -> dict[str, Any]:
-        """TC-08: finish_reason == 'length' ở 512 -> tự nâng max_tokens lên 1024 và gọi lại."""
+        """TC-08: finish_reason == 'length' -> tự nâng max_tokens lên max_tokens_retry_cap theo YAML (1536->3072)."""
         tokens_seen: list[int] = []
 
         def mock_runner(role, cfg, messages, max_tokens):
+            """Giả lập lần 1 bị cắt length, lần 2 trả JSON q_policy hợp lệ."""
             tokens_seen.append(max_tokens)
+            # Lần đầu trả finish_reason='length' để kiểm chứng tự động nhân đôi max_tokens lên retry_cap
             if len(tokens_seen) == 1:
                 return {"content": '{"q_policy": "dở dang', "response_metadata": {"finish_reason": "length"}}
             return {
@@ -215,7 +217,10 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             }
 
         res = self.run_test(custom_input={"sub_queries": ["Miễn giảm học phí?"]}, llm_runner=mock_runner)
-        assert tokens_seen == [512, 1024]
+        cfg = self.load_target_node().load_config()
+        expected_max = int(cfg["model"]["max_tokens"])
+        expected_cap = int(cfg["model"]["max_tokens_retry_cap"])
+        assert tokens_seen == [expected_max, expected_cap]
         assert res["output"]["task_packages"][0]["status"] == "ok"
         return res
 
@@ -397,7 +402,7 @@ class TaskOrchestratorNodeTester(BaseNodeTester):
             ("TC-05 Hủy truy vấn (cancel)", self.run_tc05_cancel_stops_cleanly),
             ("TC-06 Hậu kiểm rơi số hiệu/Điều/năm/số tiền", self.run_tc06_missing_legal_facts_triggers_safe_policy),
             ("TC-07 Chấp nhận tương đương '02 năm' == '2 năm'", self.run_tc07_leading_zero_number_accepted),
-            ("TC-08 Tự retry nâng max_tokens 512->1024", self.run_tc08_truncated_length_retries_to_1024),
+            ("TC-08 Tự retry nâng max_tokens 1536->3072", self.run_tc08_truncated_length_retries_to_1024),
             ("TC-09 Timeout-only fallback & chặn 401 fallback", self.run_tc09_timeout_only_fallback_policy),
             ("TC-10 Cô lập lỗi từng nhánh (partial_ok)", self.run_tc10_error_isolation_across_tasks),
             ("TC-11 Chống Indirect Prompt Injection", self.run_tc11_prompt_injection_tag_escape_and_invalid),

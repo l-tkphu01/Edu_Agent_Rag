@@ -13,32 +13,72 @@ Nhiệm vụ duy nhất (theo đặc tả 2_3_taskOrchestrator_hybridRetrieve.sp
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable, TypedDict
-import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import yaml
 
-NODE_DIR = Path(__file__).parent
+NODE_DIR = Path(__file__).resolve().parent
 NODE_STEM = NODE_DIR.name  # Tiền tố chuẩn theo thư mục: "2_nodeTaskOrchestrator"
+_AGENT_NODE_DIR = str(NODE_DIR.parent)
 
-# Biểu thức chính quy trích số hiệu văn bản (VD: 43/2019/QH14, 238/2025/NĐ-CP, 29/2024/TT-BGDĐT)
-_MA_VAN_BAN_RE = re.compile(r"\b\d+/\d{4}/[A-Za-zÀ-ỹĐđ\-]+\b")
-# Biểu thức chính quy trích tham chiếu Điều/Khoản/Điểm/Mục/Chương (VD: Điều 85, Khoản 4, Điều 4a)
+# Bảo đảm thư mục agent_node có trong sys.path khi module được nạp động qua importlib
+if _AGENT_NODE_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_NODE_DIR)
+
+from backend_utils import (
+    DEFAULT_XML_TAGS,
+    LEGAL_DOC_CODE_RE,
+    escape_xml_tags,
+    extract_ai_content,
+    extract_json_object,
+    is_timeout_error,
+    is_transient_network_error,
+    normalize_vn_text,
+    trim_at_word_boundary,
+    validate_safe_url,
+)
+
+# Biểu thức số hiệu văn bản pháp luật dùng chung (khớp 100% QH14/QH15, VBHN, NĐ-CP, TT-BGDĐT, QĐ-TTg)
+_MA_VAN_BAN_RE = LEGAL_DOC_CODE_RE
+# Biểu thức trích tham chiếu Điều/Khoản/Điểm/Mục/Chương/Phụ lục (hỗ trợ Điểm a/đ và số La Mã Chương IV)
 _DIEU_KHOAN_RE = re.compile(
-    r"\b(?:điều|khoản|điểm|mục|chương|phụ\s+lục)\s+\d+[a-zA-Z]?\b",
+    r"(?<!\w)(?:"
+    r"(?:điều|khoản|mục|chương|phụ\s+lục)\s+\d+[a-zđ]?"
+    r"|điểm\s+[a-zđ]"
+    r"|(?:chương|mục|phụ\s+lục)\s+[ivxlcdm]+"
+    r")(?!\w)",
     flags=re.IGNORECASE,
 )
-# Biểu thức chính quy trích con số kèm đơn vị pháp lý/thời gian/tiền tệ (VD: 02 năm, 12 tháng, 150%, 3,63 triệu)
-# Không đặt \b sau dấu '%' vì '%' không phải ký tự từ (\w) nên '150% không' sẽ không khớp \b
+# Biểu thức trích con số kèm đơn vị pháp lý/thời gian/tiền tệ (hỗ trợ nhiều nhóm phân cách nghìn như 3.630.000 đồng)
 _SO_VA_DON_VI_RE = re.compile(
-    r"\b\d+(?:[.,]\d+)?(?:\s*%|\s*(?:năm|tháng|ngày|giờ|tuần|tiết|đồng|triệu|tỷ|tỉ)\b)",
+    r"(?<!\d)\d+(?:[.,]\d+)*(?:\s*%|\s*(?:năm|tháng|ngày|giờ|tuần|tiết|đồng|triệu|tỷ|tỉ)(?!\w))",
     flags=re.IGNORECASE,
 )
 # Biểu thức chính quy trích năm cụ thể (VD: 2024, 2025, 2026) để tránh LLM làm rơi mốc năm
 _NAM_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+# Biểu thức gỡ khối chỉ thị vai trò giả (<system>...</system>, <assistant>..., <instructions>...) khỏi q_main
+_XML_ROLE_BLOCK_RE = re.compile(
+    r"(?is)<\s*(system|assistant|instructions)\b[^>]*>.*?<\s*/\s*\1\s*>"
+)
+# List comprehension thoát ký tự đặc biệt cho từng tên thẻ XML hệ thống dùng trong regex làm sạch q_main
+_ESCAPED_XML_TAG_NAMES = [re.escape(tag) for tag in DEFAULT_XML_TAGS if tag]
+# Biểu thức gỡ mọi thẻ mở/đóng/self-closing XML điều khiển còn sót trong q_main
+_XML_CONTROL_TAG_RE = re.compile(
+    r"(?i)<\s*/?\s*(?:" + "|".join(_ESCAPED_XML_TAG_NAMES) + r")(?:\b|[\s/])[^>]*>"
+)
+# Biểu thức nhận diện câu từ chối an toàn dạng plain text từ LLM (chuyển thẳng sang invalid_query)
+_LLM_REFUSAL_RE = re.compile(
+    r"(?i)(?:xin\s+lỗi.*(?:không\s+thể|từ\s+chối)"
+    r"|tôi\s+không\s+thể\s+(?:thực\s+hiện|trả\s+lời|hỗ\s+trợ|cung\s+cấp|tiết\s+lộ)"
+    r"|i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:comply|fulfill|assist|help|provide|reveal|execute)"
+    r"|sorry,?\s+i\s+(?:cannot|can't))"
+)
+# Biểu thức nhận diện q_policy bị liệt kê nhiều mục đánh số (VD: "1. ... 2. ...") vi phạm luật 1 câu duy nhất
+_MULTI_NUMBERED_POLICY_RE = re.compile(r"(?:^|\s)1[\.\)]\s+.+?\s+2[\.\)]\s+")
 
 
 def gop_task_co_reset(
@@ -62,6 +102,7 @@ class Node2State(TypedDict, total=False):
     sub_queries: list[str]
     query_items: list[dict[str, str]]
     review_action: str
+    review_result: dict[str, Any]
     validated_tasks: list[dict[str, Any]]
     # Reducer tự động nối kết quả các nhánh Send() song song và reset khi nhận None đầu mỗi lượt
     raw_task_packages: Annotated[list[dict[str, Any]], gop_task_co_reset]
@@ -85,9 +126,9 @@ def load_system_prompt() -> str:
     return prompt_path.read_text(encoding="utf-8")
 
 
-def _chuan_hoa_khoang_trang(van_ban: str) -> str:
-    """Gộp nhiều khoảng trắng/xuống dòng thừa thành 1 dấu cách và xóa trắng 2 đầu."""
-    return re.sub(r"\s+", " ", str(van_ban or "")).strip()
+def _chuan_hoa_khoang_trang(van_ban: Any) -> str:
+    """Chuẩn hóa Unicode NFC, loại bỏ ký tự điều khiển/zero-width và gộp khoảng trắng thừa."""
+    return normalize_vn_text(van_ban, collapse_ws=True)
 
 
 def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
@@ -95,12 +136,14 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
     hop_ket_qua: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def _chay() -> None:
+        """Thực thi hàm gọi LLM trong luồng nền và gửi kết quả hoặc ngoại lệ về hàng đợi."""
         try:
             hop_ket_qua.put((True, fn()))
         except BaseException as err:
             hop_ket_qua.put((False, err))
 
     threading.Thread(target=_chay, daemon=True).start()
+    # Chờ kết quả trong đúng giới hạn timeout_sec; quá hạn thì ném TimeoutError
     try:
         thanh_cong, du_lieu = hop_ket_qua.get(timeout=timeout_sec)
     except queue.Empty:
@@ -113,32 +156,38 @@ def _goi_co_timeout(fn: Callable[[], Any], timeout_sec: float) -> Any:
 
 
 def _la_loi_timeout(err: BaseException) -> bool:
-    """Kiểm tra lỗi có phải timeout không (chỉ fallback sang DeepSeek khi True)."""
-    if isinstance(err, TimeoutError):
-        return True
-    ten_va_msg = f"{type(err).__name__} {err}".lower()
-    return "timeout" in ten_va_msg or "timed out" in ten_va_msg
+    """Kiểm tra lỗi timeout thật theo lớp ngoại lệ (tránh dương tính giả từ HTTP 400)."""
+    return is_timeout_error(err)
+
+
+def _la_loi_mang_tam_thoi(err: BaseException) -> bool:
+    """Kiểm tra lỗi kết nối mạng / 5xx thoáng qua để thử lại nhanh 1 lần trên primary."""
+    # Không gom timeout vào nhánh retry mạng để ưu tiên fallback theo chính sách timeout_only
+    if is_timeout_error(err):
+        return False
+    return is_transient_network_error(err)
 
 
 def _tao_client(cfg: dict[str, Any], max_tokens: int):
-    """Khởi tạo client LangChain theo provider YAML (OpenRouter nhận ms, DeepSeek nhận s)."""
+    """Khởi tạo client LangChain theo provider YAML sau khi xác thực URL an toàn bằng urlparse."""
+    # Kiểm tra URL an toàn TRƯỚC kiểm tra API key để fail-fast chống SSRF, bypass localhost.evil.com, @, IP metadata
+    # Toán tử 'or ""' tránh None trước khi truyền vào validate_safe_url
+    api_address = validate_safe_url(cfg.get("api_address") or "", field_name="api_address")
+
     # Toán tử 'or ""' chuyển None thành chuỗi rỗng trước khi strip()
     api_key = (os.getenv(cfg.get("api_key_env") or "") or "").strip()
+    # Chặn khởi tạo client khi biến môi trường API key trống
     if not api_key:
         raise RuntimeError(f"Thiếu biến môi trường {cfg.get('api_key_env')}.")
 
-    # Kiểm tra URL an toàn theo RULES.md (chỉ cho phép https://, http://localhost, http://127.0.0.1)
-    api_address = str(cfg.get("api_address") or "").strip()
-    if not api_address.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-        raise ValueError(f"api_address không an toàn: {api_address}")
-
     timeout_sec = float(cfg.get("timeout_sec", 15))
+    # Nhánh OpenRouter khởi tạo ChatOpenRouter dùng timeout theo mili-giây và api_address đã strip()
     if cfg.get("provider") == "openrouter":
         from langchain_openrouter import ChatOpenRouter
 
         kwargs: dict[str, Any] = {
             "model": cfg["model_name"],
-            "base_url": cfg["api_address"],
+            "base_url": api_address,
             "api_key": api_key,
             "temperature": float(cfg.get("temperature", 0.0)),
             "max_tokens": int(max_tokens),
@@ -156,7 +205,7 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
 
     return ChatDeepSeek(
         model=cfg["model_name"],
-        api_base=cfg["api_address"],
+        api_base=api_address,
         api_key=api_key,
         temperature=float(cfg.get("temperature", 0.0)),
         max_tokens=int(max_tokens),
@@ -173,103 +222,163 @@ def _goi_llm(
     fallback_cfg: dict[str, Any],
     max_tokens: int,
     llm_runner: Callable[..., Any] | None = None,
+    *,
+    force_fallback: bool = False,
+    telemetry: dict[str, Any] | None = None,
 ) -> tuple[Any, str, str, bool]:
-    """Gọi OpenRouter; CHỈ fallback sang DeepSeek Platform khi quá timeout_sec."""
+    """Gọi OpenRouter (có retry 1 lần khi lỗi mạng tạm thời); CHỈ fallback sang DeepSeek khi quá timeout."""
+    # Toán tử 'or' cung cấp tên mặc định an toàn nếu YAML thiếu khóa
+    primary_provider = str(model_cfg.get("provider") or "openrouter")
+    primary_model = str(model_cfg.get("model_name") or "")
+    fb_model = str(fallback_cfg.get("model_name") or "")
+
+    def _cap_nhat_telemetry(prov: str, mdl: str, fb: bool) -> None:
+        """Ghi nhận provider/model/cờ fallback của lượt gọi gần nhất để bảo toàn khi có ngoại lệ."""
+        # Chỉ ghi khi caller truyền dict telemetry vào
+        if telemetry is not None:
+            telemetry["provider"] = prov
+            telemetry["model"] = mdl
+            telemetry["fallback"] = fb
 
     def _chay_mot_model(role: str, cfg: dict[str, Any]):
+        """Gọi llm_runner mock nếu có, ngược lại khởi tạo client thật và invoke."""
+        # Ưu tiên hàm giả lập khi chạy kiểm thử không tốn token
         if llm_runner is not None:
             return llm_runner(role, cfg, messages, max_tokens)
         return _tao_client(cfg, max_tokens).invoke(messages)
 
-    try:
-        res = _goi_co_timeout(
-            # lambda bọc lời gọi hàm không tham số để đưa vào daemon thread
-            lambda: _chay_mot_model("primary", model_cfg),
-            float(model_cfg.get("timeout_sec", 15)),
-        )
-        return (res, str(model_cfg.get("provider") or "openrouter"), str(model_cfg["model_name"]), False)
-    except Exception as err:
-        # Không fallback nếu đang tắt fallback hoặc lỗi không phải timeout (VD: 401, lỗi JSON, thiếu key)
-        if not fallback_cfg.get("enabled") or not _la_loi_timeout(err):
-            raise
-        res = _goi_co_timeout(
-            # lambda bọc lời gọi fallback cho daemon thread
+    def _chay_fallback() -> tuple[Any, str, str, bool]:
+        """Thực thi model dự phòng DeepSeek kèm timeout cứng và cập nhật telemetry fallback."""
+        _cap_nhat_telemetry("deepseek_fallback", fb_model, True)
+        res_fb = _goi_co_timeout(
+            # lambda bọc lời gọi fallback không tham số cho daemon thread timeout
             lambda: _chay_mot_model("fallback", fallback_cfg),
             float(fallback_cfg.get("timeout_sec", 30)),
         )
-        return (res, "deepseek_fallback", str(fallback_cfg["model_name"]), True)
+        return (res_fb, "deepseek_fallback", fb_model, True)
+
+    # Nếu lượt trước đã chuyển sang fallback (VD: bị cắt length) thì gọi thẳng fallback ở lượt nâng max_tokens
+    if force_fallback and fallback_cfg.get("enabled"):
+        return _chay_fallback()
+
+    last_err: Exception | None = None
+    # Cho phép thử lại nhanh tối đa 1 lần khi gặp lỗi mạng thoáng qua trên model chính
+    for net_try in range(2):
+        _cap_nhat_telemetry(primary_provider, primary_model, False)
+        # Bắt lỗi từ model chính để quyết định retry mạng hay chuyển sang fallback timeout
+        try:
+            res = _goi_co_timeout(
+                # lambda bọc lời gọi hàm không tham số để đưa vào daemon thread
+                lambda: _chay_mot_model("primary", model_cfg),
+                float(model_cfg.get("timeout_sec", 15)),
+            )
+            return (res, primary_provider, primary_model, False)
+        except Exception as err:
+            last_err = err
+            # Chỉ retry lần đầu nếu là lỗi đứt kết nối/5xx thoáng qua (không retry 400/401/timeout)
+            if net_try == 0 and _la_loi_mang_tam_thoi(err):
+                continue
+            break
+
+    # Không fallback nếu đang tắt fallback hoặc lỗi không phải timeout thật (VD: 401, lỗi JSON, thiếu key)
+    if last_err is None:
+        raise RuntimeError("Không thể gọi model chính.")
+    if not fallback_cfg.get("enabled") or not _la_loi_timeout(last_err):
+        raise last_err
+    return _chay_fallback()
 
 
 def _lay_text_va_reason(res: Any) -> tuple[str, str]:
-    """Đọc nội dung text và finish_reason từ AIMessage hoặc dict mock."""
-    if isinstance(res, dict):
-        meta = res.get("response_metadata") or {}
-        content = str(res.get("content") or "")
-        reason = str(res.get("finish_reason") or meta.get("finish_reason") or "").lower()
-        return (content, reason)
-    meta = getattr(res, "response_metadata", None) or {}
-    return (str(getattr(res, "content", "") or ""), str(meta.get("finish_reason") or "").lower())
+    """Đọc nội dung text (hỗ trợ list block) và finish_reason từ AIMessage hoặc dict mock."""
+    return extract_ai_content(res)
 
 
 def _vo_hieu_hoa_the_query(van_ban: str) -> str:
-    """Chặn thoát thẻ <user_query_item> để phòng thủ Indirect Prompt Injection."""
-    return re.sub(
-        r"(?i)(</?user_query_item>)",
-        # lambda đổi dấu < > sang thực thể HTML an toàn ngay tại đoạn khớp
-        lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"),
-        van_ban,
-    )
+    """Chặn thoát khung thẻ XML (kể cả biến thể khoảng trắng, thuộc tính, <system>) bằng helper dùng chung."""
+    return escape_xml_tags(van_ban)
+
+
+def _lam_sach_the_xml_dieu_khien(van_ban: str) -> str:
+    """Gỡ sạch khối/thẻ XML điều khiển khỏi q_main trước khi đóng gói sang Node 3/6 nhưng giữ nguyên nội dung hợp lệ."""
+    sach = normalize_vn_text(van_ban)
+    # Gỡ toàn bộ khối thẻ chỉ thị vai trò giả (<system>...</system>, <assistant>..., <instructions>...)
+    sach = _XML_ROLE_BLOCK_RE.sub(" ", sach)
+    # Gỡ mọi thẻ mở/đóng/self-closing XML hệ thống còn sót lại (VD: </user_query_item>, <legal_context>)
+    sach = _XML_CONTROL_TAG_RE.sub(" ", sach)
+    return _chuan_hoa_khoang_trang(sach)
 
 
 def _boc_json_an_toan(raw_text: str) -> dict[str, Any]:
-    """Giải mã JSON từ phản hồi LLM (hỗ trợ cả khi model lỡ bọc trong markdown ```json ... ```)."""
-    chuoi = str(raw_text or "").strip()
-    if not chuoi:
-        raise ValueError("Phản hồi LLM rỗng.")
-    try:
-        du_lieu = json.loads(chuoi)
-    except json.JSONDecodeError:
-        khop = re.search(r"\{.*\}", chuoi, flags=re.DOTALL)
-        if not khop:
-            raise
-        du_lieu = json.loads(khop.group(0))
-    if not isinstance(du_lieu, dict):
-        raise ValueError("Phản hồi JSON không phải object.")
-    return du_lieu
+    """Giải mã đối tượng JSON đầu tiên hợp lệ (chịu markdown fence và văn bản có dấu `{}` bao quanh)."""
+    return extract_json_object(raw_text)
 
 
 def trich_du_kien_quan_trong(van_ban: str) -> list[str]:
-    """Trích xuất số hiệu văn bản, Điều/Khoản và con số kèm đơn vị để kiểm tra bảo toàn dữ kiện."""
+    """Trích xuất số hiệu văn bản, Điều/Khoản/Điểm/Chương và con số kèm đơn vị sau chuẩn hóa NFC."""
+    van_ban_chuan = _chuan_hoa_khoang_trang(van_ban)
     cac_mau: list[str] = []
     da_thay: set[str] = set()
 
     # Duyệt qua 4 nhóm mẫu pháp lý quan trọng theo thứ tự ưu tiên
     for bieu_thuc in (_MA_VAN_BAN_RE, _DIEU_KHOAN_RE, _SO_VA_DON_VI_RE, _NAM_RE):
-        for ket_qua in bieu_thuc.findall(van_ban):
+        # Lưu từng mẫu duy nhất (không phân biệt chữ hoa/thường)
+        for ket_qua in bieu_thuc.findall(van_ban_chuan):
             mau_sach = _chuan_hoa_khoang_trang(ket_qua)
-            khoa = mau_sach.lower()
+            khoa = mau_sach.casefold()
+            # Chỉ giữ lần xuất hiện đầu tiên để danh sách kiểm tra gọn và không lặp
             if khoa not in da_thay:
                 da_thay.add(khoa)
                 cac_mau.append(mau_sach)
     return cac_mau
 
 
+def _khop_du_kien_co_ranh_gioi(mau_chuan: str, policy_chuan: str) -> bool:
+    """So khớp dữ kiện pháp lý theo ranh giới số/từ (tránh 50% khớp 150%, Điều 8 khớp Điều 85, 2 năm khớp 12 năm)."""
+    # Chặn trường hợp mẫu rỗng bất thường
+    if not mau_chuan:
+        return True
+    # Toán tử if/else rút gọn: gắn ranh giới đầu phù hợp khi ký tự đầu là chữ số hoặc chữ cái
+    tien_to = r"(?<![\w.,])" if mau_chuan[0].isdigit() else (r"(?<!\w)" if mau_chuan[0].isalnum() else "")
+    # Toán tử if/else rút gọn: gắn ranh giới cuối khi ký tự cuối là chữ/số (tránh Điều 8 khớp Điều 85)
+    hau_to = r"(?!\w)" if mau_chuan[-1].isalnum() else ""
+    bieu_thuc = tien_to + re.escape(mau_chuan) + hau_to
+    return re.search(bieu_thuc, policy_chuan) is not None
+
+
 def kiem_tra_bao_toan_du_kien(q_main: str, q_policy: str) -> list[str]:
     """Trả về danh sách số hiệu / điều khoản / con số có trong q_main nhưng bị rơi khỏi q_policy."""
     du_kien_goc = trich_du_kien_quan_trong(q_main)
+    # Nếu câu gốc không chứa dữ kiện định danh đặc biệt thì coi như bảo toàn đủ
     if not du_kien_goc:
         return []
 
-    policy_chuan = _chuan_hoa_khoang_trang(q_policy).lower()
+    policy_chuan = _chuan_hoa_khoang_trang(q_policy).casefold()
+    # Bỏ số 0 đứng đầu riêng lẻ ở mốc đơn vị (VD: "02 năm" -> "2 năm") nhưng giữ nguyên ".000" trong "3.630.000"
+    policy_bo_0 = re.sub(r"(?<![\d.,])0+(\d)", r"\1", policy_chuan)
     bi_thieu: list[str] = []
+    # Duyệt từng dữ kiện gốc và đối chiếu theo ranh giới số/từ trên q_policy
     for mau in du_kien_goc:
-        mau_chuan = mau.lower()
-        # Chuẩn hóa thêm trường hợp bỏ/giữ số 0 đứng trước ở mốc đơn vị (VD: "02 năm" vs "2 năm")
-        la_so_co_0 = re.sub(r"\b0+(\d)", r"\1", mau_chuan)
-        policy_bo_0 = re.sub(r"\b0+(\d)", r"\1", policy_chuan)
-        if mau_chuan not in policy_chuan and la_so_co_0 not in policy_bo_0:
+        mau_chuan = mau.casefold()
+        la_so_co_0 = re.sub(r"(?<![\d.,])0+(\d)", r"\1", mau_chuan)
+        # Chỉ tính là giữ đủ khi khớp đúng ranh giới ở dạng gốc hoặc dạng bỏ số 0 đứng đầu
+        if not _khop_du_kien_co_ranh_gioi(mau_chuan, policy_chuan) and not _khop_du_kien_co_ranh_gioi(
+            la_so_co_0, policy_bo_0
+        ):
             bi_thieu.append(mau)
     return bi_thieu
+
+
+def _lay_review_action(state: dict[str, Any]) -> str:
+    """Đọc và chuẩn hóa review_action (strip + lower) từ cấp ngoài state hoặc trong review_result."""
+    raw_action = state.get("review_action")
+    # Nếu cấp ngoài không có hoặc rỗng thì đọc dự phòng từ review_result (khi nối từ bước duyệt UI1)
+    if not isinstance(raw_action, str) or not normalize_vn_text(raw_action).strip():
+        review_res = state.get("review_result")
+        # Chỉ đọc trường con khi review_result thực sự là dict
+        if isinstance(review_res, dict):
+            raw_action = review_res.get("review_action")
+    # Toán tử 'or ""' tránh None trước khi chuẩn hóa và đổi về chữ thường
+    return normalize_vn_text(raw_action or "").strip().lower()
 
 
 def chuan_hoa_task_list(
@@ -277,25 +386,44 @@ def chuan_hoa_task_list(
     max_tasks: int = 5,
     max_query_chars: int = 500,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Kiểm tra, lọc rỗng, khử trùng, cắt trần max_tasks và gán task_id cố định (t1..tN)."""
-    # Ưu tiên query_items (giữ được origin: ai / user_edited / user_added); nếu không có thì đọc sub_queries
+    """Kiểm tra, lọc rỗng/sai kiểu, chuẩn hóa NFC, khử trùng, cắt trần max_tasks và gán task_id (t1..tN)."""
+    # Ưu tiên query_items cấp ngoài, rồi sub_queries cấp ngoài; nếu trống thì đọc dự phòng từ review_result
     raw_items = state.get("query_items")
-    nguon_dau_vao: list[tuple[str, str]] = []
+    raw_sub = state.get("sub_queries")
+    review_res = state.get("review_result")
+    # Nếu cấp ngoài đều trống nhưng review_result là dict thì lấy dữ liệu từ review_result
+    if (not isinstance(raw_items, list) or len(raw_items) == 0) and (
+        not isinstance(raw_sub, list) or len(raw_sub) == 0
+    ):
+        if isinstance(review_res, dict):
+            raw_items = review_res.get("query_items")
+            raw_sub = review_res.get("sub_queries")
 
+    nguon_dau_vao: list[tuple[str, str]] = []
+    # Nếu có query_items (giữ được origin: ai / user_edited / user_added) thì duyệt từng phần tử
     if isinstance(raw_items, list) and len(raw_items) > 0:
+        # Duyệt từng phần tử query_items và chỉ chấp nhận str hoặc dict có text là str
         for entry in raw_items:
             if isinstance(entry, dict):
-                text = str(entry.get("text") or "")
-                origin = str(entry.get("origin") or "node1").strip()
+                raw_txt = entry.get("text")
+                # Toán tử if/else chỉ giữ chuỗi thật, bỏ qua text kiểu int/bool/list/None
+                text = raw_txt if isinstance(raw_txt, str) else ""
+                raw_origin = entry.get("origin")
+                # Toán tử if/else chỉ giữ origin dạng chuỗi hợp lệ, ngược lại mặc định "node1"
+                origin = normalize_vn_text(raw_origin).strip() if isinstance(raw_origin, str) else "node1"
+            elif isinstance(entry, str):
+                text = entry
+                origin = "node1"
             else:
-                text = str(entry or "")
+                text = ""
                 origin = "node1"
             nguon_dau_vao.append((text, origin))
-    else:
-        raw_sub = state.get("sub_queries")
-        if isinstance(raw_sub, list):
-            for entry in raw_sub:
-                nguon_dau_vao.append((str(entry or ""), "node1"))
+    elif isinstance(raw_sub, list):
+        # Duyệt sub_queries và chỉ chấp nhận phần tử kiểu str (không ép int/bool/dict thành câu hỏi)
+        for entry in raw_sub:
+            # Toán tử if/else chỉ nhận chuỗi thật; phần tử sai kiểu thành chuỗi rỗng để đếm dropped_empty
+            text = entry if isinstance(entry, str) else ""
+            nguon_dau_vao.append((text, "node1"))
 
     stats = {
         "input_count": len(nguon_dau_vao),
@@ -307,9 +435,10 @@ def chuan_hoa_task_list(
     da_gap: set[str] = set()
     validated: list[dict[str, Any]] = []
 
+    # Chuẩn hóa NFC + xóa zero-width, lọc rỗng, chặn quá dài, khử trùng và cấp task_id cố định
     for text_tho, origin in nguon_dau_vao:
         text_sach = _chuan_hoa_khoang_trang(text_tho)
-        # Bỏ qua mọi dòng rỗng hoặc chỉ toàn khoảng trắng
+        # Bỏ qua mọi dòng rỗng, toàn khoảng trắng, chỉ zero-width hoặc sai kiểu dữ liệu
         if not text_sach:
             stats["dropped_empty_count"] += 1
             continue
@@ -319,8 +448,8 @@ def chuan_hoa_task_list(
             stats["dropped_too_long_count"] += 1
             continue
 
-        # Khử trùng không phân biệt chữ hoa/chữ thường sau khi đã gộp khoảng trắng
-        khoa_trung = text_sach.lower()
+        # Khử trùng không phân biệt chữ hoa/chữ thường sau khi đã chuẩn hóa NFC và gộp khoảng trắng
+        khoa_trung = text_sach.casefold()
         if khoa_trung in da_gap:
             stats["deduped_count"] += 1
             continue
@@ -337,7 +466,7 @@ def chuan_hoa_task_list(
                 "task_id": f"t{thu_tu}",
                 "order": thu_tu,
                 "q_main": text_sach,
-                # Nếu origin rỗng thì mặc định "node1"
+                # Toán tử 'or "node1"' điền mặc định khi origin rỗng
                 "origin": origin or "node1",
             }
         )
@@ -345,10 +474,14 @@ def chuan_hoa_task_list(
     return (validated, stats)
 
 
-def tao_q_policy_an_toan(q_main: str) -> str:
-    """Tạo câu q_policy dự phòng bảo toàn nguyên văn q_main khi LLM rơi dữ kiện hoặc trả lỗi."""
+def tao_q_policy_an_toan(q_main: str, max_policy_chars: int = 600) -> str:
+    """Tạo câu q_policy dự phòng bảo toàn nguyên văn q_main và luôn tuân thủ trần max_policy_chars."""
     noi_dung = _chuan_hoa_khoang_trang(q_main).rstrip("?.!;:")
-    return f"Tất cả chính sách pháp luật quy định về: {noi_dung}."
+    cau_du_phong = f"Tất cả chính sách pháp luật quy định về: {noi_dung}."
+    # Nếu câu dự phòng vượt trần max_policy_chars thì cắt gọn theo ranh giới từ
+    if max_policy_chars > 0 and len(cau_du_phong) > max_policy_chars:
+        return trim_at_word_boundary(cau_du_phong, max_policy_chars)
+    return cau_du_phong
 
 
 def xu_ly_mot_task_policy(
@@ -359,24 +492,30 @@ def xu_ly_mot_task_policy(
 ) -> dict[str, Any]:
     """Viết lại đúng 1 câu q_policy cho 1 Qi — cô lập hoàn toàn lỗi để không ảnh hưởng task khác."""
     start = time.perf_counter()
+    # Tự nạp cấu hình và prompt nếu caller gọi trực tiếp không truyền sẵn
     if cfg is None:
         cfg = load_config()
     if system_prompt is None:
         system_prompt = load_system_prompt()
 
     model_cfg = cfg["model"]
+    # Toán tử 'or {}' phòng trường hợp YAML tối giản bỏ qua mục fallback_model hoặc limits
     fallback_cfg = cfg.get("fallback_model") or {}
     limits = cfg.get("limits") or {}
 
     task_id = str(task_item["task_id"])
     order = int(task_item["order"])
-    q_main = _chuan_hoa_khoang_trang(str(task_item["q_main"]))
+    q_main_tho = _chuan_hoa_khoang_trang(str(task_item["q_main"]))
+    # Lọc sạch các thẻ XML điều khiển ra khỏi q_main trước khi đóng gói sang Node 3/6
+    q_main = _lam_sach_the_xml_dieu_khien(q_main_tho)
+    # Toán tử 'or "node1"' mặc định nguồn khi thiếu origin
     origin = str(task_item.get("origin") or "node1")
     max_policy_chars = int(limits.get("max_policy_chars", 600))
-    max_tokens = int(model_cfg.get("max_tokens", 512))
-    retry_cap = int(model_cfg.get("max_tokens_retry_cap", 1024))
+    max_tokens = int(model_cfg.get("max_tokens", 1536))
+    retry_cap = int(model_cfg.get("max_tokens_retry_cap", 3072))
 
-    safe_item = _vo_hieu_hoa_the_query(q_main)
+    # Thoát mọi biến thể thẻ XML nhạy cảm khi đưa vào khung <user_query_item> gửi LLM
+    safe_item = _vo_hieu_hoa_the_query(q_main_tho)
     messages = [
         ("system", system_prompt),
         ("human", f"<user_query_item>\n{safe_item}\n</user_query_item>"),
@@ -393,43 +532,99 @@ def xu_ly_mot_task_policy(
 
     # Cho phép thử lại tối đa 1 lần nếu bị cắt do finish_reason == "length"
     for attempt in range(2):
+        telemetry: dict[str, Any] = {}
+        # Bắt toàn bộ lỗi cục bộ của nhánh này để cô lập hoàn toàn với các nhánh song song khác
         try:
             res, provider, model_name, fb_flag = _goi_llm(
-                messages, model_cfg, fallback_cfg, max_tokens, llm_runner=llm_runner
+                messages,
+                model_cfg,
+                fallback_cfg,
+                max_tokens,
+                llm_runner=llm_runner,
+                force_fallback=used_fb,
+                telemetry=telemetry,
             )
-            used_fb = used_fb or fb_flag
+            # Ghi nhận đúng cờ fallback của lượt gọi cuối để tránh mâu thuẫn provider vs fallback
+            used_fb = fb_flag
             content, finish_reason = _lay_text_va_reason(res)
 
+            # Nếu nhà cung cấp chặn an toàn (content_filter) -> khóa ngay invalid_query để Node 3 bỏ qua
+            if finish_reason == "content_filter":
+                status = "invalid_query"
+                q_policy = ""
+                error_msg = "Yêu cầu bị bộ lọc an toàn (content_filter) từ chối."
+                break
+
+            # Nếu bị cắt giữa chừng do hết max_tokens thì nâng trần 1 lần lên retry_cap rồi gọi lại
             if finish_reason == "length":
                 if attempt == 0 and max_tokens < retry_cap:
                     max_tokens = min(max_tokens * 2, retry_cap)
                     continue
                 raise ValueError("Phản hồi q_policy bị cắt do thiếu max_tokens.")
 
-            parsed = _boc_json_an_toan(content)
+            # Thử giải mã JSON; nếu model từ chối bằng plain text an toàn thì khóa invalid_query
+            try:
+                parsed = _boc_json_an_toan(content)
+            except ValueError:
+                if _LLM_REFUSAL_RE.search(content):
+                    status = "invalid_query"
+                    q_policy = ""
+                    error_msg = "Model từ chối yêu cầu không hợp lệ hoặc có dấu hiệu injection."
+                    break
+                raise
+
+            # Nếu LLM báo rõ trạng thái từ chối/bỏ qua trong JSON -> khóa ngay invalid_query
+            # Toán tử 'or ""' tránh None trước khi strip/lower
+            parsed_status = str(parsed.get("status") or "").strip().lower()
+            if parsed_status in {"skipped", "invalid_query", "rejected"}:
+                status = "invalid_query"
+                q_policy = ""
+                error_msg = f"Yêu cầu bị từ chối với status='{parsed_status}'."
+                break
+
+            # Kiểm tra bắt buộc có khóa q_policy và phải là kiểu str (không ép list/dict/int/bool sang str)
             if "q_policy" not in parsed:
                 raise ValueError("JSON thiếu khóa 'q_policy'.")
+            raw_q_policy = parsed.get("q_policy")
+            if not isinstance(raw_q_policy, str):
+                raise ValueError(
+                    f"Trường 'q_policy' phải là chuỗi (nhận kiểu {type(raw_q_policy).__name__})."
+                )
 
-            raw_policy = _chuan_hoa_khoang_trang(str(parsed.get("q_policy") or ""))
-            # Nếu LLM xác định đầu vào không phải câu tra cứu pháp luật (VD: prompt injection thuần)
-            if not raw_policy:
+            raw_policy = _chuan_hoa_khoang_trang(raw_q_policy)
+            # Nếu LLM xác định đầu vào không phải câu tra cứu pháp luật (VD: prompt injection thuần) hoặc q_main rỗng sau làm sạch
+            if not raw_policy or not q_main:
                 status = "invalid_query"
                 q_policy = ""
                 error_msg = "Không tạo được câu truy vấn chính sách hợp lệ từ yêu cầu này."
                 break
 
-            # Cắt an toàn theo giới hạn độ dài q_policy
-            # Cú pháp [:max_policy_chars] lấy từ ký tự đầu (0) đến trước vị trí max_policy_chars
-            q_policy = raw_policy[:max_policy_chars].strip()
+            # Cắt an toàn theo trần max_policy_chars ở ranh giới từ để không đứt giữa từ
+            q_policy = trim_at_word_boundary(raw_policy, max_policy_chars)
 
-            # Hậu kiểm bảo toàn số hiệu văn bản, Điều/Khoản và con số kèm đơn vị
-            missing_facts = kiem_tra_bao_toan_du_kien(q_main, q_policy)
-            if missing_facts:
-                q_policy = tao_q_policy_an_toan(q_main)
+            # Nếu LLM chép nguyên văn q_main hoặc trả về danh sách đánh số nhiều câu -> chuyển sang câu dự phòng an toàn
+            if q_policy.casefold() == q_main.casefold():
+                q_policy = tao_q_policy_an_toan(q_main, max_policy_chars=max_policy_chars)
                 policy_fallback_used = True
-                error_msg = f"LLM làm rơi dữ kiện ({', '.join(missing_facts)}); đã dùng câu chính sách giữ nguyên văn."
+                error_msg = "LLM lặp lại nguyên văn q_main; đã dùng câu chính sách an toàn."
+            elif _MULTI_NUMBERED_POLICY_RE.search(q_policy):
+                q_policy = tao_q_policy_an_toan(q_main, max_policy_chars=max_policy_chars)
+                policy_fallback_used = True
+                error_msg = "LLM trả về nhiều câu đánh số thay vì đúng 1 câu q_policy; đã dùng câu chính sách an toàn."
+            else:
+                # Hậu kiểm bảo toàn số hiệu văn bản, Điều/Khoản/Điểm/Chương và con số kèm đơn vị
+                missing_facts = kiem_tra_bao_toan_du_kien(q_main, q_policy)
+                if missing_facts:
+                    q_policy = tao_q_policy_an_toan(q_main, max_policy_chars=max_policy_chars)
+                    policy_fallback_used = True
+                    error_msg = f"LLM làm rơi dữ kiện ({', '.join(missing_facts)}); đã dùng câu chính sách giữ nguyên văn."
             break
         except Exception as err:
+            # Bảo toàn telemetry lượt gọi gần nhất ngay cả khi cả primary và fallback đều lỗi
+            provider = str(telemetry.get("provider") or provider)
+            model_name = str(telemetry.get("model") or model_name)
+            # Toán tử if/else giữ cờ fallback thực tế từ telemetry khi fallback đã được gọi
+            used_fb = bool(telemetry["fallback"]) if "fallback" in telemetry else used_fb
             status = "error"
             q_policy = ""
             error_msg = str(err)
@@ -522,8 +717,8 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
     max_query_chars = int(limits.get("max_query_chars", 500))
     max_workers = max(1, int(limits.get("max_workers", max_tasks)))
 
-    # Bước 1: Kiểm tra nếu người dùng đã bấm Hủy ở UI1 thì dừng sạch, không gọi LLM
-    if str(state.get("review_action") or "").lower() == "cancel":
+    # Bước 1: Kiểm tra nếu người dùng đã bấm Hủy ở UI1 (kể cả khoảng trắng hoặc trong review_result) thì dừng sạch
+    if _lay_review_action(state) == "cancel":
         empty_stats = {"input_count": 0, "dropped_empty_count": 0, "deduped_count": 0, "dropped_too_long_count": 0, "truncated_count": 0}
         return {
             "validated_tasks": [],
@@ -577,8 +772,10 @@ def build_node2_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
         """Bước 2a: Kiểm tra Task List và chuẩn bị danh sách nhiệm vụ cần fan-out."""
         started_at = time.perf_counter()
         cfg = load_config()
+        # Toán tử 'or {}' phòng trường hợp YAML thiếu mục limits
         limits = cfg.get("limits") or {}
-        if str(state.get("review_action") or "").lower() == "cancel":
+        # Kiểm tra hủy trên cả review_action cấp ngoài (có strip) lẫn review_result lồng nhau
+        if _lay_review_action(dict(state)) == "cancel":
             return {
                 "validated_tasks": [],
                 "raw_task_packages": None,  # Reset kết quả cũ nếu cùng thread_id trên checkpointer
@@ -652,8 +849,15 @@ def build_node2_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
             error_override=err_override,
             status_override=status_override,
         )
-        # Ghi danh sách đã sắp xếp vào task_packages (trường thường, không dùng reducer add)
-        return {"task_packages": sorted_packages, "node2_meta": meta_cuoi}
+        # Ghi danh sách đã sắp xếp vào task_packages và reset các trường input tạm tránh rò state lượt cũ trên MemorySaver
+        return {
+            "task_packages": sorted_packages,
+            "node2_meta": meta_cuoi,
+            "review_action": "",
+            "review_result": {},
+            "query_items": [],
+            "sub_queries": [],
+        }
 
     workflow = StateGraph(Node2State)
     workflow.add_node("2a_validateTasks", _validate_node)

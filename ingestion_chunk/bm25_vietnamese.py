@@ -156,11 +156,17 @@ def tao_chuoi_dau_vao_vector(
 
 
 def tach_tu_phap_ly_tieng_viet(van_ban: str) -> list[str]:
-    """Tách văn bản tiếng Việt thành danh sách token tối ưu cho BM25 pháp lý."""
-    if not van_ban or not van_ban.strip():
+    """Tách văn bản tiếng Việt thành danh sách token tối ưu cho BM25 pháp lý (chuẩn hóa NFC trước khi tách)."""
+    # Nếu chuỗi đầu vào rỗng hoặc None thì trả danh sách rỗng ngay
+    if not van_ban:
+        return []
+    # Chuẩn hóa Unicode NFC để chuỗi NFD (macOS/PDF) và NFC luôn tạo 100% cùng tập token BM25
+    van_ban_nfc = unicodedata.normalize("NFC", van_ban)
+    # Bỏ qua nếu toàn bộ văn bản chỉ gồm khoảng trắng
+    if not van_ban_nfc.strip():
         return []
 
-    van_ban_thuong = van_ban.lower()
+    van_ban_thuong = van_ban_nfc.lower()
     danh_sach_token: list[str] = []
 
     # 1. Trích nguyên khối số hiệu văn bản luật (cả bản gốc có dấu và bản bỏ dấu)

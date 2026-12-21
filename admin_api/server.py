@@ -62,6 +62,7 @@ for duong_dan in (
 import edu_rag_pipeline as rag_pipeline
 from admin_auth_service import AdminAuthService
 from auth_service import AuthService
+from backend_utils import validate_safe_url
 from session_store import SessionStore, make_user_thread_id, sanitize_thread_id, strip_user_thread_prefix
 
 from admin_log import (
@@ -95,9 +96,9 @@ INGESTION_CONFIG_PATH = INGESTION_DIR / "config.yaml"
 # Múi giờ Việt Nam (UTC+7)
 _VN_TZ = timezone(timedelta(hours=7))
 
-# Khóa quản lý hủy request đang chạy cho Node 1 & luồng Chat Pipeline
+# Khóa quản lý hủy request đang chạy cho Node 1 & luồng Chat Pipeline (lưu danh sách (event, owner_uid, owner_ip))
 _CANCEL_LOCK = threading.Lock()
-_ACTIVE_REQUESTS: dict[str, threading.Event] = {}
+_ACTIVE_REQUESTS: dict[str, list[tuple[threading.Event, str, str]]] = {}
 
 # Khởi tạo SessionStore (ưu tiên Supabase Postgres + LangGraph PostgresSaver, tự xóa sau 30 ngày)
 _SESSION_STORE = SessionStore(sqlite_path=OUTPUT_DIR / "chat_sessions.sqlite3")
@@ -110,10 +111,14 @@ _SHARED_DOWNSTREAM_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=_SES
 # Graph stateless riêng cho chế độ Khách (không ghi checkpoint xuống Supabase Postgres)
 _GUEST_STATELESS_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=None)
 
-# Giới hạn tần suất gọi API chat theo IP (sliding window 60s) chống spam đốt token
+# Giới hạn tần suất gọi API theo IP (sliding window 60s) kèm tự dọn khóa rỗng chống rò rỉ RAM
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, deque[float]] = {}
+_RATE_OPS_COUNT = 0
+_RATE_SWEEP_EVERY_OPS = 32
+_MAX_RATE_BUCKETS = 4096
 CHAT_RATE_LIMIT_PER_MIN = int(os.getenv("CHAT_RATE_LIMIT_PER_MIN", "60"))
+ADMIN_LOGIN_RATE_LIMIT_PER_MIN = int(os.getenv("ADMIN_LOGIN_RATE_LIMIT_PER_MIN", "15"))
 
 # Cache nhẹ danh sách payload khi browse Admin (tự làm mới mỗi khi có ghi/rollback/xóa)
 _CACHE_LOCK = threading.Lock()
@@ -370,20 +375,63 @@ def _xac_dinh_admin(headers: Any) -> dict[str, Any] | None:
     return _ADMIN_AUTH.get_admin_by_token(token)
 
 
-def _kiem_tra_rate_limit(client_ip: str) -> bool:
-    """Giới hạn tần suất gọi API chat theo cửa sổ trượt 60s cho từng địa chỉ IP."""
-    if CHAT_RATE_LIMIT_PER_MIN <= 0:
+def _don_dep_rate_buckets_locked(now: float) -> None:
+    """Dọn toàn bộ khóa IP hết hạn/rỗng khỏi _RATE_BUCKETS và kẹp trần bộ nhớ tối đa (gọi trong _RATE_LOCK)."""
+    stale_keys: list[str] = []
+    # Quét từng khóa IP để bỏ các mốc thời gian cũ hơn 60 giây
+    for key, bucket in _RATE_BUCKETS.items():
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        # Gom các khóa đã rỗng để xóa hẳn khỏi dict
+        if not bucket:
+            stale_keys.append(key)
+    # Xóa từng khóa rỗng khỏi RAM
+    for key in stale_keys:
+        _RATE_BUCKETS.pop(key, None)
+
+    # Nếu tổng số IP vẫn vượt trần _MAX_RATE_BUCKETS thì loại bỏ các khóa hoạt động cũ nhất
+    if len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS:
+        # Sắp xếp khóa theo mốc request gần nhất tăng dần bằng lambda
+        ordered = sorted(_RATE_BUCKETS.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+        to_drop = len(_RATE_BUCKETS) - _MAX_RATE_BUCKETS + 1
+        # Cú pháp [:to_drop] cắt đúng số lượng khóa cũ nhất cần thu hồi
+        for key, _ in ordered[:to_drop]:
+            _RATE_BUCKETS.pop(key, None)
+
+
+def _kiem_tra_rate_limit(client_ip: str, max_per_min: int | None = None) -> bool:
+    """Giới hạn tần suất gọi API theo cửa sổ trượt 60s cho từng IP và tự dọn khóa hết hạn khỏi RAM."""
+    global _RATE_OPS_COUNT
+    # Toán tử if/else dùng ngưỡng riêng (VD: đăng nhập Admin) hoặc ngưỡng chung CHAT_RATE_LIMIT_PER_MIN
+    limit = CHAT_RATE_LIMIT_PER_MIN if max_per_min is None else max_per_min
+    if limit <= 0:
         return True
     now = time.monotonic()
     with _RATE_LOCK:
+        _RATE_OPS_COUNT += 1
+        # Định kỳ dọn khóa hết hạn hoặc dọn ngay khi chạm trần bộ nhớ tối đa
+        if _RATE_OPS_COUNT >= _RATE_SWEEP_EVERY_OPS or len(_RATE_BUCKETS) >= _MAX_RATE_BUCKETS:
+            _don_dep_rate_buckets_locked(now)
+            _RATE_OPS_COUNT = 0
+
         bucket = _RATE_BUCKETS.get(client_ip)
+        # Loại bỏ các mốc thời gian đã quá 60 giây của IP hiện tại
+        if bucket is not None:
+            while bucket and (now - bucket[0]) > 60.0:
+                bucket.popleft()
+            # Xóa khóa nếu deque đã rỗng để không giữ rác trong dict
+            if not bucket:
+                _RATE_BUCKETS.pop(client_ip, None)
+                bucket = None
+
+        # Từ chối 429 nếu số lượt trong 60s gần nhất đã chạm hoặc vượt giới hạn
+        if bucket is not None and len(bucket) >= limit:
+            return False
+
+        # Khởi tạo deque mới khi IP chưa có khóa trong dict
         if bucket is None:
             bucket = deque()
             _RATE_BUCKETS[client_ip] = bucket
-        while bucket and (now - bucket[0]) > 60.0:
-            bucket.popleft()
-        if len(bucket) >= CHAT_RATE_LIMIT_PER_MIN:
-            return False
         bucket.append(now)
         return True
 
@@ -534,30 +582,58 @@ def _demo_mock_pipeline_runners():
     }
 
 
-def _dang_ky_request(request_id: str) -> threading.Event:
+def _dang_ky_request(request_id: str, owner_user_id: str = "", owner_ip: str = "") -> threading.Event:
+    """Đăng ký event hủy cho request_id kèm chủ sở hữu (user_id, client_ip), hỗ trợ nhiều request trùng mã."""
     event = threading.Event()
+    # Chỉ ghi nhận vào bảng đang chạy khi caller có truyền request_id
     if request_id:
         with _CANCEL_LOCK:
-            _ACTIVE_REQUESTS[request_id] = event
+            ds = _ACTIVE_REQUESTS.setdefault(request_id, [])
+            # Toán tử 'or ""' chuẩn hóa chủ sở hữu và IP về chuỗi an toàn
+            ds.append((event, str(owner_user_id or ""), str(owner_ip or "")))
     return event
 
 
-def _huy_request(request_id: str) -> bool:
+def _huy_request(request_id: str, caller_user_id: str = "", caller_ip: str = "") -> bool:
+    """Kích hoạt hủy toàn bộ request khớp request_id và đúng quyền sở hữu (chặn hủy trộm giữa các client)."""
     if not request_id:
         return False
+    # Toán tử 'or ""' chuẩn hóa thông tin người gọi hủy
+    uid = str(caller_user_id or "")
+    ip = str(caller_ip or "")
     with _CANCEL_LOCK:
-        event = _ACTIVE_REQUESTS.get(request_id)
-        if event is None:
+        entries = _ACTIVE_REQUESTS.get(request_id)
+        if not entries:
             return False
-        event.set()
-        return True
+        cancelled_any = False
+        # Duyệt từng request cùng mã và chỉ hủy các mục khớp quyền sở hữu
+        for event, owner_uid, owner_ip in entries:
+            # Nếu người gọi có Bearer token: bắt buộc khớp đúng user_id với request có chủ sở hữu
+            if uid:
+                # Toán tử if/else phân biệt request đã đăng nhập vs request khách
+                allowed = (uid == owner_uid) if owner_uid else (not owner_ip or owner_ip == ip)
+            else:
+                # Người gọi không gửi token (Khách hoặc nút Hủy frontend): chỉ cho phép hủy từ đúng IP khởi tạo
+                allowed = (not owner_ip) or (owner_ip == ip)
+            if allowed:
+                event.set()
+                cancelled_any = True
+        return cancelled_any
 
 
 def _xoa_request(request_id: str, event: threading.Event) -> None:
+    """Gỡ đúng event đã hoàn tất khỏi danh sách theo dõi và xóa hẳn khóa nếu không còn request nào."""
     if not request_id:
         return
     with _CANCEL_LOCK:
-        if _ACTIVE_REQUESTS.get(request_id) is event:
+        entries = _ACTIVE_REQUESTS.get(request_id)
+        if not entries:
+            return
+        # List comprehension giữ lại các request khác đang dùng chung request_id
+        remaining = [item for item in entries if item[0] is not event]
+        if remaining:
+            _ACTIVE_REQUESTS[request_id] = remaining
+        else:
             _ACTIVE_REQUESTS.pop(request_id, None)
 
 
@@ -590,14 +666,70 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         # Ghi gọn log HTTP ra stdout để dễ theo dõi qua `docker logs`
         print(f"[HTTP] {self.address_string()} - {format % args}")
 
+    def _la_duong_dan_nhay_cam(self) -> tuple[bool, bool]:
+        """Xác định request hiện tại có thuộc nhóm /admin/* hoặc /auth/* hay không."""
+        raw_path = unquote(urlparse(self.path).path)
+        # Bóc tiền tố /api nếu client gọi qua proxy /api/...
+        norm_path = raw_path[4:] if raw_path.startswith("/api/") else raw_path  # Cú pháp [4:] cắt bỏ "/api"
+        is_admin = norm_path == "/admin" or norm_path.startswith("/admin/")
+        is_auth = norm_path == "/auth" or norm_path.startswith("/auth/")
+        return (is_admin, is_auth)
+
+    def _lay_cors_origin(self, is_admin: bool) -> str | None:
+        """Tính giá trị Access-Control-Allow-Origin theo CORS_ALLOWED_ORIGINS (không dùng '*' cho /admin/*)."""
+        # Toán tử 'or ""' tránh None khi client không gửi header Origin
+        req_origin = str(self.headers.get("Origin") or "").strip()
+        allowed_raw = (os.getenv("CORS_ALLOWED_ORIGINS") or "").strip()
+        # Nếu đã cấu hình danh sách CORS_ALLOWED_ORIGINS thì chỉ cho phép đúng origin trong danh sách
+        if allowed_raw:
+            # Set comprehension tách danh sách origin hợp lệ phân tách bằng dấu phẩy
+            allowed_set = {item.strip().rstrip("/") for item in allowed_raw.split(",") if item.strip()}
+            if req_origin and req_origin.rstrip("/") in allowed_set:
+                return req_origin
+            return None
+
+        # Với nhóm /admin/* khi chưa set CORS_ALLOWED_ORIGINS: tuyệt đối không trả '*' (chỉ phản hồi localhost/127.0.0.1 hợp lệ)
+        if is_admin:
+            if req_origin:
+                try:
+                    safe_origin = validate_safe_url(req_origin, field_name="Origin").rstrip("/")
+                    parsed_o = urlparse(safe_origin)
+                    if (parsed_o.hostname or "").lower() in ("localhost", "127.0.0.1"):
+                        return req_origin
+                except ValueError:
+                    return None
+            return None
+
+        # Giữ '*' mặc định cho các API hỏi đáp công khai khi chưa cấu hình CORS_ALLOWED_ORIGINS
+        return "*"
+
+    def _gui_header_bao_mat(self, *, is_json: bool = False, is_pdf: bool = False) -> None:
+        """Gắn đầy đủ header bảo mật (nosniff, X-Frame-Options, Cache-Control) và CORS nhất quán."""
+        is_admin, is_auth = self._la_duong_dan_nhay_cam()
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # Cho phép iframe cùng nguồn đối với file PDF văn bản gốc; các nội dung khác đặt DENY chống clickjacking
+        frame_policy = "SAMEORIGIN" if is_pdf else "DENY"  # Toán tử if/else phân biệt PDF xem nhúng vs API/HTML
+        self.send_header("X-Frame-Options", frame_policy)
+        # Chống cache trình duyệt/proxy với dữ liệu JSON nhạy cảm và toàn bộ route /auth/*, /admin/*
+        if is_json or is_admin or is_auth:
+            self.send_header("Cache-Control", "no-store")
+
+        cors_origin = self._lay_cors_origin(is_admin=is_admin)
+        # Chỉ gửi Access-Control-Allow-Origin khi origin được phép
+        if cors_origin:
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
+            if cors_origin != "*":
+                self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
+
     def _send_json(self, code: int, data: dict[str, Any]) -> None:
+        """Gửi phản hồi JSON UTF-8 kèm header bảo mật và CORS."""
         try:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
-            self.send_header("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
+            self._gui_header_bao_mat(is_json=True)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -605,22 +737,24 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def _send_file(self, file_path: Path) -> None:
+        """Phục vụ tệp tĩnh (PDF/HTML/JS/CSS) kèm header bảo mật chuẩn."""
         mime, _ = mimetypes.guess_type(str(file_path))
         content_type = mime or "application/octet-stream"
         if content_type.startswith("text/") or content_type == "application/javascript":
             content_type = f"{content_type}; charset=utf-8"
         raw = file_path.read_bytes()
+        is_pdf = file_path.suffix.lower() == ".pdf" or content_type == "application/pdf"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self._gui_header_bao_mat(is_json=False, is_pdf=is_pdf)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
     def do_OPTIONS(self) -> None:
+        """Phản hồi preflight CORS (204) theo chính sách bảo mật thống nhất."""
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, GET, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Token")
+        self._gui_header_bao_mat(is_json=False)
         self.end_headers()
 
     def _doc_json_body(self) -> dict[str, Any] | None:
@@ -654,6 +788,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             if path.startswith("/sessions/"):
+                # Áp giới hạn tần suất theo IP cho thao tác ghi phiên
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 user = _xac_dinh_nguoi_dung(self.headers)
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để lưu phiên lên Supabase PostgreSQL."})
@@ -691,11 +829,18 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             path = path[4:]  # Cắt bỏ tiền tố "/api"
         try:
             if path.startswith("/sessions/"):
+                # Áp giới hạn tần suất theo IP cho thao tác xóa phiên
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 user = _xac_dinh_nguoi_dung(self.headers)
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để xóa phiên trên Supabase PostgreSQL."})
                     return
                 raw_sid = path[len("/sessions/") :].strip()  # Lấy mã phiên sau tiền tố
+                # Chặn session_id rỗng (DELETE /sessions/) thống nhất với do_PUT
+                if not raw_sid:
+                    raise ValueError("Thiếu session_id.")
                 uid = str(user["id"])
                 thread_id = make_user_thread_id(uid, raw_sid)
                 deleted = _SESSION_STORE.delete_session(session_id=thread_id, user_id=uid)
@@ -708,10 +853,13 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
     def do_GET(self) -> None:
+        """Xử lý toàn bộ route GET (API công khai, Sessions, Admin, tài liệu PDF và SPA tĩnh)."""
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        # Lưu cờ is_api TRƯỚC khi cắt '/api' để mọi GET /api/* không khớp trả 401/404 JSON thay vì rơi xuống index.html
+        is_api = path.startswith("/api/")
         # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api (dùng chung cho Vite dev và frontend/dist)
-        if path.startswith("/api/"):
+        if is_api:
             # Cắt bỏ đúng 4 ký tự "/api" ở đầu đường dẫn
             path = path[4:]
         query = parse_qs(parsed.query)
@@ -723,6 +871,11 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/chat/storage-status":
                 info = _SESSION_STORE.status_info()
+                # Ẩn chi tiết chuỗi lỗi DB nội bộ (host/user/cổng Postgres) trên endpoint công khai
+                raw_init_err = str(info.get("init_error") or "").strip()
+                info["has_init_error"] = bool(raw_init_err)
+                # Toán tử if/else thay thông báo kỹ thuật nhạy cảm bằng thông báo rút gọn an toàn
+                info["init_error"] = "Không thể kết nối cơ sở dữ liệu đám mây, đang dùng bộ nhớ cục bộ." if raw_init_err else ""
                 info["auth_backend"] = _AUTH_SERVICE.backend_name
                 info["smtp_configured"] = _AUTH_SERVICE.smtp_configured
                 info["supabase_auth_configured"] = _SESSION_STORE.backend_name == "supabase_postgres"
@@ -739,6 +892,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/sessions":
+                # Áp giới hạn tần suất theo IP cho thao tác liệt kê phiên
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 user = _xac_dinh_nguoi_dung(self.headers)
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để đọc danh sách phiên trên Supabase."})
@@ -809,7 +966,14 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/admin/logs":
-                limit = int((query.get("limit") or ["100"])[0])
+                # Parse tham số limit an toàn trong try/except để trả 400 JSON thay vì crash 500
+                try:
+                    raw_limit = int((query.get("limit") or ["100"])[0])
+                except ValueError:
+                    self._send_json(400, {"status": "FAIL", "error": "Tham số limit phải là số nguyên hợp lệ."})
+                    return
+                # Kẹp limit trong khoảng [1, 500] chống slice âm hoặc truy vấn quá lớn
+                limit = max(1, min(500, raw_limit))
                 self._send_json(200, lay_danh_sach_log_co_rollback(ADMIN_EVENTS_PATH, AUDIT_LOG_PATH, limit=limit))
                 return
 
@@ -817,21 +981,38 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"items": _doc_pending_effective()})
                 return
 
-            # Phục vụ trực tiếp file PDF/tài liệu luật gốc trong public/laws/ (chặn path traversal)
+            # Phục vụ trực tiếp file PDF/tài liệu luật gốc trong public/laws/ (chặn path traversal & null byte)
             if path.startswith("/public/laws/") or path.startswith("/laws/"):
                 # Cắt bỏ tiền tố "/public/laws/" hoặc "/laws/" để lấy đường dẫn tương đối an toàn
                 rel_str = path[len("/public/laws/") :] if path.startswith("/public/laws/") else path[len("/laws/") :]
+                # Chặn null byte ngay từ đầu để trả 400 thay vì crash 500 ở Path.is_file()
+                if "\x00" in rel_str:
+                    self._send_json(400, {"status": "FAIL", "error": "Đường dẫn tài liệu không hợp lệ."})
+                    return
                 base_dir = PUBLIC_LAWS_DIR.resolve()
-                target = (base_dir / rel_str).resolve()
+                # Bọc resolve() trong try/except để chặn lỗi hệ điều hành với ký tự đường dẫn bất thường
                 try:
-                    target.relative_to(base_dir)
-                except ValueError:
+                    target = (base_dir / rel_str).resolve()
+                except (OSError, ValueError):
+                    self._send_json(400, {"status": "FAIL", "error": "Đường dẫn tài liệu không hợp lệ."})
+                    return
+                # Dùng is_relative_to bảo đảm tệp đích nằm tuyệt đối bên trong PUBLIC_LAWS_DIR
+                if not target.is_relative_to(base_dir):
                     self._send_json(403, {"error": "Đường dẫn tài liệu không hợp lệ."})
                     return
                 if not target.is_file():
                     self._send_json(404, {"error": "Không tìm thấy tệp văn bản gốc."})
                     return
                 self._send_file(target)
+                return
+
+            # Mọi yêu cầu GET mang tiền tố /api/ không khớp endpoint nào đều trả 401/404 JSON (không rơi xuống index.html)
+            if is_api:
+                # Chặn 401 trước nếu là đường dẫn /api/admin* chưa có token Admin hợp lệ
+                if (path == "/admin" or path.startswith("/admin/")) and not _xac_dinh_admin(self.headers):
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập tài khoản Admin để truy cập."})
+                    return
+                self._send_json(404, {"status": "FAIL", "error": "Không tìm thấy endpoint."})
                 return
 
             # Giữ nguyên 2 form HTML kiểm thử cũ
@@ -846,9 +1027,20 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             # Phục vụ frontend React build sẵn (frontend/dist/) cho cả / và /admin
             if FRONTEND_DIST_DIR.exists():
                 if path != "/" and not path.startswith("/admin"):
-                    # Cắt bỏ dấu "/" đầu đường dẫn để nối an toàn vào FRONTEND_DIST_DIR
-                    candidate = (FRONTEND_DIST_DIR / path.lstrip("/")).resolve()
-                    if str(candidate).startswith(str(FRONTEND_DIST_DIR.resolve())) and candidate.is_file():
+                    # Chặn null byte trước khi gọi Path.resolve()/is_file()
+                    if "\x00" in path:
+                        self._send_json(400, {"status": "FAIL", "error": "Đường dẫn không hợp lệ."})
+                        return
+                    dist_root = FRONTEND_DIST_DIR.resolve()
+                    # Bọc resolve() an toàn để chặn lỗi đường dẫn không hợp lệ
+                    try:
+                        # Cắt bỏ dấu "/" đầu đường dẫn để nối an toàn vào FRONTEND_DIST_DIR
+                        candidate = (dist_root / path.lstrip("/")).resolve()
+                    except (OSError, ValueError):
+                        self._send_json(400, {"status": "FAIL", "error": "Đường dẫn không hợp lệ."})
+                        return
+                    # Dùng is_relative_to thay cho str.startswith để chặn partial path traversal (CWE-22, VD: dist_secret)
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
                         self._send_file(candidate)
                         return
                 index_file = FRONTEND_DIST_DIR / "index.html"
@@ -930,8 +1122,15 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         status_filter = (query.get("status") or [""])[0].strip()
         type_filter = (query.get("type") or ["parent"])[0].strip()
         q_filter = (query.get("q") or [""])[0].strip().lower()
-        limit = max(1, min(100, int((query.get("limit") or ["30"])[0])))
-        offset = max(0, int((query.get("offset") or ["0"])[0]))
+        # Parse limit/offset trong try/except để trả 400 JSON khi sai kiểu số nguyên
+        try:
+            raw_limit = int((query.get("limit") or ["30"])[0])
+            raw_offset = int((query.get("offset") or ["0"])[0])
+        except ValueError:
+            self._send_json(400, {"status": "FAIL", "error": "Tham số limit/offset phải là số nguyên hợp lệ."})
+            return
+        limit = max(1, min(500, raw_limit))
+        offset = max(0, raw_offset)
         refresh = (query.get("refresh") or ["0"])[0] == "1"
 
         tat_ca = _lay_toan_bo_payload_qdrant(store, force_refresh=refresh)
@@ -1002,12 +1201,28 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         try:
             # --- 1. Nhóm endpoint Admin POST (tách biệt hoàn toàn với tài khoản user thường) ---
             if path == "/admin/auth/login":
+                client_ip = self.client_address[0]
+                # Toán tử if/else chọn ngưỡng chặt hơn giữa ADMIN_LOGIN_RATE_LIMIT_PER_MIN và CHAT_RATE_LIMIT_PER_MIN
+                admin_limit = (
+                    min(ADMIN_LOGIN_RATE_LIMIT_PER_MIN, CHAT_RATE_LIMIT_PER_MIN)
+                    if CHAT_RATE_LIMIT_PER_MIN > 0
+                    else ADMIN_LOGIN_RATE_LIMIT_PER_MIN
+                )
+                # Kiểm tra đồng thời giới hạn chung theo IP và giới hạn chặt riêng cho cổng đăng nhập Admin
+                if not _kiem_tra_rate_limit(client_ip) or not _kiem_tra_rate_limit(
+                    f"admin_login:{client_ip}", max_per_min=admin_limit
+                ):
+                    self._send_json(
+                        429,
+                        {"status": "FAIL", "error": "Quá nhiều yêu cầu đăng nhập Admin trong 1 phút, vui lòng thử lại sau."},
+                    )
+                    return
                 try:
                     kq = _ADMIN_AUTH.login(
                         username=str(body.get("username") or ""),
                         password=str(body.get("password") or ""),
                         secret_key=str(body.get("secret_key") or ""),
-                        client_ip=self.client_address[0],
+                        client_ip=client_ip,
                     )
                     self._send_json(200, kq)
                 except RuntimeError as rt_err:
@@ -1089,8 +1304,17 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                         return
 
                     # Hỗ trợ đăng nhập bằng identifier, username hoặc email
-                    dinh_danh = str(body.get("identifier") or body.get("username") or body.get("email") or "")
-                    kq = _AUTH_SERVICE.login(identifier=dinh_danh, password=str(body.get("password") or ""))
+                    dinh_danh = str(body.get("identifier") or body.get("username") or body.get("email") or "").strip()
+                    mat_khau = str(body.get("password") or "")
+                    # Thiếu trường bắt buộc trả HTTP 400; sai thông tin đăng nhập trả HTTP 401
+                    if not dinh_danh or not mat_khau:
+                        self._send_json(400, {"status": "FAIL", "error": "Vui lòng nhập tên đăng nhập/email và mật khẩu."})
+                        return
+                    try:
+                        kq = _AUTH_SERVICE.login(identifier=dinh_danh, password=mat_khau)
+                    except ValueError as auth_err:
+                        self._send_json(401, {"status": "FAIL", "error": str(auth_err)})
+                        return
                     if kq.get("status") == "NEEDS_OTP":
                         self._send_json(
                             403,
@@ -1109,6 +1333,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/sessions":
+                # Áp giới hạn tần suất theo IP cho thao tác tạo/cập nhật phiên
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 user = _xac_dinh_nguoi_dung(self.headers)
                 if not user:
                     self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập để tạo/lưu phiên trên Supabase."})
@@ -1136,7 +1364,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             # --- 2. Chat Pipeline API (nối toàn luồng 1 -> 2 -> 3 -> 6 -> 10c -> 10a) ---
             if path == "/chat/cancel" or path == "/test/1_nodeQueryRewrite/cancel":
                 request_id = str(body.get("request_id") or "").strip()
-                cancelled = _huy_request(request_id)
+                caller_user = _xac_dinh_nguoi_dung(self.headers)
+                # Toán tử if/else trích user_id khi client gửi Bearer token hợp lệ
+                caller_uid = str(caller_user["id"]) if caller_user else ""
+                cancelled = _huy_request(request_id, caller_user_id=caller_uid, caller_ip=self.client_address[0])
                 # Toán tử if/else rút gọn: báo đúng trạng thái hủy cho client
                 self._send_json(200, {"status": "cancelled" if cancelled else "not_found", "request_id": request_id})
                 return
@@ -1164,11 +1395,18 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
             # --- 3. Giữ nguyên các endpoint Node 1 tương thích ngược ---
             if path == "/test/1_nodeQueryRewrite":
+                # Áp giới hạn tần suất theo IP cho endpoint thử nghiệm Node 1 chống đốt token LLM
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 tester = _load_node1_tester()
                 use_mock = bool(body.pop("_use_mock", True))
                 request_id = str(body.pop("request_id", "") or "").strip()
                 runner = _demo_mock_llm_runner if use_mock else None
-                cancel_event = _dang_ky_request(request_id)
+                caller_user = _xac_dinh_nguoi_dung(self.headers)
+                # Toán tử if/else gắn chủ sở hữu cho request_id để chống hủy trộm
+                owner_uid = str(caller_user["id"]) if caller_user else ""
+                cancel_event = _dang_ky_request(request_id, owner_user_id=owner_uid, owner_ip=self.client_address[0])
                 try:
                     da_huy, result = _chay_co_the_huy(
                         lambda: tester.run_test(custom_input=body, llm_runner=runner),
@@ -1186,6 +1424,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/test/1_nodeQueryRewrite/review":
+                # Áp giới hạn tần suất theo IP cho endpoint review Node 1
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 tester = _load_node1_tester()
                 node_module = tester.load_target_node()
                 ai_items = body.get("ai_items") or []
@@ -1200,24 +1442,26 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"status": "FAIL", "error": str(err)})
 
     def _handle_chat_rewrite(self, body: dict[str, Any]) -> None:
-        """Gọi Node 1 kèm conversation_summary của đúng phiên (Khách dùng localStorage, User đọc DB)."""
+        """Gọi Node 1 kèm conversation_summary của đúng phiên (Khách ép stateless, User đọc DB)."""
         session_id = str(body.get("session_id") or "").strip()
         request_id = str(body.get("request_id") or "").strip()
         user_query = str(body.get("user_query") or "")
         use_mock = bool(body.get("_use_mock", False))
         auth_user = _xac_dinh_nguoi_dung(self.headers)
-        # Khi đã bật Supabase Postgres mà không có JWT thì mặc định coi là Khách (không đụng DB)
-        is_guest = bool(body.get("is_guest", _SESSION_STORE.backend_name == "supabase_postgres" and auth_user is None))
+        # Bắt buộc ép chế độ Khách (không đọc/ghi DB) khi chưa đăng nhập, bất kể client gửi is_guest=false
+        is_guest = auth_user is None
         if auth_user is not None:
             uid = str(auth_user["id"])
             ctx = _SESSION_STORE.get_context(make_user_thread_id(uid, session_id), user_id=uid)
-        elif is_guest:
+        else:
+            uid = ""
+            raw_guest_hist = body.get("guest_conversation_history")
+            # Toán tử if/else chỉ chấp nhận list hợp lệ cho lịch sử Khách
+            guest_hist = list(raw_guest_hist) if isinstance(raw_guest_hist, list) else []
             ctx = {
                 "conversation_summary": str(body.get("guest_conversation_summary") or ""),
-                "conversation_history": list(body.get("guest_conversation_history") or []),
+                "conversation_history": guest_hist,
             }
-        else:
-            ctx = _SESSION_STORE.get_context(session_id, user_id="__local__")
 
         mod1 = rag_pipeline.load_pipeline_modules()["node1"]
         # Toán tử if/else rút gọn: chỉ dùng mock khi client chủ động bật _use_mock=true
@@ -1227,7 +1471,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             "conversation_summary": ctx["conversation_summary"],
         }
 
-        cancel_event = _dang_ky_request(request_id)
+        cancel_event = _dang_ky_request(request_id, owner_user_id=uid, owner_ip=self.client_address[0])
         try:
             t0 = time.perf_counter()
             # Chạy Node 1 trong worker có thể hủy tức thì bằng cancel_event
@@ -1252,7 +1496,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": status,
                 "is_mock": use_mock,
-                "is_guest": is_guest and auth_user is None,
+                "is_guest": is_guest,
                 "elapsed_ms": elapsed_ms,
                 "session_id": session_id,
                 "output": output,
@@ -1265,18 +1509,23 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         turn_id = str(body.get("turn_id") or f"turn-{int(time.time())}").strip()
         request_id = str(body.get("request_id") or "").strip()
         user_query = str(body.get("user_query") or "").strip()
-        ai_items = list(body.get("ai_items") or [])
+        raw_ai_items = body.get("ai_items")
+        # Toán tử if/else chỉ nhận kiểu list cho ai_items
+        ai_items = list(raw_ai_items) if isinstance(raw_ai_items, list) else []
         use_mock = bool(body.get("_use_mock", False))
         auth_user = _xac_dinh_nguoi_dung(self.headers)
-        is_guest = bool(body.get("is_guest", _SESSION_STORE.backend_name == "supabase_postgres" and auth_user is None))
+        # Bắt buộc ép chế độ Khách (không ghi DB/checkpoint) khi chưa đăng nhập, chặn bypass is_guest=false
+        is_guest = auth_user is None
 
         # Bước 1: Kiểm tra lại danh sách người dùng xác nhận theo limits của Node 1 (chống prompt dài > 150 ký tự)
         mod1 = rag_pipeline.load_pipeline_modules()["node1"]
+        # Toán tử if/else giữ nguyên items=[] nếu người dùng xóa hết mục thay vì hồi sinh ai_items
+        reviewed_items = ai_items if body.get("items") is None else body.get("items")
         review_result = mod1.ap_dung_chinh_sua_nguoi_dung(
             ai_items=ai_items,
             user_payload={
                 "action": str(body.get("action") or "confirm"),
-                "items": body.get("items") or ai_items,
+                "items": reviewed_items,
                 "user_note": body.get("user_note") or "",
             },
         )
@@ -1284,33 +1533,30 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "CANCELLED", "saved": False, "request_id": request_id})
             return
 
-        # Bước 2: Cô lập context & thread_id theo người dùng/phiên (Khách không ghi xuống server DB)
+        # Bước 2: Cô lập context & thread_id theo người dùng đã xác thực (Khách bắt buộc stateless, 0 ghi DB)
         if auth_user is not None:
             owner_id = str(auth_user["id"])
             thread_id = make_user_thread_id(owner_id, session_id)
             ctx = _SESSION_STORE.get_context(thread_id, user_id=owner_id)
             persist_server = True
             graph_to_use = None if use_mock else _SHARED_DOWNSTREAM_GRAPH  # Tái dùng graph chung + PostgresSaver
-        elif is_guest:
+        else:
             owner_id = ""
             thread_id = ""
+            raw_guest_hist = body.get("guest_conversation_history")
+            # Toán tử if/else chỉ chấp nhận list hợp lệ cho lịch sử Khách
+            guest_hist = list(raw_guest_hist) if isinstance(raw_guest_hist, list) else []
             ctx = {
                 "conversation_summary": str(body.get("guest_conversation_summary") or ""),
-                "conversation_history": list(body.get("guest_conversation_history") or []),
+                "conversation_history": guest_hist,
             }
             persist_server = False
             graph_to_use = None if use_mock else _GUEST_STATELESS_GRAPH  # Không ghi checkpoint của Khách lên DB
-        else:
-            owner_id = "__local__"
-            thread_id = sanitize_thread_id(session_id)
-            ctx = _SESSION_STORE.get_context(thread_id, user_id=owner_id)
-            persist_server = True
-            graph_to_use = None if use_mock else _SHARED_DOWNSTREAM_GRAPH
 
         # Toán tử if/else rút gọn: dùng mock runner nếu _use_mock=true, ngược lại chạy Qdrant & OpenRouter thật
         runners = _demo_mock_pipeline_runners() if use_mock else {}
 
-        cancel_event = _dang_ky_request(request_id)
+        cancel_event = _dang_ky_request(request_id, owner_user_id=owner_id, owner_ip=self.client_address[0])
         try:
             t0 = time.perf_counter()
             da_huy, out = _chay_co_the_huy(
@@ -1352,8 +1598,8 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             {
                 "status": "OK",
                 "is_mock": use_mock,
-                "is_guest": is_guest and auth_user is None,
-                "storage_backend": "local_storage_guest" if (is_guest and auth_user is None) else _SESSION_STORE.backend_name,
+                "is_guest": is_guest,
+                "storage_backend": "local_storage_guest" if is_guest else _SESSION_STORE.backend_name,
                 "session_id": session_id,
                 "thread_id": thread_id,
                 "turn_id": turn_id,

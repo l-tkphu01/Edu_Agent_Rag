@@ -34,11 +34,15 @@ def doc_jsonl_an_toan(duong_dan: Path) -> list[dict[str, Any]]:
 
     ket_qua: list[dict[str, Any]] = []
     with duong_dan.open("rb") as tep:
+        # Đọc lần lượt từng dòng JSONL và chỉ giữ đối tượng JSON dạng dict hợp lệ
         for dong_byte in tep:
             if not dong_byte.strip():
                 continue
             try:
-                ket_qua.append(json.loads(dong_byte.decode("utf-8")))
+                obj = json.loads(dong_byte.decode("utf-8"))
+                # Bỏ qua các dòng JSON không phải dict (VD: mảng [1,2,3], số, chuỗi) để tránh crash AttributeError
+                if isinstance(obj, dict):
+                    ket_qua.append(obj)
             except Exception:
                 # Bỏ qua dòng hỏng nếu lần ghi trước bị tắt nguồn đột ngột
                 continue
@@ -163,8 +167,10 @@ def lay_danh_sach_log_co_rollback(
             "can_rollback": (bid not in da_rollback) and (inserted_len > 0 or before_len > 0),
         }
 
-    # Đảo ngược danh sách sự kiện để sự kiện mới nhất nằm trên đầu; [::-1] đảo thứ tự, [:limit] cắt tối đa limit dòng
-    su_kien_moi_nhat = cac_su_kien[::-1][:limit]
+    # Kẹp limit trong khoảng [1, 500] để tránh lỗi slice âm [:-1] hoặc đọc quá lớn
+    safe_limit = max(1, min(500, int(limit)))
+    # Đảo ngược danh sách sự kiện để sự kiện mới nhất nằm trên đầu; [::-1] đảo thứ tự, [:safe_limit] cắt đúng giới hạn
+    su_kien_moi_nhat = cac_su_kien[::-1][:safe_limit]
     for sk in su_kien_moi_nhat:
         bid = str(sk.get("batch_id") or "")
         snap_info = ban_do_snapshot.get(bid)
@@ -180,31 +186,56 @@ def lay_danh_sach_log_co_rollback(
     return {"events": su_kien_moi_nhat, "rollbackable_batches": ds_rollback}
 
 
+def _duong_dan_phien_an_toan(pending_dir: Path, session_id: str) -> Path | None:
+    """Tạo và xác thực đường dẫn tệp chờ duyệt nằm hoàn toàn trong pending_dir (chống path traversal)."""
+    # Chặn sớm session_id rỗng, sai kiểu hoặc chứa ký tự điều hướng/null byte
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if "/" in session_id or "\\" in session_id or ".." in session_id or "\x00" in session_id:
+        return None
+    base_dir = pending_dir.resolve()
+    # Bọc resolve() trong try/except tránh lỗi hệ điều hành với ký tự đường dẫn lạ
+    try:
+        tep = (base_dir / f"{session_id}.json").resolve()
+    except (OSError, ValueError):
+        return None
+    # Xác nhận đường dẫn đích nằm tuyệt đối bên trong thư mục pending_dir
+    if not tep.is_relative_to(base_dir):
+        return None
+    return tep
+
+
 def luu_phien_cho_duyet(pending_dir: Path, session_id: str, payload: dict[str, Any]) -> Path:
     """Lưu gói chờ duyệt (ReviewBatch + chunk mới) ra đĩa để không mất khi khởi động lại container."""
     pending_dir.mkdir(parents=True, exist_ok=True)
-    tep = pending_dir / f"{session_id}.json"
+    tep = _duong_dan_phien_an_toan(pending_dir, session_id)
+    # Từ chối lưu nếu session_id chứa ký tự path traversal hoặc trỏ ra ngoài pending_dir
+    if tep is None:
+        raise ValueError(f"session_id chờ duyệt không hợp lệ: {session_id!r}")
     tep.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return tep
 
 
 def doc_phien_cho_duyet(pending_dir: Path, session_id: str) -> dict[str, Any] | None:
-    """Đọc 1 phiên chờ duyệt theo session_id từ đĩa."""
-    # Chặn ký tự lạ để tránh path traversal
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+    """Đọc 1 phiên chờ duyệt theo session_id từ đĩa (trả None nếu tệp thiếu hoặc JSON hỏng)."""
+    tep = _duong_dan_phien_an_toan(pending_dir, session_id)
+    # Trả None ngay nếu session_id không an toàn hoặc tệp chưa tồn tại
+    if tep is None or not tep.exists():
         return None
-    tep = pending_dir / f"{session_id}.json"
-    if not tep.exists():
+    # Bọc đọc và giải mã JSON trong try/except để tệp hỏng không gây crash HTTP 500
+    try:
+        du_lieu = json.loads(tep.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return json.loads(tep.read_text(encoding="utf-8"))
+    # Toán tử if/else chỉ trả về khi nội dung JSON là đối tượng dict hợp lệ
+    return du_lieu if isinstance(du_lieu, dict) else None
 
 
 def xoa_phien_cho_duyet(pending_dir: Path, session_id: str) -> None:
     """Xóa tệp phiên chờ duyệt sau khi admin đã duyệt hoặc hủy."""
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
-        return
-    tep = pending_dir / f"{session_id}.json"
-    if tep.exists():
+    tep = _duong_dan_phien_an_toan(pending_dir, session_id)
+    # Chỉ xóa khi đường dẫn hợp lệ và tệp tồn tại trong pending_dir
+    if tep is not None and tep.exists():
         tep.unlink()
 
 
@@ -220,6 +251,9 @@ def liet_ke_phien_cho_duyet(pending_dir: Path) -> list[dict[str, Any]]:
         try:
             du_lieu = json.loads(tep.read_text(encoding="utf-8"))
         except Exception:
+            continue
+        # Bỏ qua tệp JSON không phải đối tượng dict hợp lệ
+        if not isinstance(du_lieu, dict):
             continue
         rb = du_lieu.get("review_batch") or {}
         attn = du_lieu.get("attention_required") or {}
