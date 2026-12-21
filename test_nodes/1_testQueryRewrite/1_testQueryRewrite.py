@@ -74,12 +74,16 @@ class QueryRewriteNodeTester(BaseNodeTester):
         return res
 
     def run_tc03_truncated_retry_4096(self) -> dict[str, Any]:
+        """TC-03: Phản hồi bị cắt 'length' -> tự nâng max_tokens lên retry_cap theo YAML rồi gọi lại."""
         seen: list[int] = []
 
         def mock_runner(role, cfg, messages, max_tokens):
+            """Giả lập lần 1 bị cắt length, lần 2 trả đủ 8 câu hỏi JSON hợp lệ."""
             seen.append(max_tokens)
+            # Lần gọi đầu cố tình trả finish_reason='length' để kích hoạt cơ chế nâng trần token
             if len(seen) == 1:
                 return {"content": "{", "response_metadata": {"finish_reason": "length"}}
+            # List comprehension tạo nhanh 8 câu hỏi mẫu để kiểm chứng cắt giới hạn max_list_items
             items = [{"text": f"Câu hỏi số {i}?"} for i in range(1, 9)]
             return {
                 "content": json.dumps({"context_anchor": "Tình huống dài", "items": items}, ensure_ascii=False),
@@ -87,8 +91,11 @@ class QueryRewriteNodeTester(BaseNodeTester):
             }
 
         res = self.run_test(custom_input={"user_query": "Tình huống dài 8 ý."}, llm_runner=mock_runner)
-        max_items = int(self.load_target_node().load_config()["limits"]["max_list_items"])
-        assert seen == [2048, 4096]
+        cfg = self.load_target_node().load_config()
+        expected_max = int(cfg["model"]["max_tokens"])
+        expected_cap = int(cfg["model"]["max_tokens_retry_cap"])
+        max_items = int(cfg["limits"]["max_list_items"])
+        assert seen == [expected_max, expected_cap]
         assert res["output"]["node1_meta"]["status"] == "ok"
         assert len(res["output"]["query_items"]) == min(8, max_items)
         return res
@@ -207,12 +214,14 @@ class QueryRewriteNodeTester(BaseNodeTester):
         return {"status": "PASS", "output": resumed}
 
     def run_tc08_config_values(self) -> dict[str, Any]:
+        """TC-08: Kiểm tra thông số cấu hình YAML Node 1 khớp đặc tả (3072/6144) và giới hạn sửa 150 ký tự."""
         cfg = self.load_target_node().load_config()
         assert cfg["model"]["model_name"] == "deepseek/deepseek-v4.1-flash-1214"
         assert cfg["model"]["timeout_sec"] == 15
         assert cfg["model"]["max_retries"] == 0
         assert cfg["model"]["temperature"] == 0.0
-        assert cfg["model"]["max_tokens"] == 2048
+        assert cfg["model"]["max_tokens"] == 3072
+        assert cfg["model"]["max_tokens_retry_cap"] == 6144
         assert cfg["fallback_model"]["model_name"] == "deepseek-chat"
         assert cfg["limits"]["max_list_items"] == 5
         assert cfg["limits"]["max_user_edit_chars"] == 150
@@ -222,6 +231,7 @@ class QueryRewriteNodeTester(BaseNodeTester):
         ok_150 = node_mod.ap_dung_chinh_sua_nguoi_dung([], {"action": "confirm", "items": [{"id": "u1", "text": "a" * 150}]})
         assert len(ok_150["sub_queries"][0]) == 150
         raised = False
+        # Thử gửi mục tự nhập 151 ký tự và xác nhận hàm ném ValueError
         try:
             node_mod.ap_dung_chinh_sua_nguoi_dung([], {"action": "confirm", "items": [{"id": "u1", "text": "a" * 151}]})
         except ValueError:
@@ -230,10 +240,11 @@ class QueryRewriteNodeTester(BaseNodeTester):
         return {"status": "PASS", "output": cfg["model"]}
 
     def run_all(self) -> int:
+        """Chạy toàn bộ 8 kịch bản kiểm thử độc lập của Node 1 và in kết quả PASS/FAIL."""
         cases = [
             ("TC-01", "Câu hỏi đơn 1 ý (không tag)", self.run_tc01_single_question),
             ("TC-02", "Câu ghép 3 ý đủ ngữ cảnh", self.run_tc02_compound_3_questions),
-            ("TC-03", "Cắt length -> retry 4096", self.run_tc03_truncated_retry_4096),
+            ("TC-03", "Cắt length -> retry nâng max_tokens (3072->6144)", self.run_tc03_truncated_retry_4096),
             ("TC-04", "Timeout -> fallback deepseek-chat", self.run_tc04_timeout_fallback),
             ("TC-05", "Lỗi 401 -> KHÔNG fallback", self.run_tc05_non_timeout_no_fallback),
             ("TC-06", "Chặn rỗng / quá 4000 ký tự", self.run_tc06_empty_and_too_long),

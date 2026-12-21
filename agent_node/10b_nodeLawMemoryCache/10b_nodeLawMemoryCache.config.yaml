@@ -1,6 +1,6 @@
 node_name: 10b_nodeLawMemoryCache
 node_type: background_tool
-enabled: true
+enabled: false
 
 model:
   model_name: ""                       # Để trống nếu node chỉ chạy code thuần (không gọi LLM)

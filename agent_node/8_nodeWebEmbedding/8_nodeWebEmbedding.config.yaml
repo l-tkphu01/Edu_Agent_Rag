@@ -1,6 +1,6 @@
 node_name: 8_nodeWebEmbedding
 node_type: embedding
-enabled: true
+enabled: false
 
 model:
   model_name: text-embedding-3-small

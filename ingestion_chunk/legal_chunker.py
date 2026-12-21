@@ -112,9 +112,11 @@ def tao_uuid5_tu_chunk_id(chunk_id: str) -> str:
 
 
 def tinh_sha256_van_ban(van_ban: str) -> str:
-    """Tính mã băm SHA-256 (64 ký tự hex) sau khi chuẩn hóa khoảng trắng để chống trùng nội dung."""
+    """Tính mã băm SHA-256 (64 ký tự hex) sau khi chuẩn hóa Unicode NFC và khoảng trắng để chống trùng nội dung."""
+    # Toán tử 'or ""' tránh None trước khi chuẩn hóa Unicode NFC (bảo đảm NFD và NFC cho cùng 1 mã băm)
+    van_ban_nfc = unicodedata.normalize("NFC", str(van_ban or ""))
     # Gộp nhiều khoảng trắng liên tiếp thành 1 dấu cách trước khi băm
-    van_ban_chuan = re.sub(r"\s+", " ", van_ban).strip()
+    van_ban_chuan = re.sub(r"\s+", " ", van_ban_nfc).strip()
     return hashlib.sha256(van_ban_chuan.encode("utf-8")).hexdigest()
 
 
@@ -681,13 +683,46 @@ def tach_parent_cho_mot_dieu(
 
 
 def tinh_cosine(vec_a: list[float], vec_b: list[float]) -> float:
-    """Tính độ tương đồng Cosine giữa 2 vector embedding."""
-    tich_vo_huong = sum(a * b for a, b in zip(vec_a, vec_b))
-    do_dai_a = math.sqrt(sum(a * a for a in vec_a))
-    do_dai_b = math.sqrt(sum(b * b for b in vec_b))
-    if do_dai_a == 0.0 or do_dai_b == 0.0:
+    """Tính độ tương đồng Cosine giữa 2 vector embedding (chặn lệch chiều, rỗng và NaN/inf)."""
+    # Nếu một trong hai vector rỗng hoặc lệch số chiều thì trả 0.0 (tránh zip() cắt cụt gây sai điểm)
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
-    return tich_vo_huong / (do_dai_a * do_dai_b)
+
+    tich_vo_huong = 0.0
+    tong_binh_a = 0.0
+    tong_binh_b = 0.0
+    # Duyệt từng cặp tọa độ và kiểm tra số thực hữu hạn để không bao giờ phát sinh NaN/inf
+    for a, b in zip(vec_a, vec_b):
+        # Chặn kiểu bool (là lớp con của int) và các giá trị không phải số
+        if (
+            isinstance(a, bool)
+            or isinstance(b, bool)
+            or not isinstance(a, (int, float))
+            or not isinstance(b, (int, float))
+        ):
+            return 0.0
+        fa = float(a)
+        fb = float(b)
+        # Chặn mọi phần tử NaN hoặc vô cực (+/-inf)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return 0.0
+        tich_vo_huong += fa * fb
+        tong_binh_a += fa * fa
+        tong_binh_b += fb * fb
+
+    # Nếu tổng bị tràn thành vô cực hoặc NaN thì trả 0.0 an toàn
+    if not (math.isfinite(tich_vo_huong) and math.isfinite(tong_binh_a) and math.isfinite(tong_binh_b)):
+        return 0.0
+    do_dai_a = math.sqrt(tong_binh_a)
+    do_dai_b = math.sqrt(tong_binh_b)
+    # Tránh chia cho 0 với vector toàn 0 hoặc độ dài không hữu hạn
+    if do_dai_a == 0.0 or do_dai_b == 0.0 or not (math.isfinite(do_dai_a) and math.isfinite(do_dai_b)):
+        return 0.0
+    ket_qua = tich_vo_huong / (do_dai_a * do_dai_b)
+    # Chốt an toàn cuối cùng bảo đảm giá trị Cosine luôn hữu hạn
+    if not math.isfinite(ket_qua):
+        return 0.0
+    return ket_qua
 
 
 def nap_env_neu_can(tep_env: Path) -> None:

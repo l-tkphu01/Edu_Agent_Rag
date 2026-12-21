@@ -25,6 +25,8 @@ import uuid
 
 _USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_OTP_ASCII_RE = re.compile(r"[0-9]{6}")
+MAX_PASSWORD_LEN = 128        # Giới hạn độ dài mật khẩu chống DoS CPU khi băm scrypt
 OTP_EXPIRE_SEC = 600          # Mã OTP hết hạn sau 10 phút
 OTP_MAX_ATTEMPTS = 5          # Tối đa 5 lần nhập sai trước khi hủy mã
 OTP_RESEND_COOLDOWN_SEC = 60  # Giãn cách tối thiểu 60 giây giữa 2 lần gửi OTP
@@ -59,6 +61,10 @@ def hash_token(token: str) -> str:
     """Băm SHA-256 token đăng nhập trước khi lưu vào DB (chống lộ token gốc)."""
     # Toán tử 'or ""' tránh None khi băm token đăng nhập
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+
+
+# Chuỗi băm scrypt giả lập cùng tham số (N=16384, r=8, p=1) dùng cân bằng thời gian khi tài khoản không tồn tại
+_DUMMY_SCRYPT_HASH = hash_password("edu-rag-dummy-constant-time-sentinel")
 
 
 class SmtpMailer:
@@ -319,9 +325,11 @@ class AuthService:
                         """,
                         (email, purpose),
                     ).fetchone()
-                    # Toán tử 'or 999' coi giá trị NULL là đã qua cooldown an toàn
-                    if last and float(last[0] or 999) < OTP_RESEND_COOLDOWN_SEC:
-                        cho = int(OTP_RESEND_COOLDOWN_SEC - float(last[0])) + 1
+                    # Toán tử if/else phân biệt rõ 0.0 giây (falsy) với NULL để không bỏ qua cooldown khi vừa gửi
+                    elapsed_sec = float(last[0]) if (last and last[0] is not None) else 999.0
+                    # Chặn gửi lại nếu khoảng thời gian kể từ mã gần nhất chưa đủ 60 giây
+                    if last and elapsed_sec < OTP_RESEND_COOLDOWN_SEC:
+                        cho = int(OTP_RESEND_COOLDOWN_SEC - elapsed_sec) + 1
                         raise ValueError(f"Vui lòng đợi {cho} giây trước khi yêu cầu gửi lại mã OTP.")
                 # Vô hiệu hóa các mã OTP cũ chưa dùng trước khi phát mã mới
                 conn.execute(
@@ -344,9 +352,11 @@ class AuthService:
                             "SELECT created_ts FROM email_otps WHERE email = ? AND purpose = ? ORDER BY created_ts DESC LIMIT 1",
                             (email, purpose),
                         ).fetchone()
-                        # Toán tử 'or 0.0' tránh lỗi kiểu nếu created_ts bị NULL
-                        if last and (now_ts - float(last[0] or 0.0)) < OTP_RESEND_COOLDOWN_SEC:
-                            cho = int(OTP_RESEND_COOLDOWN_SEC - (now_ts - float(last[0]))) + 1
+                        # Toán tử if/else phân biệt rõ 0.0 với NULL trước khi tính hiệu thời gian
+                        created_val = float(last[0]) if (last and last[0] is not None) else 0.0
+                        # Chặn gửi lại nếu mã gần nhất được tạo cách đây dưới 60 giây
+                        if last and (now_ts - created_val) < OTP_RESEND_COOLDOWN_SEC:
+                            cho = int(OTP_RESEND_COOLDOWN_SEC - (now_ts - created_val)) + 1
                             raise ValueError(f"Vui lòng đợi {cho} giây trước khi yêu cầu gửi lại mã OTP.")
                     conn.execute(
                         "UPDATE email_otps SET used_ts = ? WHERE email = ? AND purpose = ? AND used_ts IS NULL",
@@ -410,27 +420,56 @@ class AuthService:
         # Kiểm tra trùng lặp và lưu tài khoản trên Postgres hoặc SQLite
         if self.backend_name == "supabase_postgres":
             with self.session_store._pg_pool.connection() as conn:
-                rows = conn.execute(
-                    "SELECT username, email, email_verified, user_id FROM public.app_users WHERE username = %s OR email = %s",
-                    (uname, mail),
-                ).fetchall()
-                existing_uid = self._kiem_tra_trung_dang_ky(rows, uname, mail)
-                # Cho phép người dùng đăng ký lại cập nhật mật khẩu khi email chưa xác thực OTP
-                if existing_uid is not None:
-                    user_id = existing_uid
-                    is_reregister = True
-                    conn.execute(
-                        "UPDATE public.app_users SET full_name=%s, username=%s, password_hash=%s WHERE user_id=%s",
-                        (ten, uname, pw_hash, user_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        INSERT INTO public.app_users (user_id, full_name, username, email, password_hash, email_verified)
-                        VALUES (%s, %s, %s, %s, %s, FALSE)
-                        """,
-                        (user_id, ten, uname, mail, pw_hash),
-                    )
+                # Khối transaction tường minh bảo đảm kiểm tra cooldown, vô hiệu hóa OTP cũ và cập nhật user là nguyên tử
+                with conn.transaction():
+                    rows = conn.execute(
+                        "SELECT username, email, email_verified, user_id FROM public.app_users WHERE username = %s OR email = %s",
+                        (uname, mail),
+                    ).fetchall()
+                    existing_uid = self._kiem_tra_trung_dang_ky(rows, uname, mail)
+                    # Cho phép người dùng đăng ký lại khi email chưa xác thực OTP (kiểm tra cooldown TRƯỚC khi ghi đè)
+                    if existing_uid is not None:
+                        user_id = existing_uid
+                        is_reregister = True
+                        last = conn.execute(
+                            """
+                            SELECT EXTRACT(EPOCH FROM (NOW() - created_at))
+                            FROM public.email_otps
+                            WHERE email = %s AND purpose = 'verify_email'
+                            ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (mail,),
+                        ).fetchone()
+                        # Toán tử if/else phân biệt rõ 0.0 giây (falsy) với NULL
+                        elapsed_sec = float(last[0]) if (last and last[0] is not None) else 999.0
+                        # Chặn sớm nếu đang trong cooldown 60s để KHÔNG bao giờ cập nhật mật khẩu khi OTP cũ còn sống
+                        if last and elapsed_sec < OTP_RESEND_COOLDOWN_SEC:
+                            cho = int(OTP_RESEND_COOLDOWN_SEC - elapsed_sec) + 1
+                            raise ValueError(f"Vui lòng đợi {cho} giây trước khi yêu cầu gửi lại mã OTP.")
+                        # Vô hiệu hóa toàn bộ OTP cũ CÙNG TRANSACTION với lệnh cập nhật thông tin tài khoản
+                        conn.execute(
+                            "UPDATE public.email_otps SET used_at = NOW() WHERE email = %s AND purpose = 'verify_email' AND used_at IS NULL",
+                            (mail,),
+                        )
+                        cur = conn.execute(
+                            """
+                            UPDATE public.app_users
+                            SET full_name = %s, username = %s, password_hash = %s
+                            WHERE user_id = %s AND email_verified = FALSE
+                            """,
+                            (ten, uname, pw_hash, user_id),
+                        )
+                        # Chặn trường hợp tài khoản vừa được xác thực đồng thời ở luồng khác
+                        if cur.rowcount != 1:
+                            raise ValueError("Email hoặc tên đăng nhập đã tồn tại.")
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO public.app_users (user_id, full_name, username, email, password_hash, email_verified)
+                            VALUES (%s, %s, %s, %s, %s, FALSE)
+                            """,
+                            (user_id, ten, uname, mail, pw_hash),
+                        )
         else:
             with self._lock:
                 with self._mo_sqlite() as conn:
@@ -439,14 +478,36 @@ class AuthService:
                         (uname, mail),
                     ).fetchall()
                     existing_uid = self._kiem_tra_trung_dang_ky(rows, uname, mail)
-                    # Cập nhật lại thông tin nếu email tồn tại nhưng chưa từng xác thực OTP
+                    # Cập nhật lại thông tin nếu email tồn tại nhưng chưa từng xác thực OTP (kiểm tra cooldown TRƯỚC)
                     if existing_uid is not None:
                         user_id = existing_uid
                         is_reregister = True
+                        last = conn.execute(
+                            "SELECT created_ts FROM email_otps WHERE email = ? AND purpose = 'verify_email' ORDER BY created_ts DESC LIMIT 1",
+                            (mail,),
+                        ).fetchone()
+                        # Toán tử if/else phân biệt rõ 0.0 với NULL trước khi tính hiệu thời gian
+                        created_val = float(last[0]) if (last and last[0] is not None) else 0.0
+                        # Chặn sớm nếu chưa hết cooldown 60s để tuyệt đối không ghi đè password_hash/username
+                        if last and (now_ts - created_val) < OTP_RESEND_COOLDOWN_SEC:
+                            cho = int(OTP_RESEND_COOLDOWN_SEC - (now_ts - created_val)) + 1
+                            raise ValueError(f"Vui lòng đợi {cho} giây trước khi yêu cầu gửi lại mã OTP.")
+                        # Vô hiệu hóa toàn bộ OTP cũ CÙNG TRANSACTION với lệnh UPDATE app_users
                         conn.execute(
-                            "UPDATE app_users SET full_name=?, username=?, password_hash=? WHERE user_id=?",
+                            "UPDATE email_otps SET used_ts = ? WHERE email = ? AND purpose = 'verify_email' AND used_ts IS NULL",
+                            (now_ts, mail),
+                        )
+                        cur = conn.execute(
+                            """
+                            UPDATE app_users
+                            SET full_name = ?, username = ?, password_hash = ?
+                            WHERE user_id = ? AND email_verified = 0
+                            """,
                             (ten, uname, pw_hash, user_id),
                         )
+                        # Đảm bảo tài khoản chưa chuyển sang trạng thái đã xác thực
+                        if cur.rowcount != 1:
+                            raise ValueError("Email hoặc tên đăng nhập đã tồn tại.")
                     else:
                         conn.execute(
                             """
@@ -456,8 +517,26 @@ class AuthService:
                             (user_id, ten, uname, mail, pw_hash, now_ts),
                         )
 
-        # Áp cooldown 60s khi đăng ký lại email chưa xác thực để chống spam email OTP
-        self._tao_va_gui_otp(user_id, mail, ten, purpose="verify_email", check_cooldown=is_reregister)
+        # Gửi OTP (cooldown đã được kiểm tra nguyên tử ở trên); nếu gửi lỗi với tài khoản vừa tạo mới thì xóa bản ghi mồ côi
+        try:
+            self._tao_va_gui_otp(user_id, mail, ten, purpose="verify_email", check_cooldown=False)
+        except Exception:
+            # Xóa bản ghi app_users mới tạo chưa xác thực để không chiếm giữ vĩnh viễn username/email khi SMTP lỗi
+            if not is_reregister:
+                if self.backend_name == "supabase_postgres":
+                    with self.session_store._pg_pool.connection() as conn:
+                        conn.execute(
+                            "DELETE FROM public.app_users WHERE user_id = %s AND email_verified = FALSE",
+                            (user_id,),
+                        )
+                else:
+                    with self._lock:
+                        with self._mo_sqlite() as conn:
+                            conn.execute(
+                                "DELETE FROM app_users WHERE user_id = ? AND email_verified = 0",
+                                (user_id,),
+                            )
+            raise
         return {
             "status": "OTP_SENT",
             "email": mail,
@@ -467,7 +546,7 @@ class AuthService:
         }
 
     def resend_otp(self, email: str, purpose: str = "verify_email") -> dict[str, Any]:
-        """Gửi lại mã OTP 6 số cho tài khoản chưa xác thực (tôn trọng cooldown 60s)."""
+        """Gửi lại mã OTP 6 số cho tài khoản chưa xác thực (tôn trọng cooldown 60s, chống dò tài khoản)."""
         # Toán tử 'or ""' tránh None trước khi chuẩn hóa email
         mail = str(email or "").strip().lower()
         # Chặn email sai cú pháp ngay từ đầu
@@ -487,12 +566,15 @@ class AuthService:
                         "SELECT user_id, full_name, email_verified FROM app_users WHERE email = ?",
                         (mail,),
                     ).fetchone()
-        # Không gửi mã nếu email chưa từng đăng ký
-        if not row:
-            raise ValueError("Không tìm thấy tài khoản với email này.")
-        # Không phát lại mã xác thực email cho tài khoản đã xác thực xong
-        if purpose == "verify_email" and bool(row[2]):
-            raise ValueError("Email này đã được xác thực, bạn có thể đăng nhập ngay.")
+        # Trả phản hồi trung tính khi email chưa đăng ký hoặc đã xác thực để tránh lộ trạng thái tài khoản
+        if not row or (purpose == "verify_email" and bool(row[2])):
+            return {
+                "status": "OTP_SENT",
+                "email": mail,
+                "expires_in_sec": OTP_EXPIRE_SEC,
+                "resend_cooldown_sec": OTP_RESEND_COOLDOWN_SEC,
+                "message": "Nếu tài khoản tồn tại và chưa xác thực, mã OTP đã được gửi tới email.",
+            }
         self._tao_va_gui_otp(str(row[0]), mail, str(row[1]), purpose=purpose, check_cooldown=True)
         return {"status": "OTP_SENT", "email": mail, "expires_in_sec": OTP_EXPIRE_SEC, "resend_cooldown_sec": OTP_RESEND_COOLDOWN_SEC}
 
@@ -531,8 +613,8 @@ class AuthService:
         mail = str(email or "").strip().lower()
         # Toán tử 'or ""' tránh None trước khi chuẩn hóa mã OTP 6 số
         code = str(otp_code or "").strip()
-        # Chỉ chấp nhận đúng 6 chữ số ASCII
-        if not re.match(r"^\d{6}$", code):
+        # Chỉ chấp nhận đúng 6 chữ số ASCII 0-9 (chặn chữ số Unicode như Ả Rập)
+        if not _OTP_ASCII_RE.fullmatch(code):
             raise ValueError("Mã OTP phải gồm đúng 6 chữ số.")
         expected_hash = self._hash_otp(mail, purpose, code)
         now_ts = time.time()
@@ -565,20 +647,29 @@ class AuthService:
                     elif int(attempts) >= OTP_MAX_ATTEMPTS:
                         conn.execute("UPDATE public.email_otps SET used_at = NOW() WHERE otp_id = %s", (otp_id,))
                         err_msg = "Bạn đã nhập sai quá 5 lần. Mã OTP đã bị khóa, vui lòng yêu cầu gửi lại mã mới."
-                    # Mã nhập sai -> cộng bộ đếm attempts và khóa ngay nếu chạm mốc 5 lần
+                    # Mã nhập sai -> cộng attempts nguyên tử trên Postgres và tự khóa nếu chạm mốc 5 lần
                     elif not hmac.compare_digest(str(stored_hash), expected_hash):
-                        new_attempts = int(attempts) + 1
-                        # Đủ 5 lần sai thì khóa vĩnh viễn mã OTP này
-                        if new_attempts >= OTP_MAX_ATTEMPTS:
-                            conn.execute(
-                                "UPDATE public.email_otps SET attempts = %s, used_at = NOW() WHERE otp_id = %s",
-                                (new_attempts, otp_id),
-                            )
-                            err_msg = "Bạn đã nhập sai quá 5 lần. Mã OTP đã bị khóa, vui lòng yêu cầu gửi lại mã mới."
+                        upd_row = conn.execute(
+                            """
+                            UPDATE public.email_otps
+                            SET attempts = attempts + 1,
+                                used_at = CASE WHEN attempts + 1 >= %s THEN NOW() ELSE used_at END
+                            WHERE otp_id = %s AND used_at IS NULL
+                            RETURNING attempts
+                            """,
+                            (OTP_MAX_ATTEMPTS, otp_id),
+                        ).fetchone()
+                        # Nếu không cập nhật được dòng nào tức là OTP vừa bị dùng hoặc bị khóa đồng thời
+                        if not upd_row:
+                            err_msg = "Mã OTP này đã được sử dụng hoặc bị khóa. Vui lòng gửi lại mã mới."
                         else:
-                            conn.execute("UPDATE public.email_otps SET attempts = %s WHERE otp_id = %s", (new_attempts, otp_id))
-                            con_lai = OTP_MAX_ATTEMPTS - new_attempts
-                            err_msg = f"Mã OTP không đúng (còn {con_lai} lần thử)."
+                            new_attempts = int(upd_row[0])
+                            # Đủ 5 lần sai thì báo đã khóa vĩnh viễn mã OTP này
+                            if new_attempts >= OTP_MAX_ATTEMPTS:
+                                err_msg = "Bạn đã nhập sai quá 5 lần. Mã OTP đã bị khóa, vui lòng yêu cầu gửi lại mã mới."
+                            else:
+                                con_lai = OTP_MAX_ATTEMPTS - new_attempts
+                                err_msg = f"Mã OTP không đúng (còn {con_lai} lần thử)."
                     else:
                         # Cập nhật có điều kiện used_at IS NULL để chống dùng lại OTP song song (race condition)
                         cur = conn.execute(
@@ -675,6 +766,9 @@ class AuthService:
         # Chặn thiếu thông tin đăng nhập
         if not key or not pw:
             raise ValueError("Vui lòng nhập tên đăng nhập/email và mật khẩu.")
+        # Chặn mật khẩu quá dài (> 128 ký tự) trước khi chạy scrypt để chống DoS CPU
+        if len(pw) > MAX_PASSWORD_LEN:
+            raise ValueError("Tên đăng nhập/email hoặc mật khẩu không đúng.")
 
         # Tìm tài khoản theo username hoặc email ở backend đang hoạt động
         if self.backend_name == "supabase_postgres":
@@ -699,8 +793,11 @@ class AuthService:
                         (key, key),
                     ).fetchone()
 
+        # Luôn chạy đủ 1 lượt scrypt (dùng hash giả nếu không thấy user) để triệt tiêu timing oracle
+        target_hash = str(row[4]) if row else _DUMMY_SCRYPT_HASH  # Toán tử if/else chọn hash thật hoặc hash giả lập
+        pw_ok = verify_password(pw, target_hash)
         # Báo lỗi chung cho cả sai tài khoản lẫn sai mật khẩu (chống dò tài khoản)
-        if not row or not verify_password(pw, str(row[4])):
+        if not row or not pw_ok:
             raise ValueError("Tên đăng nhập/email hoặc mật khẩu không đúng.")
         # Nếu mật khẩu đúng nhưng email chưa xác thực OTP thì yêu cầu nhập OTP
         if not bool(row[5]):

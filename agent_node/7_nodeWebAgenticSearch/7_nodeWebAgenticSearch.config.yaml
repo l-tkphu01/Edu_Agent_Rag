@@ -36,3 +36,22 @@ model:
   timeout_sec: 35
   max_retries: 0
   response_format: json_mode
+
+# Model dự phòng: DeepSeek Platform (fallback khi OpenRouter primary quá timeout_sec hoặc đứt kết nối)
+fallback_model: &deepseek_fb
+  enabled: true
+  trigger_on: timeout_only
+  provider: deepseek
+  model_name: deepseek-chat
+  api_address: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
+  temperature: 0.0
+  max_tokens: 4096
+  max_tokens_retry_cap: 6144
+  top_p: 1.0
+  timeout_sec: 45
+  max_retries: 1
+  response_format: json_mode
+
+# Bí danh tương thích ngược cho cấu hình DeepSeek fallback
+deepseek_fallback: *deepseek_fb

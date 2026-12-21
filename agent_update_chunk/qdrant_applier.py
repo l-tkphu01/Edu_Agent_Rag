@@ -12,15 +12,27 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+# Bổ sung thư mục ingestion_chunk vào sys.path để dùng hằng số schema 13/5 field khi khôi phục payload
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_INGESTION_DIR = _PROJECT_ROOT / "ingestion_chunk"
+if str(_INGESTION_DIR) not in sys.path:
+    sys.path.insert(0, str(_INGESTION_DIR))
+
+from legal_chunker import PARENT_REQUIRED_KEYS, SEMANTIC_REQUIRED_KEYS
+
 
 # Múi giờ Việt Nam (UTC+7)
 _VN_TZ = timezone(timedelta(hours=7))
+
+# Tập giá trị expiry_mode hợp lệ duy nhất (chặn typo kiểu "schedule" rơi xuống tắt luật ngay)
+ALLOWED_EXPIRY_MODES: frozenset[str] = frozenset({"immediate", "scheduled", "keep_active"})
 
 
 def _ghi_audit_snapshot(
@@ -87,15 +99,23 @@ def _dong_bo_law_lifecycle(
     if lifecycle_file is None or not lifecycle_file.exists():
         return
 
-    du_lieu = yaml.safe_load(lifecycle_file.read_text(encoding="utf-8")) or {}
-    ds_expired = du_lieu.get("expired_laws") or []
-    # Tập số hiệu đã có sẵn để không ghi trùng lặp
-    da_co = {str(item.get("so_hieu") or "").strip() for item in ds_expired}
+    # Đọc YAML hiện có một cách an toàn, tránh crash nếu tệp rỗng hoặc hỏng cấu trúc
+    try:
+        doc_ra = yaml.safe_load(lifecycle_file.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        return
+    # Toán tử if/else rút gọn đảm bảo root phải là dict
+    du_lieu = doc_ra if isinstance(doc_ra, dict) else {}
+    ds_expired_tho = du_lieu.get("expired_laws")
+    # Chỉ nhận danh sách hợp lệ; nếu thiếu thì khởi tạo list rỗng
+    ds_expired = list(ds_expired_tho) if isinstance(ds_expired_tho, list) else []
+    # Set comprehension lấy tập số hiệu đã có sẵn để không ghi trùng lặp
+    da_co = {str(item.get("so_hieu") or "").strip() for item in ds_expired if isinstance(item, dict)}
 
     for muc in cac_muc_lifecycle:
         ma = str(muc.get("so_hieu") or "").strip()
         if ma and ma not in da_co:
-            ds_expired.append(muc)
+            ds_expired.append(copy.deepcopy(muc))
             da_co.add(ma)
 
     du_lieu["expired_laws"] = ds_expired
@@ -103,6 +123,81 @@ def _dong_bo_law_lifecycle(
         yaml.safe_dump(du_lieu, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+
+
+def _doc_so_hieu_lifecycle_da_co(lifecycle_file: Path | None, store: Any) -> set[str]:
+    """Đọc tập số hiệu đã tồn tại trong law_lifecycle trước khi chạy batch để rollback chỉ gỡ đúng mục batch mới thêm."""
+    # Nếu là chế độ Mock thì đọc từ RAM
+    if getattr(store, "is_mock", False):
+        # Set comprehension lấy các số hiệu đã có trong bộ nhớ mock
+        return {
+            str(item.get("so_hieu") or "").strip()
+            for item in getattr(store, "memory_lifecycle_updates", [])
+            if isinstance(item, dict)
+        }
+    # Nếu chưa có file hoặc đường dẫn None thì tập rỗng
+    if lifecycle_file is None or not lifecycle_file.exists():
+        return set()
+    try:
+        doc_ra = yaml.safe_load(lifecycle_file.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        return set()
+    if not isinstance(doc_ra, dict) or not isinstance(doc_ra.get("expired_laws"), list):
+        return set()
+    # Set comprehension trích số hiệu các văn bản đã ghi từ trước
+    return {
+        str(item.get("so_hieu") or "").strip()
+        for item in doc_ra["expired_laws"]
+        if isinstance(item, dict)
+    }
+
+
+def _hoan_tac_yaml_theo_batch(
+    batch_id: str,
+    pending_path: Path | None,
+    lifecycle_path: Path | None,
+    added_lifecycle_codes: set[str],
+) -> None:
+    """Gỡ bỏ các mục pending_effective.yaml và law_lifecycle.yaml đã phát sinh từ batch_id khi rollback ở chế độ thật."""
+    # 1. Hoàn tác lịch hẹn tương lai trong pending_effective.yaml theo batch_id
+    if pending_path is not None and pending_path.exists():
+        try:
+            doc_pend = yaml.safe_load(pending_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError:
+            doc_pend = None
+        if isinstance(doc_pend, dict) and isinstance(doc_pend.get("pending_expiries"), list):
+            # List comprehension chỉ giữ lại các lịch hẹn KHÔNG thuộc batch_id đang hoàn tác
+            sau_loc = [
+                item
+                for item in doc_pend["pending_expiries"]
+                if not (isinstance(item, dict) and item.get("batch_id") == batch_id)
+            ]
+            doc_pend["pending_expiries"] = sau_loc
+            pending_path.write_text(
+                yaml.safe_dump(doc_pend, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+
+    # 2. Hoàn tác các văn bản hết hiệu lực toàn phần mới thêm bởi batch này trong law_lifecycle.yaml
+    if lifecycle_path is not None and lifecycle_path.exists():
+        try:
+            doc_lc = yaml.safe_load(lifecycle_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError:
+            doc_lc = None
+        if isinstance(doc_lc, dict) and isinstance(doc_lc.get("expired_laws"), list):
+            sau_loc_lc: list[Any] = []
+            # Duyệt từng mục expired_laws và chỉ bỏ mục do chính batch_id này thêm vào
+            for item in doc_lc["expired_laws"]:
+                if isinstance(item, dict):
+                    ma = str(item.get("so_hieu") or "").strip()
+                    if item.get("batch_id") == batch_id or (ma and ma in added_lifecycle_codes):
+                        continue
+                sau_loc_lc.append(item)
+            doc_lc["expired_laws"] = sau_loc_lc
+            lifecycle_path.write_text(
+                yaml.safe_dump(doc_lc, allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
 
 
 def _chup_before_state(
@@ -252,8 +347,14 @@ def apply_human_batch_decision(
         ).strip()
         new_cid = item["new_chunk"]["chunk_id"]
 
-        # Đưa chunk mới vào lô upsert (chặn nếu đang nằm trong danh sách lỗi OCR chưa duyệt)
-        if new_cid in ban_do_parent_moi and new_cid not in tap_parent_upsert_id and new_cid not in tap_ocr_chan_id:
+        # Nếu chunk mới vẫn nằm trong tập bị chặn OCR (chưa được Admin duyệt trong approved_ocr_ids) ->
+        # bỏ qua toàn bộ (KHÔNG upsert và KHÔNG patch Điều cũ để tuyệt đối chống con trỏ treo!)
+        if new_cid in tap_ocr_chan_id:
+            dem_skipped_human += 1
+            continue
+
+        # Đưa chunk mới vào lô upsert
+        if new_cid in ban_do_parent_moi and new_cid not in tap_parent_upsert_id:
             cac_parent_can_upsert.append(ban_do_parent_moi[new_cid])
             tap_parent_upsert_id.add(new_cid)
 
@@ -295,6 +396,12 @@ def apply_human_batch_decision(
         cai_dat = {**cai_dat_goc, **cai_dat_human}
 
         expiry_mode = str(cai_dat.get("expiry_mode") or "immediate").strip()
+        # Chặn tuyệt đối các giá trị expiry_mode sai chính tả (VD: "schedule" thiếu 'd') để không rơi xuống tắt luật ngay!
+        if expiry_mode not in ALLOWED_EXPIRY_MODES:
+            raise ValueError(
+                f"expiry_mode không hợp lệ tại '{rev_id}': '{expiry_mode}' "
+                f"(chỉ chấp nhận {sorted(ALLOWED_EXPIRY_MODES)})."
+            )
         effective_date = str(cai_dat.get("effective_date") or "").strip()
         scope = str(cai_dat.get("scope") or "specific_articles").strip()
         propagate_sem = bool(cai_dat.get("propagate_to_semantics", True))
@@ -329,6 +436,7 @@ def apply_human_batch_decision(
                     "handle_incoming_links": handle_incoming,
                     "expiry_reason": expiry_reason,
                     "replaced_by_so_hieu": so_hieu_moi,
+                    "source_new_chunk_id": item.get("source_new_chunk_id"),
                     "status": "pending",
                 }
             )
@@ -361,6 +469,7 @@ def apply_human_batch_decision(
                     "so_hieu": target_law,
                     "reason": expiry_reason,
                     "replaced_by_so_hieu": so_hieu_moi,
+                    "batch_id": batch_id,
                 }
             )
 
@@ -380,6 +489,15 @@ def apply_human_batch_decision(
         if s["chunk_id"] not in snapshot_before_semantics:
             inserted_new_ids.append(s["chunk_id"])
 
+    # Xác định đúng những mã số hiệu mới sẽ thêm vào law_lifecycle (tránh rollback xóa nhầm văn bản của batch cũ)
+    so_hieu_lifecycle_truoc = _doc_so_hieu_lifecycle_da_co(lifecycle_file, store)
+    # List comprehension lấy danh sách số hiệu thực sự do batch hiện tại thêm mới
+    added_lifecycle_codes = [
+        str(m.get("so_hieu") or "").strip()
+        for m in cac_muc_lifecycle
+        if str(m.get("so_hieu") or "").strip() and str(m.get("so_hieu") or "").strip() not in so_hieu_lifecycle_truoc
+    ]
+
     # --- Bước 1: Ghi Snapshot Rollback TRƯỚC KHI thực hiện bất kỳ lệnh ghi nào ---
     ban_ghi_audit = {
         "batch_id": batch_id,
@@ -389,72 +507,92 @@ def apply_human_batch_decision(
         "inserted_chunk_ids": inserted_new_ids,
         "before_parents": snapshot_before_parents,
         "before_semantics": snapshot_before_semantics,
+        # Lưu đường dẫn tệp phụ để rollback_batch tự hoàn tác đồng bộ mà không cần truyền lại tham số
+        "pending_file": str(pending_file) if pending_file is not None else None,
+        "lifecycle_file": str(lifecycle_file) if lifecycle_file is not None else None,
+        "added_lifecycle_codes": added_lifecycle_codes,
     }
     _ghi_audit_snapshot(ban_ghi_audit, store=store, audit_log_path=audit_log_path)
 
-    # --- Bước 2 (Lô 1): Upsert toàn bộ Parent + Semantic mới đã được Human duyệt ---
-    kq_upsert = store.upsert_chunks(cac_parent_can_upsert, cac_semantic_can_upsert)
+    # Bọc toàn bộ các bước ghi trong try/except để TỰ ĐỘNG ROLLBACK sạch nếu upsert/patch đứt giữa chừng
+    try:
+        # --- Bước 2 (Lô 1): Upsert toàn bộ Parent + Semantic mới đã được Human duyệt ---
+        kq_upsert = store.upsert_chunks(cac_parent_can_upsert, cac_semantic_can_upsert)
 
-    # --- Bước 3 (Lô 2): Cập nhật payload cho các chunk cũ thuộc nhóm UPDATE_REPLACE ($0 re-embed) ---
-    for muc in ke_hoach_patch_cu:
-        oid = muc["old_chunk_id"]
-        new_cid = muc["new_chunk_id"]
-        che_do = muc["mode"]
+        # --- Bước 3 (Lô 2): Cập nhật payload cho các chunk cũ thuộc nhóm UPDATE_REPLACE ($0 re-embed) ---
+        for muc in ke_hoach_patch_cu:
+            oid = muc["old_chunk_id"]
+            new_cid = muc["new_chunk_id"]
+            che_do = muc["mode"]
 
-        if che_do == "REPLACE_FULL_ARTICLE":
-            store.update_payload(
-                oid,
-                {"status": "amended", "replaced_by_chunk_id": new_cid},
-                is_semantic=False,
-            )
-            # Đồng bộ status='amended' xuống toàn bộ Semantic Chunk con của Điều cũ
-            for sem in store.list_children_semantics(oid):
-                store.update_payload(sem["chunk_id"], {"status": "amended"}, is_semantic=True)
-            dem_replaced += 1
-
-        elif che_do == "AMEND_PARTIAL_ATTACH_REF":
-            # Sửa 1 phần Khoản/Điểm: GIỮ status='active' và gắn thêm new_cid vào law_references
-            ban_ghi_cu = store.get_parent_silent(oid)
-            ds_refs = list((ban_ghi_cu or {}).get("law_references") or [])
-            if new_cid not in ds_refs:
-                ds_refs.append(new_cid)
-            store.update_payload(
-                oid,
-                {"status": "active", "law_references": ds_refs},
-                is_semantic=False,
-            )
-            dem_partial += 1
-
-    # --- Bước 4 (Lô 3): Thực thi hết hiệu lực ngay (immediate) & ghi lịch hẹn (scheduled) ---
-    for muc_exp in ke_hoach_het_hl_ngay:
-        propagate_sem = muc_exp["propagate_to_semantics"]
-        handle_incoming = muc_exp["handle_incoming_links"]
-        replacement_hint = muc_exp.get("source_new_chunk_id")
-
-        for oid in muc_exp["target_old_chunk_ids"]:
-            if not store.has_parent(oid):
-                continue
-            store.update_payload(oid, {"status": "expired"}, is_semantic=False)
-            dem_exp_now_parents += 1
-
-            # Đồng bộ status='expired' cho toàn bộ Semantic con (chống rò rỉ chunk cũ khi search)
-            if propagate_sem:
+            if che_do == "REPLACE_FULL_ARTICLE":
+                store.update_payload(
+                    oid,
+                    {"status": "amended", "replaced_by_chunk_id": new_cid},
+                    is_semantic=False,
+                )
+                # Đồng bộ status='amended' xuống toàn bộ Semantic Chunk con của Điều cũ
                 for sem in store.list_children_semantics(oid):
-                    store.update_payload(sem["chunk_id"], {"status": "expired"}, is_semantic=True)
-                    dem_exp_now_semantics += 1
+                    store.update_payload(sem["chunk_id"], {"status": "amended"}, is_semantic=True)
+                dem_replaced += 1
 
-            # Xử lý các chunk đời cũ hơn đang trỏ replaced_by_chunk_id tới oid sắp tắt
-            if handle_incoming != "keep":
-                for incoming in store.find_incoming_replacements(oid):
-                    inc_id = incoming["chunk_id"]
-                    if handle_incoming == "repoint_to_replacement" and replacement_hint and store.has_parent(replacement_hint):
-                        store.update_payload(inc_id, {"replaced_by_chunk_id": replacement_hint}, is_semantic=False)
-                    else:
-                        # Gỡ liên kết trỏ tới chunk expired để không vi phạm quy tắc toàn vẹn metadata
-                        store.update_payload(inc_id, {"replaced_by_chunk_id": None}, is_semantic=False)
+            elif che_do == "AMEND_PARTIAL_ATTACH_REF":
+                # Sửa 1 phần Khoản/Điểm: GIỮ status='active' và gắn thêm new_cid vào law_references
+                ban_ghi_cu = store.get_parent_silent(oid)
+                ds_refs = list((ban_ghi_cu or {}).get("law_references") or [])
+                if new_cid not in ds_refs:
+                    ds_refs.append(new_cid)
+                store.update_payload(
+                    oid,
+                    {"status": "active", "law_references": ds_refs},
+                    is_semantic=False,
+                )
+                dem_partial += 1
 
-    _ghi_pending_effective(cac_muc_hen_ngay, store=store, pending_file=pending_file)
-    _dong_bo_law_lifecycle(cac_muc_lifecycle, store=store, lifecycle_file=lifecycle_file)
+        # --- Bước 4 (Lô 3): Thực thi hết hiệu lực ngay (immediate) & ghi lịch hẹn (scheduled) ---
+        for muc_exp in ke_hoach_het_hl_ngay:
+            propagate_sem = muc_exp["propagate_to_semantics"]
+            handle_incoming = muc_exp["handle_incoming_links"]
+            replacement_hint = muc_exp.get("source_new_chunk_id")
+
+            for oid in muc_exp["target_old_chunk_ids"]:
+                if not store.has_parent(oid):
+                    continue
+                store.update_payload(oid, {"status": "expired"}, is_semantic=False)
+                dem_exp_now_parents += 1
+
+                # Đồng bộ status='expired' cho toàn bộ Semantic con (chống rò rỉ chunk cũ khi search)
+                if propagate_sem:
+                    for sem in store.list_children_semantics(oid):
+                        store.update_payload(sem["chunk_id"], {"status": "expired"}, is_semantic=True)
+                        dem_exp_now_semantics += 1
+
+                # Xử lý các chunk đời cũ hơn đang trỏ replaced_by_chunk_id tới oid sắp tắt
+                if handle_incoming != "keep":
+                    for incoming in store.find_incoming_replacements(oid):
+                        inc_id = incoming["chunk_id"]
+                        if handle_incoming == "repoint_to_replacement" and replacement_hint and store.has_parent(replacement_hint):
+                            store.update_payload(inc_id, {"replaced_by_chunk_id": replacement_hint}, is_semantic=False)
+                        else:
+                            # Gỡ liên kết trỏ tới chunk expired để không vi phạm quy tắc toàn vẹn metadata
+                            store.update_payload(inc_id, {"replaced_by_chunk_id": None}, is_semantic=False)
+
+        _ghi_pending_effective(cac_muc_hen_ngay, store=store, pending_file=pending_file)
+        _dong_bo_law_lifecycle(cac_muc_lifecycle, store=store, lifecycle_file=lifecycle_file)
+    except Exception:
+        # Nếu bất kỳ bước ghi nào thất bại giữa chừng -> tự động hoàn tác sạch bằng snapshot vừa lưu
+        try:
+            rollback_batch(
+                batch_id=batch_id,
+                store=store,
+                audit_log_path=audit_log_path,
+                pending_file=pending_file,
+                lifecycle_file=lifecycle_file,
+            )
+        except Exception:
+            # Không che khuất lỗi gốc khi auto-rollback gặp thêm sự cố mạng
+            pass
+        raise
 
     return {
         "batch_id": batch_id,
@@ -478,23 +616,30 @@ def rollback_batch(
     batch_id: str,
     store: Any,
     audit_log_path: Path | None = None,
+    pending_file: Path | None = None,
+    lifecycle_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Khôi phục nguyên trạng thái kho trước khi chạy batch_id (xóa chunk mới & trả nguyên before_payload)."""
+    """Khôi phục nguyên trạng thái kho trước khi chạy batch_id (dùng set_payload không cần re-embed & hoàn tác YAML)."""
     ban_ghi: dict[str, Any] | None = None
+    is_mock = bool(getattr(store, "is_mock", False))
 
-    if getattr(store, "is_mock", False):
+    if is_mock:
         # Cú pháp [::-1] đảo ngược danh sách để lấy lần ghi gần nhất trùng batch_id
         for muc in store.memory_audit_logs[::-1]:
-            if muc.get("batch_id") == batch_id:
+            if isinstance(muc, dict) and muc.get("batch_id") == batch_id:
                 ban_ghi = muc
                 break
     elif audit_log_path is not None and audit_log_path.exists():
         cac_dong = audit_log_path.read_text(encoding="utf-8").splitlines()
+        # Cú pháp [::-1] duyệt từ dòng mới nhất về cũ nhất và bỏ qua an toàn các dòng JSON bị cắt cụt/hỏng
         for dong in cac_dong[::-1]:
             if not dong.strip():
                 continue
-            muc = json.loads(dong)
-            if muc.get("batch_id") == batch_id:
+            try:
+                muc = json.loads(dong)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(muc, dict) and muc.get("batch_id") == batch_id:
                 ban_ghi = muc
                 break
 
@@ -509,17 +654,75 @@ def rollback_batch(
     before_parents = ban_ghi.get("before_parents") or {}
     before_semantics = ban_ghi.get("before_semantics") or {}
     if before_parents or before_semantics:
-        store.upsert_chunks(
-            list(before_parents.values()),
-            list(before_semantics.values()),
-        )
+        if is_mock:
+            # Ở chế độ Mock RAM: upsert_chunks chạy 100% trong bộ nhớ, không gọi OpenRouter
+            store.upsert_chunks(
+                list(before_parents.values()),
+                list(before_semantics.values()),
+            )
+        else:
+            # Ở chế độ thật (QdrantChunkStore): ưu tiên dùng update_payload (Qdrant set_payload) để KHÔNG phụ thuộc OPENROUTER_API_KEY
+            parents_can_upsert_lai: list[dict[str, Any]] = []
+            semantics_can_upsert_lai: list[dict[str, Any]] = []
+            co_point_exists = hasattr(store, "point_exists")
 
-    # Bước 3: Nếu chạy Mock, gỡ luôn các lịch hẹn pending_effective sinh ra bởi batch_id này
-    if getattr(store, "is_mock", False):
+            # Duyệt từng Parent cần khôi phục metadata
+            for cid, payload in before_parents.items():
+                if not isinstance(payload, dict):
+                    continue
+                # Kiểm tra điểm có đang tồn tại trên kho không để gọi set_payload ($0 re-embed)
+                ton_tai = store.point_exists(cid) if co_point_exists else store.has_parent(cid)
+                if ton_tai:
+                    # Dict comprehension chỉ giữ đúng các khóa thuộc hợp đồng 13 field Parent
+                    patch_sach = {k: v for k, v in payload.items() if k in PARENT_REQUIRED_KEYS}
+                    store.update_payload(cid, patch_sach, is_semantic=False)
+                else:
+                    parents_can_upsert_lai.append(payload)
+
+            # Duyệt từng Semantic cần khôi phục metadata
+            for sid, payload in before_semantics.items():
+                if not isinstance(payload, dict):
+                    continue
+                ton_tai_sem = store.point_exists(sid) if co_point_exists else False
+                if ton_tai_sem:
+                    # Dict comprehension chỉ giữ đúng các khóa thuộc hợp đồng 5 field Semantic
+                    patch_sach_sem = {k: v for k, v in payload.items() if k in SEMANTIC_REQUIRED_KEYS}
+                    store.update_payload(sid, patch_sach_sem, is_semantic=True)
+                else:
+                    semantics_can_upsert_lai.append(payload)
+
+            # Chỉ fallback sang upsert_chunks nếu thực sự có điểm đã bị xóa mất khỏi Qdrant
+            if parents_can_upsert_lai or semantics_can_upsert_lai:
+                store.upsert_chunks(parents_can_upsert_lai, semantics_can_upsert_lai)
+
+    # Bước 3: Hoàn tác đồng bộ lịch hẹn pending_effective & danh sách law_lifecycle sinh ra bởi batch_id này
+    if is_mock:
         # List comprehension giữ lại các lịch hẹn không thuộc batch_id đang rollback
         store.memory_pending_expiries = [
             item for item in store.memory_pending_expiries if item.get("batch_id") != batch_id
         ]
+        # List comprehension giữ lại các mục lifecycle không thuộc batch_id đang rollback
+        store.memory_lifecycle_updates = [
+            item for item in store.memory_lifecycle_updates if item.get("batch_id") != batch_id
+        ]
+    else:
+        # Toán tử if/else ưu tiên tham số truyền trực tiếp, nếu None thì lấy đường dẫn đã ghi trong snapshot
+        pend_path = pending_file if pending_file is not None else (
+            Path(ban_ghi["pending_file"]) if ban_ghi.get("pending_file") else None
+        )
+        lc_path = lifecycle_file if lifecycle_file is not None else (
+            Path(ban_ghi["lifecycle_file"]) if ban_ghi.get("lifecycle_file") else None
+        )
+        # Set comprehension lấy các số hiệu luật đã được chính batch này thêm mới vào law_lifecycle.yaml
+        added_codes = {
+            str(code).strip() for code in (ban_ghi.get("added_lifecycle_codes") or []) if str(code).strip()
+        }
+        _hoan_tac_yaml_theo_batch(
+            batch_id=batch_id,
+            pending_path=pend_path,
+            lifecycle_path=lc_path,
+            added_lifecycle_codes=added_codes,
+        )
 
     return {
         "batch_id": batch_id,
