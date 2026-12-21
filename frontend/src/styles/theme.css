@@ -125,6 +125,37 @@ textarea {
   background: var(--bg-surface);
 }
 
+.brand-home-btn {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease;
+}
+
+.brand-home-btn:hover {
+  background: var(--blue-50);
+}
+
+.brand-logo-round {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+  box-shadow: 0 3px 10px rgba(29, 78, 216, 0.14);
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+
 .brand-mark {
   width: 38px;
   height: 38px;
@@ -137,19 +168,27 @@ textarea {
 }
 
 .brand-name {
+  display: block;
   font-family: var(--font-serif);
   font-size: 18.5px;
   font-weight: 700;
   color: var(--blue-950);
   letter-spacing: -0.015em;
   line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .brand-sub {
+  display: block;
   font-size: 11px;
   color: var(--blue-700);
   font-weight: 500;
   margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .side-action {
@@ -541,6 +580,17 @@ textarea {
   align-items: center;
   gap: 12px;
   animation: fadeUp 0.3s ease;
+}
+
+.welcome-brand-banner {
+  width: 100%;
+  max-width: 440px;
+  height: auto;
+  display: block;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 4px;
 }
 
 .welcome-emblem {
