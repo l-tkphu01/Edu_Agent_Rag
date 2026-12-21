@@ -188,10 +188,10 @@ class SessionStore:
         self.checkpointer: Any = None
         self.init_error = ""
 
-        # Bỏ qua nếu người dùng mới copy nguyên placeholder từ .env.example (tránh treo 30s chờ DNS)
-        co_placeholder = any(tok in self.db_url for tok in ("<project-ref>", "<region>", "<password>"))
+        # Bỏ qua nếu người dùng mới copy nguyên placeholder từ .env.example / Supabase Connect
+        co_placeholder = any(tok in self.db_url for tok in ("<project-ref>", "<region>", "<password>", "[YOUR-DATABASE-PASSWORD]"))
         if self.db_url and co_placeholder:
-            self.init_error = "SUPABASE_DB_URL đang chứa chuỗi mẫu (<project-ref>/<region>/<password>), chưa kết nối."
+            self.init_error = "SUPABASE_DB_URL đang chứa mật khẩu/chuỗi mẫu, chưa kết nối."
             self._khoi_tao_sqlite_fallback()
         elif self.db_url:
             try:
