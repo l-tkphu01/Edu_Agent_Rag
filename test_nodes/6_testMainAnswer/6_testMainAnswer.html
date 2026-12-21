@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>Test 6_nodeMainAnswer</title>
+</head>
+<body>
+  <h2>Test Node: 6_nodeMainAnswer (Main LLM -> Kiểm duyệt 6b2 -> Gate &amp; Summarize)</h2>
+  <form id="testForm">
+    <label for="mockInput">Mock Input JSON (Output từ Node 3 — sửa trực tiếp để test):</label><br />
+    <textarea id="mockInput" rows="18" cols="90">{
+  "session_id": "demo-html-node6",
+  "task_retrieval_results": [
+    {
+      "task_id": "t1",
+      "order": 1,
+      "q_main": "Sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí thế nào?",
+      "q_policy": "Tất cả chính sách pháp luật quy định về hỗ trợ học phí và sinh hoạt phí đối với sinh viên sư phạm.",
+      "status": "ok",
+      "parent_chunks": [
+        {
+          "chunk_id": "72-vbhn-vpqh-d85-parent",
+          "source_stage": "rrf_top5",
+          "rank": 1,
+          "rrf_score": 1.3333,
+          "cosine_score_q_main": 0.6768,
+          "replaced_from_chunk_id": "43-2019-qh14-d85-parent",
+          "payload": {
+            "chunk_id": "72-vbhn-vpqh-d85-parent",
+            "text": "4. Học sinh, sinh viên sư phạm được hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học.",
+            "public_source_path": "/public/laws/72-VBHN-VPQH.pdf",
+            "law_clause_title": "Điều 85",
+            "original_law_name": "Luật Giáo dục (hợp nhất) (72/VBHN-VPQH)",
+            "status": "active",
+            "issue_date": "2025-12-30",
+            "source_url": "https://vbpl.vn/mock-72-vbhn",
+            "updated_at": "2026-12-21T00:00:00+07:00",
+            "law_references": [],
+            "replaced_by_chunk_id": null,
+            "char_start": 48210,
+            "content_sha256": "mock-sha-d85"
+          }
+        }
+      ],
+      "meta": { "low_relevance": false, "max_cosine_q_main": 0.6768 }
+    }
+  ]
+}</textarea><br /><br />
+    <button type="submit">Chạy thử Node 6</button>
+  </form>
+  <h3>Kết quả Output:</h3>
+  <pre id="result">Chưa chạy...</pre>
+
+  <script>
+    document.getElementById("testForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = document.getElementById("result");
+      box.textContent = "Đang chạy qua test_server.py...";
+      try {
+        const payload = JSON.parse(document.getElementById("mockInput").value);
+        const res = await fetch("http://127.0.0.1:8010/test/6_nodeMainAnswer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        box.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (err) {
+        box.textContent = "Lỗi: " + err.message;
+      }
+    });
+  </script>
+</body>
+</html>
