@@ -60,6 +60,7 @@ for duong_dan in (
         sys.path.insert(0, duong_dan)
 
 import edu_rag_pipeline as rag_pipeline
+from admin_auth_service import AdminAuthService
 from auth_service import AuthService
 from session_store import SessionStore, make_user_thread_id, sanitize_thread_id, strip_user_thread_prefix
 
@@ -102,6 +103,8 @@ _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
 _SESSION_STORE = SessionStore(sqlite_path=OUTPUT_DIR / "chat_sessions.sqlite3")
 # Dịch vụ xác thực tài khoản (Họ tên, username, email, mật khẩu scrypt + OTP 6 số SMTP) dùng chung kết nối DB
 _AUTH_SERVICE = AuthService(session_store=_SESSION_STORE)
+# Dịch vụ xác thực Admin tách biệt hoàn toàn (scrypt password + scrypt secret key + SHA-256 token 12h)
+_ADMIN_AUTH = AdminAuthService(session_store=_SESSION_STORE)
 # Graph downstream compile ĐÚNG 1 LẦN dùng chung mọi phiên — mỗi phiên chỉ khác thread_id / context
 _SHARED_DOWNSTREAM_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=_SESSION_STORE.checkpointer)
 # Graph stateless riêng cho chế độ Khách (không ghi checkpoint xuống Supabase Postgres)
@@ -111,8 +114,6 @@ _GUEST_STATELESS_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=None)
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, deque[float]] = {}
 CHAT_RATE_LIMIT_PER_MIN = int(os.getenv("CHAT_RATE_LIMIT_PER_MIN", "60"))
-# Nếu đặt ADMIN_API_TOKEN trong .env thì bắt buộc gửi header X-Admin-Token cho các API /admin/*
-ADMIN_API_TOKEN = (os.getenv("ADMIN_API_TOKEN") or "").strip()
 
 # Cache nhẹ danh sách payload khi browse Admin (tự làm mới mỗi khi có ghi/rollback/xóa)
 _CACHE_LOCK = threading.Lock()
@@ -359,6 +360,14 @@ def _xac_dinh_nguoi_dung(headers: Any) -> dict[str, Any] | None:
     if not token:
         return None
     return _AUTH_SERVICE.get_user_by_token(token)
+
+
+def _xac_dinh_admin(headers: Any) -> dict[str, Any] | None:
+    """Xác thực Bearer token Admin CHỈ trong bảng admin_sessions (tách biệt hoàn toàn user thường)."""
+    token = _trich_bearer_token(headers)
+    if not token:
+        return None
+    return _ADMIN_AUTH.get_admin_by_token(token)
 
 
 def _kiem_tra_rate_limit(client_ip: str) -> bool:
@@ -754,7 +763,23 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            # --- Nhóm endpoint Admin GET ---
+            # --- Nhóm endpoint Admin GET (BẮT BUỘC có phiên Admin hợp lệ trong bảng admin_sessions) ---
+            if path == "/admin/auth/me":
+                admin = _xac_dinh_admin(self.headers)
+                if not admin:
+                    self._send_json(401, {"status": "FAIL", "error": "Chưa đăng nhập Admin hoặc phiên đã hết hạn."})
+                    return
+                self._send_json(200, {"status": "OK", "admin": admin, "configured": _ADMIN_AUTH.configured})
+                return
+
+            if (
+                path in ("/admin/overview", "/admin/chunks", "/admin/pending-reviews", "/admin/logs", "/admin/scheduled-expiries")
+                or path.startswith("/admin/pending-reviews/")
+            ):
+                if not _xac_dinh_admin(self.headers):
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập tài khoản Admin để truy cập."})
+                    return
+
             if path == "/admin/overview":
                 self._handle_admin_overview()
                 return
@@ -975,11 +1000,32 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
-            if path.startswith("/admin/") and ADMIN_API_TOKEN:
-                token = str(self.headers.get("X-Admin-Token") or "").strip()
-                if token != ADMIN_API_TOKEN:
-                    self._send_json(401, {"status": "FAIL", "error": "Thiếu hoặc sai X-Admin-Token."})
+            # --- 1. Nhóm endpoint Admin POST (tách biệt hoàn toàn với tài khoản user thường) ---
+            if path == "/admin/auth/login":
+                try:
+                    kq = _ADMIN_AUTH.login(
+                        username=str(body.get("username") or ""),
+                        password=str(body.get("password") or ""),
+                        secret_key=str(body.get("secret_key") or ""),
+                        client_ip=self.client_address[0],
+                    )
+                    self._send_json(200, kq)
+                except RuntimeError as rt_err:
+                    self._send_json(503, {"status": "FAIL", "error": str(rt_err)})
+                except PermissionError as lock_err:
+                    self._send_json(429, {"status": "FAIL", "error": str(lock_err)})
+                except ValueError as val_err:
+                    self._send_json(401, {"status": "FAIL", "error": str(val_err)})
+                return
+
+            if path == "/admin/auth/logout":
+                _ADMIN_AUTH.logout(_trich_bearer_token(self.headers))
+                self._send_json(200, {"status": "OK"})
+                return
+
+            if path.startswith("/admin/"):
+                if not _xac_dinh_admin(self.headers):
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập tài khoản Admin để thực hiện thao tác nạp/duyệt."})
                     return
 
             if path == "/admin/ingest/analyze":
