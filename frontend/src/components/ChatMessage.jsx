@@ -207,6 +207,8 @@ export function ChatMessage({
         initialItems={message.aiItems}
         maxItems={message.maxItems}
         maxUserEditChars={message.maxUserEditChars}
+        truncatedItemCount={message.truncatedItemCount || 0}
+        rawItemCount={message.rawItemCount || 0}
         onConfirm={(payload) => onConfirmReview(message.id, payload)}
         onCancel={() => onCancelReview(message.id)}
       />

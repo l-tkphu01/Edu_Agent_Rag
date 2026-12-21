@@ -21,9 +21,29 @@ const DEFAULT_USER = {
   initials: "MN",
 };
 
+const STORAGE_KEY_SESSIONS = "edu_rag_sessions_v1";
+const STORAGE_KEY_DOCS = "edu_rag_real_docs_v1";
+
+function loadStoredJson(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function LawChatApp({ onOpenAdmin }) {
-  const [sessions, setSessions] = useState(INITIAL_SESSIONS);
-  const [activeSessionId, setActiveSessionId] = useState(INITIAL_SESSIONS[0].id);
+  const [sessions, setSessions] = useState(() => {
+    const saved = loadStoredJson(STORAGE_KEY_SESSIONS, null);
+    return Array.isArray(saved) && saved.length > 0 ? saved : INITIAL_SESSIONS;
+  });
+  const [activeSessionId, setActiveSessionId] = useState(() => {
+    const saved = loadStoredJson(STORAGE_KEY_SESSIONS, null);
+    return Array.isArray(saved) && saved.length > 0 ? saved[0].id : INITIAL_SESSIONS[0].id;
+  });
   const [input, setInput] = useState("");
   const [refOpen, setRefOpen] = useState(false);
   const [refWidthPx, setRefWidthPx] = useState(390);
@@ -38,7 +58,27 @@ export function LawChatApp({ onOpenAdmin }) {
   const [toast, setToast] = useState("");
 
   // Bản đồ trích dẫn thật từ backend (chunk_id::start:end -> doc cho ReferenceDrawer & Sidebar)
-  const [realDocs, setRealDocs] = useState({});
+  const [realDocs, setRealDocs] = useState(() => {
+    const saved = loadStoredJson(STORAGE_KEY_DOCS, {});
+    return saved && typeof saved === "object" ? saved : {};
+  });
+
+  useEffect(() => {
+    try {
+      // Giữ tối đa 20 phiên gần nhất trong localStorage tránh tràn quota trình duyệt
+      window.localStorage.setItem(STORAGE_KEY_SESSIONS, JSON.stringify(sessions.slice(0, 20)));
+    } catch {
+      // Bỏ qua nếu trình duyệt chặn localStorage hoặc hết dung lượng
+    }
+  }, [sessions]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY_DOCS, JSON.stringify(realDocs));
+    } catch {
+      // Bỏ qua nếu hết dung lượng localStorage
+    }
+  }, [realDocs]);
   // Trạng thái lượt gọi backend đang chạy (không lưu vào phiên nếu người dùng bấm Tạm dừng)
   const [pendingTurn, setPendingTurn] = useState(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -225,6 +265,8 @@ export function LawChatApp({ onOpenAdmin }) {
             aiItems,
             maxItems: meta?.max_list_items || 5,
             maxUserEditChars: meta?.max_user_edit_chars || 150,
+            rawItemCount: meta?.raw_item_count || aiItems.length,
+            truncatedItemCount: meta?.truncated_item_count || 0,
           },
         ],
         query.length > 44 ? `${query.slice(0, 44)}…` : query

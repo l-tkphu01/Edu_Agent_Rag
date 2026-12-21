@@ -24,10 +24,12 @@ import mimetypes
 import os
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -95,9 +97,17 @@ _VN_TZ = timezone(timedelta(hours=7))
 _CANCEL_LOCK = threading.Lock()
 _ACTIVE_REQUESTS: dict[str, threading.Event] = {}
 
-# Kho lưu tóm tắt hội thoại theo phiên trong RAM (truyền conversation_summary lên Node 1 ở lượt sau)
+# Kho lưu bền vững conversation_summary theo session_id bằng SQLite (WAL + TTL 7 ngày chống mất khi restart)
 _CHAT_LOCK = threading.Lock()
-_CHAT_SESSIONS: dict[str, dict[str, Any]] = {}
+CHAT_SESSIONS_DB_PATH = OUTPUT_DIR / "chat_sessions.sqlite3"
+CHAT_SESSION_TTL_SEC = int(os.getenv("CHAT_SESSION_TTL_SEC", str(7 * 86400)))
+
+# Giới hạn tần suất gọi API chat theo IP (sliding window 60s) chống spam đốt token
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, deque[float]] = {}
+CHAT_RATE_LIMIT_PER_MIN = int(os.getenv("CHAT_RATE_LIMIT_PER_MIN", "60"))
+# Nếu đặt ADMIN_API_TOKEN trong .env thì bắt buộc gửi header X-Admin-Token cho các API /admin/*
+ADMIN_API_TOKEN = (os.getenv("ADMIN_API_TOKEN") or "").strip()
 
 # Cache nhẹ danh sách payload khi browse Admin (tự làm mới mỗi khi có ghi/rollback/xóa)
 _CACHE_LOCK = threading.Lock()
@@ -278,30 +288,93 @@ def _demo_mock_llm_runner(role, cfg, messages, max_tokens):
     }
 
 
+def _mo_ket_noi_session_db() -> sqlite3.Connection:
+    """Mở kết nối SQLite lưu tóm tắt hội thoại theo phiên (tự tạo bảng & bật WAL bền vững)."""
+    CHAT_SESSIONS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(CHAT_SESSIONS_DB_PATH), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            conversation_summary TEXT NOT NULL DEFAULT '',
+            conversation_history TEXT NOT NULL DEFAULT '[]',
+            updated_ts REAL NOT NULL
+        )
+        """
+    )
+    return conn
+
+
 def _lay_ngu_canh_phien(session_id: str) -> dict[str, Any]:
-    """Đọc conversation_summary và conversation_history của phiên (không lộ tham chiếu gốc)."""
+    """Đọc conversation_summary và conversation_history của phiên từ SQLite (tự bỏ qua phiên hết hạn TTL)."""
     sid = str(session_id or "").strip()
     if not sid:
         return {"conversation_summary": "", "conversation_history": []}
+    now_ts = time.time()
     with _CHAT_LOCK:
-        du_lieu = _CHAT_SESSIONS.get(sid) or {}
-        return {
-            "conversation_summary": str(du_lieu.get("conversation_summary") or ""),
-            "conversation_history": list(du_lieu.get("conversation_history") or []),
-        }
+        with _mo_ket_noi_session_db() as conn:
+            row = conn.execute(
+                "SELECT conversation_summary, conversation_history, updated_ts FROM chat_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+    if not row:
+        return {"conversation_summary": "", "conversation_history": []}
+    summary_txt, hist_json, updated_ts = row
+    if (now_ts - float(updated_ts or 0.0)) > CHAT_SESSION_TTL_SEC:
+        return {"conversation_summary": "", "conversation_history": []}
+    try:
+        hist_obj = json.loads(hist_json or "[]")
+    except json.JSONDecodeError:
+        hist_obj = []
+    # Toán tử if/else rút gọn: bảo đảm trả list kể cả khi dữ liệu cũ bị lỗi định dạng
+    return {
+        "conversation_summary": str(summary_txt or ""),
+        "conversation_history": list(hist_obj) if isinstance(hist_obj, list) else [],
+    }
 
 
 def _luu_ngu_canh_phien(session_id: str, summary: str, history: list[dict[str, Any]]) -> None:
-    """Lưu lại bản tóm tắt tích lũy sau khi 10a_nodeChatHistory hoàn tất (chỉ gọi khi không bị hủy)."""
+    """Lưu bền vững bản tóm tắt tích lũy vào SQLite và tự dọn các phiên quá hạn TTL."""
     sid = str(session_id or "").strip()
     if not sid:
         return
+    now_ts = time.time()
+    cutoff = now_ts - CHAT_SESSION_TTL_SEC
+    hist_json = json.dumps(list(history or []), ensure_ascii=False)
     with _CHAT_LOCK:
-        _CHAT_SESSIONS[sid] = {
-            "conversation_summary": str(summary or ""),
-            "conversation_history": list(history or []),
-            "updated_at": lay_thoi_gian_hien_tai_vn(),
-        }
+        with _mo_ket_noi_session_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (session_id, conversation_summary, conversation_history, updated_ts)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    conversation_summary = excluded.conversation_summary,
+                    conversation_history = excluded.conversation_history,
+                    updated_ts = excluded.updated_ts
+                """,
+                (sid, str(summary or ""), hist_json, now_ts),
+            )
+            # Dọn các phiên đã quá hạn TTL tránh phình dung lượng file SQLite
+            conn.execute("DELETE FROM chat_sessions WHERE updated_ts < ?", (cutoff,))
+
+
+def _kiem_tra_rate_limit(client_ip: str) -> bool:
+    """Giới hạn tần suất gọi API chat theo cửa sổ trượt 60s cho từng địa chỉ IP."""
+    if CHAT_RATE_LIMIT_PER_MIN <= 0:
+        return True
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE_BUCKETS.get(client_ip)
+        if bucket is None:
+            bucket = deque()
+            _RATE_BUCKETS[client_ip] = bucket
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        if len(bucket) >= CHAT_RATE_LIMIT_PER_MIN:
+            return False
+        bucket.append(now)
+        return True
 
 
 def _demo_mock_pipeline_runners():
@@ -774,6 +847,12 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
         try:
             # --- 1. Nhóm endpoint Admin POST (Qdrant thật, bắt buộc duyệt / duyệt hàng loạt) ---
+            if path.startswith("/admin/") and ADMIN_API_TOKEN:
+                token = str(self.headers.get("X-Admin-Token") or "").strip()
+                if token != ADMIN_API_TOKEN:
+                    self._send_json(401, {"status": "FAIL", "error": "Thiếu hoặc sai X-Admin-Token."})
+                    return
+
             if path == "/admin/ingest/analyze":
                 self._handle_admin_analyze(body)
                 return
@@ -814,10 +893,16 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/chat/rewrite":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 self._handle_chat_rewrite(body)
                 return
 
             if path == "/chat/execute":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu trong 1 phút, vui lòng thử lại sau."})
+                    return
                 self._handle_chat_execute(body)
                 return
 

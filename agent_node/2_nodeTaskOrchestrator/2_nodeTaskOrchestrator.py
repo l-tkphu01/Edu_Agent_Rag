@@ -136,17 +136,21 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
     if cfg.get("provider") == "openrouter":
         from langchain_openrouter import ChatOpenRouter
 
-        return ChatOpenRouter(
-            model=cfg["model_name"],
-            base_url=cfg["api_address"],
-            api_key=api_key,
-            temperature=float(cfg.get("temperature", 0.0)),
-            max_tokens=int(max_tokens),
-            top_p=float(cfg.get("top_p", 1.0)),
-            timeout=int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
-            max_retries=int(cfg.get("max_retries", 0)),  # Giữ 0 để không vượt mốc timeout
-            model_kwargs={"response_format": {"type": "json_object"}},
-        )
+        kwargs: dict[str, Any] = {
+            "model": cfg["model_name"],
+            "base_url": cfg["api_address"],
+            "api_key": api_key,
+            "temperature": float(cfg.get("temperature", 0.0)),
+            "max_tokens": int(max_tokens),
+            "top_p": float(cfg.get("top_p", 1.0)),
+            "timeout": int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
+            "max_retries": int(cfg.get("max_retries", 0)),  # Giữ 0 để không vượt mốc timeout
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+        }
+        # Truyền trực tiếp reasoning={"enabled": False} để tắt thinking ngầm trên OpenRouter
+        if "reasoning_enabled" in cfg:
+            kwargs["reasoning"] = {"enabled": bool(cfg["reasoning_enabled"])}
+        return ChatOpenRouter(**kwargs)  # Unpacking kwargs theo cấu hình YAML
 
     from langchain_deepseek import ChatDeepSeek
 

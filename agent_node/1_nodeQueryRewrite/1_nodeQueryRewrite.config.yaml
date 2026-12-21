@@ -11,6 +11,7 @@ model:
   temperature: 0.0                     # 0.0 để trích xuất đầy đủ, xác định, không lệch dữ kiện gốc
   max_tokens: 2048                     # Đủ biên cho ~12-15 câu hỏi tiếng Việt đầy đủ ngữ cảnh
   max_tokens_retry_cap: 4096           # Tự nâng tối đa 4096 nếu finish_reason == "length"
+  reasoning_enabled: false             # Tắt token suy luận ngầm tránh tốn token & giảm độ trễ Node 1
   top_p: 1.0
   timeout_sec: 15                      # Tối đa 15 giây chưa phản hồi sẽ kích hoạt fallback
   max_retries: 0                       # Bắt buộc 0 để timeout không bị cộng dồn vượt quá 15 giây

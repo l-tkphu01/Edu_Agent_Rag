@@ -11,6 +11,7 @@ model:
   temperature: 0.0                     # 0.0 để viết lại ổn định, xác định, không bịa thêm dữ kiện
   max_tokens: 512                      # Đủ cho 1 câu q_policy định dạng JSON
   max_tokens_retry_cap: 1024           # Tự nâng 1 lần nếu finish_reason == "length"
+  reasoning_enabled: false             # Tắt token suy luận ngầm tránh đốt token & tăng tốc Node 2
   top_p: 1.0
   timeout_sec: 15                      # Quá 15 giây chưa phản hồi sẽ kích hoạt fallback
   max_retries: 0                       # Giữ 0 để timeout không bị cộng dồn vượt quá 15 giây
