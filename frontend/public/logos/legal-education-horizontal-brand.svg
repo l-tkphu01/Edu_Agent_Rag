@@ -1,0 +1,261 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-labelledby="brandLogoTitle brandLogoDesc">
+  <title id="brandLogoTitle">Legal Education — Luật Giáo dục Việt Nam (HCMUTE University)</title>
+  <desc id="brandLogoDesc">Logo thương hiệu dạng ngang tự vẽ hoàn toàn gốc, không dùng logo bản quyền và không có ngôi sao: chân dung cử nhân không tay ôm sách luật, chữ Legal Education - Luật Giáo dục Việt Nam, nhãn HCMUTE UNIVERSITY dùng font Asap giãn chữ thoáng, và họa tiết SVG canvas cán cân công lý, sách luật, búa gỗ.</desc>
+
+  <defs>
+    <style type="text/css">
+      @font-face {
+        font-family: 'Asap';
+        font-style: normal;
+        font-weight: 700;
+        src: url('data:font/woff2;base64,d09GMgABAAAAAAa0ABAAAAAADEAAAAZYAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGhYbgWQcKAZgP1NUQVRaAGQRCAqLPIh4Cx4AATYCJAM4BCAFhC4HIAwHG8YJyMSHx017PwRLAk0trZOa0rI5O6mZsdUmCncOE1FmZnAm0vz/+7k6sdM1ire2s5a2OxF5Excg/Z8qeOPQRLw0QrOSKI0QKofTvE7CFdmLnSAAOKghCkSycNFNAAbRGA9ZanpuKTw6Btp6ELe3acjkBj1Sf2O09LQNmKDKNIE8DQoqEEShfNK2L6AdSshhK5c+QUD6Tgj/If0RLdE0wNMqCFCCRBTo6m4EaqghAwtWiXPgCMHKDgFgAMKhIE8YjnBQFjfCbNopWuI0RYrypc4tSFJWqlK25iRbkHqkk4kEmDaLuUKIs7QTCvLys7AZIqpkdikWjdE6ohJBlokhljqnIhEyEBYVQItHdFosqGmtQ52EANM6Ooek00nXUFMvCQaFYAhQQKYhioTsoGU4jLB4bQbVKkV0aGWUA5tCJ1ybqZBDPHh5fxEpSEMW8lGOKlK1DUEm8lB8jvS9dEE6L52VTknHpaPLl3DbCYgkwYXXso3oz3MDyHcBaizLQbDJL0lrYKkiBFqm/3J6/1D+OUOkOk0IFINZuYZu1pSXVpS3yUrjK7gm6xvE8iZrc94OW7EC5tWrdzHWEzcYq8MBs9PJ2m6e3Mnadq9ZA/Py0O0OB2slcgursQFmhgFrA5LLyqx7iNyyl2VtuwENUXajzbsYxrqHyDgKLRrG09VDj/tUrVjjuWqdV826nX3W7bNGLRYiLF/tUbqc/wK7UL5yreBhNmOtT+/Y4Vm1Yr+n19qNRHboB+12oXrlAcFjzYbJavEcJ8yOe6Ox47xP2Yo1OOZWdt/ytXtOMAzMu5ga1naRWC4w3FveuBO+cg+xrFu3jrXddrK2k3uJZc+ZO+H2MxfYZnpTYV6/7UlZzTi2q2X/7bAdt+/vcZzD0WS1EzljJcQEwoDt+pNuSpmdrO3NMkxvEepXriQWWrTt8KxjG1ZlLTAv96hdvpBgx1T3KpQxFX9HJWXeznid++3ctsTSPSM3H+8Z2TOy6P+RXSPv7RopxbBy1+YDp4/uPGQXU1WPjCc+VDML33dXcxe+jzHmJoa25OSEteaMmhC67uK7Ss7zfK3CVeqd/TyfrER7WGRvZFhboEFnCPxxiTPAoDMEOLf+FGjQGQIxm+gu8XP5S7oQ8RD/R9gf/CVdCL/bXP6QGKK7xMvD5AiPCfi5jVeMEWKXrNTO/m5i1o9Za7RbvxNGi4f4efxF0Vv4yV6NN5eQdSRr2DH3jo/G587cYUfWkawEzlvTu8JpwW4v5W38rvLAmEUJCBcKeZv3LtcFuwxGz/qtdWPaogReEMoW/D/DkWE3Xpre0RDjnaTJpeURawpvZycpNKvFKOGbgezjQ121QeE/8odE42uV8a/r9a/HV2JEacjXTvN9i+c40/1PVerMTO/IgLw4L++Dp1rPrZP6PJPixkbmpuhLhFjxNv+N/UMVY9r/q5oz5Qf510V7+jwKv/edVC+mjzGGFyUlFggA0T3k/TYFGnSGwLejwzf58RdFNCtt6+YNHKXVIbsnZD2XnJr93ITdtfd7dGDDPPgQnzPGd820N83O9NULbxlXa+nV2okz3GLEOyzt7fGu2XjGBwqie8gbbjw/LpvmvhZjAtYuWipNXCItWhsQJn7N0RMzrqfo+YsiAACEP0uGF79v/YQ0uEz6XSWTfdWV+hCNrHXuZ+X+t6QZEk9fpWNAoLgNNTek7j7u/FSa8f8q+uqChe5rtFQQvKgexFHBSKLeRxLxQ5IsB0nUQ43Q/EjyGzyoMKioW5hEdYGi9NK/+AnMzrSYAQVeg/K2tNED5gN3sYtWK9H1+KyAF8D2HkekqA6xDJHYJ6bhhrViOXxhFivgBlNYi7FvNnBm8q7bYjkVF2UQzGG8tu4iOnAQOGIwlTGFyKcBxZiMPjTBhCwMyfv1ogstyMdkDHTt1osKdKEVQ+i0TG2KqYMD67QhDGEKBjEReugxWS62wYR2OWrC0BbQKA+iDfFb7d6BJAyiCVMQh2Ru/160ohxtGMAgupYcJ2IU4pGABBim0cUF3d9lRAHykI8sGLfTJ/pOSwqw+AwMAD9dhAEJSMR4iChFJ9qEBUeFCjEgmLoFS8s0lIRhYgH+8oMQEUk46kDXYPswmhGPFnbeT48C9MGELjRjGIOIQylmMMihP8Ye9XNZSSpAOtzWU0R6+RC9AAAA') format('woff2');
+      }
+    </style>
+    <linearGradient id="canvasBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="56%" stop-color="#f4f8fd"/>
+      <stop offset="100%" stop-color="#e3efff"/>
+    </linearGradient>
+
+    <radialGradient id="hBadgeBg" cx="50%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="58%" stop-color="#edf5ff"/>
+      <stop offset="100%" stop-color="#cde2ff"/>
+    </radialGradient>
+
+    <linearGradient id="hGownGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a6e"/>
+      <stop offset="100%" stop-color="#0f2544"/>
+    </linearGradient>
+
+    <linearGradient id="hCapGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#223e75"/>
+      <stop offset="100%" stop-color="#0c2142"/>
+    </linearGradient>
+
+    <linearGradient id="hSkinGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffe8d0"/>
+      <stop offset="100%" stop-color="#f7cfa8"/>
+    </linearGradient>
+
+    <linearGradient id="hBookCoverGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#1a4484"/>
+    </linearGradient>
+
+    <linearGradient id="wordBlueGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+
+    <clipPath id="hCardClip">
+      <rect x="18" y="18" width="1164" height="324" rx="34"/>
+    </clipPath>
+
+    <clipPath id="hCircleClip">
+      <circle cx="256" cy="246" r="220"/>
+    </clipPath>
+  </defs>
+
+  <!-- Bóng thẻ ngang hơi lệch kiểu sticker thủ công -->
+  <rect x="24" y="25" width="1164" height="324" rx="34" fill="#0f2544" opacity="0.10"/>
+
+  <!-- Khung nền SVG Canvas chính -->
+  <rect x="18" y="18" width="1164" height="324" rx="34" fill="url(#canvasBg)" stroke="#0f2544" stroke-width="5.5"/>
+  <rect x="30" y="30" width="1140" height="300" rx="26" fill="none" stroke="#93c5fd" stroke-width="2.5" stroke-dasharray="10 8" stroke-linecap="round"/>
+
+  <!-- Các mảng màu pastel & họa tiết SVG canvas (không ngôi sao, không bánh răng) -->
+  <g clip-path="url(#hCardClip)">
+    <path d="M -30 40 C 80 -10, 260 15, 315 110 C 370 205, 310 330, 175 365 C 50 398, -40 315, -30 40 Z"
+          fill="#dbeafe" opacity="0.68"/>
+    <path d="M 930 34 C 1020 -18, 1175 28, 1210 135 C 1235 215, 1185 340, 1060 355 C 950 368, 872 288, 912 190 C 938 128, 895 55, 930 34 Z"
+          fill="#cfe4ff" opacity="0.62"/>
+
+    <path d="M 285 292 C 420 336, 560 282, 705 304 C 825 322, 915 278, 1015 302"
+          fill="none" stroke="#3b82f6" stroke-width="3" stroke-dasharray="8 8" stroke-linecap="round" opacity="0.45"/>
+    <path d="M 332 76 C 460 32, 625 84, 785 52 C 885 32, 955 58, 1020 44"
+          fill="none" stroke="#f59e0b" stroke-width="2.8" stroke-dasharray="6 9" stroke-linecap="round" opacity="0.58"/>
+
+    <text x="896" y="122" font-family="'Lora', Georgia, 'Times New Roman', serif"
+          font-size="88" font-weight="800" fill="#1d4ed8" opacity="0.12" transform="rotate(-10 896 122)">§</text>
+
+    <!-- KHU TRANG TRÍ SVG CANVAS BÊN PHẢI -->
+    <g id="rightDoodles">
+      <g transform="translate(1050, 152) rotate(-3)" stroke="#0f2544" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M -38 78 C -36 66, -16 62, 0 62 C 16 62, 36 66, 38 78 Z" fill="#1d4ed8" stroke-width="4.5"/>
+        <rect x="-6" y="-44" width="12" height="108" rx="4" fill="#fbbf24" stroke-width="4"/>
+        <circle cx="0" cy="-48" r="9" fill="#e31e24" stroke-width="4"/>
+        <path d="M -68 -28 Q 0 -40 68 -22" fill="none" stroke="#0f2544" stroke-width="6.5"/>
+        <path d="M -68 -28 Q 0 -40 68 -22" fill="none" stroke="#fbbf24" stroke-width="2.6"/>
+        <path d="M -68 -28 L -88 18 M -68 -28 L -48 18" stroke="#0f2544" stroke-width="3.2"/>
+        <path d="M -94 18 Q -68 38 -42 18 Z" fill="#ffffff" stroke-width="4"/>
+        <path d="M -86 20 Q -68 30 -50 20" fill="#dbeafe" stroke="none"/>
+        <path d="M 68 -22 L 48 24 M 68 -22 L 88 24" stroke="#0f2544" stroke-width="3.2"/>
+        <path d="M 42 24 Q 68 44 94 24 Z" fill="#ffffff" stroke-width="4"/>
+        <path d="M 50 26 Q 68 36 86 26" fill="#dbeafe" stroke="none"/>
+        <circle cx="-68" cy="11" r="4" fill="#e31e24" stroke="none"/>
+        <circle cx="68" cy="16" r="4" fill="#2563eb" stroke="none"/>
+      </g>
+
+      <g transform="translate(1038, 258) rotate(3)" stroke="#0f2544" stroke-width="3.8" stroke-linejoin="round">
+        <path d="M -70 2 L 64 2 Q 72 13 64 24 L -70 24 Q -62 13 -70 2 Z" fill="#ffffff"/>
+        <path d="M -74 2 L 66 2 M -74 24 L 66 24 M -74 2 Q -80 13 -74 24" stroke="#1d4ed8" stroke-width="6" fill="none" stroke-linecap="round"/>
+        <path d="M -52 -20 L 50 -20 Q 56 -9 50 2 L -52 2 Q -46 -9 -52 -20 Z" fill="#fef2f2"/>
+        <path d="M -56 -20 L 52 -20 M -56 2 L 52 2 M -56 -20 Q -62 -9 -56 2" stroke="#e31e24" stroke-width="5.5" fill="none" stroke-linecap="round"/>
+        <path d="M 18 -20 L 28 -20 L 28 36 L 23 30 L 18 36 Z" fill="#fbbf24" stroke="#0f2544" stroke-width="2.8"/>
+      </g>
+
+      <g transform="translate(944, 240) rotate(-32)" stroke="#0f2544" stroke-width="3.5" stroke-linejoin="round">
+        <rect x="-4" y="0" width="8" height="44" rx="3" fill="#d97706"/>
+        <rect x="-18" y="-12" width="36" height="17" rx="4" fill="#b45309"/>
+        <rect x="-20" y="-14" width="6" height="21" rx="2" fill="#fbbf24"/>
+        <rect x="14" y="-14" width="6" height="21" rx="2" fill="#fbbf24"/>
+      </g>
+
+      <circle cx="964" cy="80" r="7" fill="#fbbf24" stroke="#0f2544" stroke-width="2.6"/>
+      <circle cx="1138" cy="86" r="8" fill="none" stroke="#1d4ed8" stroke-width="3"/>
+      <circle cx="940" cy="118" r="5" fill="#e31e24"/>
+      <circle cx="1156" cy="148" r="5.5" fill="#2563eb"/>
+      <circle cx="848" cy="276" r="4.5" fill="#3b82f6"/>
+      <circle cx="384" cy="292" r="6" fill="#fbbf24" stroke="#0f2544" stroke-width="2.4"/>
+      <circle cx="436" cy="68" r="4" fill="#e31e24"/>
+      <path d="M 1110 242 C 1122 236, 1134 246, 1146 238" fill="none" stroke="#e31e24" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M 882 288 Q 892 276 902 288 T 922 288" fill="none" stroke="#1d4ed8" stroke-width="3" stroke-linecap="round" opacity="0.65"/>
+      <path d="M 978 62 Q 992 54 1004 64" fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linecap="round" opacity="0.55"/>
+    </g>
+
+    <!-- BÊN TRÁI: LOGO TRÒN CỬ NHÂN KHÔNG TAY + SÁCH LUẬT -->
+    <g transform="translate(52, 46) scale(0.52)">
+      <circle cx="261" cy="252" r="224" fill="#0f2544" opacity="0.14"/>
+      <circle cx="256" cy="246" r="224" fill="url(#hBadgeBg)" stroke="#0f2544" stroke-width="10"/>
+      <circle cx="256" cy="246" r="210" fill="none" stroke="#2563eb" stroke-width="4" stroke-dasharray="10 8" stroke-linecap="round" opacity="0.48"/>
+
+      <g clip-path="url(#hCircleClip)">
+        <path d="M 74 226 C 68 174, 112 132, 158 140 C 170 84, 232 52, 290 76 C 332 60, 382 86, 388 134 C 434 138, 462 184, 440 236 C 420 282, 366 290, 256 290 C 148 290, 82 278, 74 226 Z"
+              fill="#dceafe" opacity="0.72"/>
+        <circle cx="124" cy="106" r="5.5" fill="#e31e24"/>
+        <circle cx="390" cy="146" r="6.5" fill="#2563eb"/>
+        <circle cx="92" cy="178" r="5" fill="#3b82f6"/>
+        <circle cx="416" cy="198" r="4.5" fill="#f59e0b"/>
+        <path d="M 98 142 Q 112 131 126 142" fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linecap="round" opacity="0.6"/>
+        <path d="M 374 96 L 386 84 M 384 102 L 396 94" stroke="#f59e0b" stroke-width="3.5" stroke-linecap="round"/>
+
+        <!-- Nhân vật cử nhân không tay hai bên -->
+        <g transform="translate(256, 240) scale(1.06) translate(-256, -240)">
+          <path d="M 108 448 C 108 326, 130 242, 184 216 C 216 200, 296 200, 328 216 C 382 242, 404 326, 404 448 Z"
+                fill="url(#hGownGrad)" stroke="#0f2544" stroke-width="6.5" stroke-linejoin="round"/>
+          <path d="M 148 288 C 138 332, 134 382, 136 436 M 364 288 C 374 332, 378 382, 376 436"
+                fill="none" stroke="#2a4f8f" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
+          <path d="M 204 210 L 174 226 L 152 372 L 194 372 L 222 214 Z" fill="#2563eb" stroke="#0f2544" stroke-width="4.5" stroke-linejoin="round"/>
+          <path d="M 308 210 L 338 226 L 360 372 L 318 372 L 290 214 Z" fill="#2563eb" stroke="#0f2544" stroke-width="4.5" stroke-linejoin="round"/>
+          <path d="M 193 218 L 166 362 M 319 218 L 346 362" stroke="#fbbf24" stroke-width="5.5" stroke-linecap="round"/>
+          <path d="M 222 206 L 256 240 L 290 206 Z" fill="#ffffff" stroke="#0f2544" stroke-width="4.5" stroke-linejoin="round"/>
+          <path d="M 248 223 L 256 240 L 264 223 L 256 213 Z" fill="#e31e24" stroke="#0f2544" stroke-width="2.8" stroke-linejoin="round"/>
+
+          <path d="M 237 188 L 235 214 C 248 222, 264 222, 277 214 L 275 188 Z"
+                fill="url(#hSkinGrad)" stroke="#0f2544" stroke-width="5" stroke-linejoin="round"/>
+          <ellipse cx="195" cy="152" rx="14" ry="17" transform="rotate(-10 195 152)" fill="#f7cfa8" stroke="#0f2544" stroke-width="5"/>
+          <ellipse cx="317" cy="152" rx="14" ry="17" transform="rotate(10 317 152)" fill="#f7cfa8" stroke="#0f2544" stroke-width="5"/>
+          <path d="M 198 138 C 196 102, 224 88, 257 89 C 292 90, 316 106, 314 140 C 313 176, 294 199, 256 200 C 218 200, 200 175, 198 138 Z"
+                fill="url(#hSkinGrad)" stroke="#0f2544" stroke-width="5.5" stroke-linejoin="round"/>
+          <path d="M 196 140 C 198 118, 212 104, 232 102 L 226 118 C 242 106, 256 102, 266 102 L 258 119 C 276 108, 294 108, 304 120 C 308 125, 314 130, 316 141 C 319 118, 312 96, 286 90 C 254 84, 214 90, 198 112 C 194 119, 193 130, 196 140 Z"
+                fill="#1e293b" stroke="#0f2544" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M 218 127 Q 231 118 244 125 M 268 123 Q 282 115 296 124" fill="none" stroke="#0f2544" stroke-width="4.5" stroke-linecap="round"/>
+          <g stroke="#0f2544" stroke-width="4.5">
+            <circle cx="231" cy="147" r="19" fill="#eef6ff" fill-opacity="0.72"/>
+            <circle cx="281" cy="146" r="18.5" fill="#eef6ff" fill-opacity="0.72"/>
+            <path d="M 250 145 Q 256 139 262.5 145 M 197 142 L 212 145 M 300 144 L 315 141" fill="none" stroke-linecap="round"/>
+          </g>
+          <path d="M 219 140 L 226 135 M 269 139 L 276 134" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round"/>
+          <circle cx="233" cy="148" r="5.5" fill="#0f2544"/>
+          <circle cx="231.2" cy="145.8" r="2" fill="#ffffff"/>
+          <circle cx="279" cy="147" r="5.5" fill="#0f2544"/>
+          <circle cx="277.2" cy="144.8" r="2" fill="#ffffff"/>
+          <path d="M 255 155 Q 259 161 253 163" fill="none" stroke="#b4744f" stroke-width="3.2" stroke-linecap="round"/>
+          <ellipse cx="215" cy="169" rx="10" ry="6" fill="#f87171" opacity="0.48"/>
+          <ellipse cx="297" cy="168" rx="10" ry="6" fill="#f87171" opacity="0.48"/>
+          <path d="M 237 173 Q 256 194 276 172 Q 256 177 237 173 Z" fill="#b91c1c" stroke="#0f2544" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M 241 174 Q 256 180 272 174" fill="#ffffff" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M 248 184 Q 256 178 265 183" fill="#fca5a5"/>
+
+          <g transform="translate(256, 86) rotate(-5)">
+            <path d="M -52 10 L -46 30 C -22 39, 24 39, 48 28 L 52 8 Z" fill="#0f2544" stroke="#0c1b33" stroke-width="4.5" stroke-linejoin="round"/>
+            <path d="M -98 2 L 0 -36 L 98 0 L 0 31 Z" fill="url(#hCapGrad)" stroke="#0c1b33" stroke-width="5.5" stroke-linejoin="round"/>
+            <path d="M -98 2 L 0 31 L 98 0 L 98 7 L 0 39 L -98 9 Z" fill="#112d57" stroke="#0c1b33" stroke-width="3.5" stroke-linejoin="round"/>
+            <path d="M 0 -2 C -26 -2, -62 2, -78 16 C -87 24, -89 46, -88 64" fill="none" stroke="#f59e0b" stroke-width="5.5" stroke-linecap="round"/>
+            <circle cx="0" cy="-2" r="7.5" fill="#fbbf24" stroke="#0f2544" stroke-width="3.5"/>
+            <path d="M -88 60 L -99 88 L -88 84 L -78 88 L -85 60 Z" fill="#fbbf24" stroke="#0f2544" stroke-width="3.2" stroke-linejoin="round"/>
+          </g>
+
+          <g transform="translate(256, 326)">
+            <rect x="-88" y="-50" width="176" height="114" rx="14" fill="#0c1b33" opacity="0.28" transform="translate(3, 6)"/>
+            <path d="M -88 -44 L 0 -30 L 88 -44 L 84 54 L 0 68 L -84 54 Z"
+                  fill="url(#hBookCoverGrad)" stroke="#0f2544" stroke-width="5.5" stroke-linejoin="round"/>
+            <path d="M -12 58 L 12 58 L 10 80 L 0 72 L -10 80 Z"
+                  fill="#e31e24" stroke="#0f2544" stroke-width="3.5" stroke-linejoin="round"/>
+            <path d="M -78 -48 C -46 -58, -18 -54, 0 -38 L 0 54 C -22 40, -50 38, -75 46 Z"
+                  fill="#fffdf5" stroke="#0f2544" stroke-width="4.5" stroke-linejoin="round"/>
+            <path d="M 78 -48 C 46 -58, 18 -54, 0 -38 L 0 54 C 22 40, 50 38, 75 46 Z"
+                  fill="#fffdf5" stroke="#0f2544" stroke-width="4.5" stroke-linejoin="round"/>
+            <line x1="0" y1="-38" x2="0" y2="54" stroke="#0f2544" stroke-width="4" stroke-linecap="round"/>
+            <text x="-38" y="4" font-family="'Lora', Georgia, 'Times New Roman', serif"
+                  font-size="42" font-weight="800" fill="#1d4ed8" text-anchor="middle">§</text>
+            <path d="M -60 18 Q -38 14 -16 20 M -58 29 Q -38 25 -18 31"
+                  fill="none" stroke="#93c5fd" stroke-width="4" stroke-linecap="round"/>
+            <g transform="translate(39, -14)" stroke="#0f2544" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="0" y1="-16" x2="0" y2="12"/>
+              <line x1="-10" y1="12" x2="10" y2="12"/>
+              <path d="M -18 -10 L 18 -10"/>
+              <path d="M -18 -10 L -24 2 Q -18 8 -12 2 Z" fill="#fde68a"/>
+              <path d="M 18 -10 L 12 2 Q 18 8 24 2 Z" fill="#fde68a"/>
+              <circle cx="0" cy="-16" r="3" fill="#e31e24" stroke="none"/>
+            </g>
+            <path d="M 16 14 Q 39 10 61 16 M 18 25 Q 39 21 59 27"
+                  fill="none" stroke="#93c5fd" stroke-width="4" stroke-linecap="round"/>
+          </g>
+        </g>
+      </g>
+
+      <!-- Bảng tên HCMUTE UNIVERSITY dùng font ASAP, giãn cách rộng -->
+      <rect x="58" y="416" width="404" height="60" rx="30" fill="#0f2544" opacity="0.18"/>
+      <rect x="54" y="410" width="404" height="60" rx="30" fill="#1d4ed8" stroke="#0f2544" stroke-width="5.5"/>
+      <rect x="62" y="418" width="388" height="44" rx="22" fill="none" stroke="#fbbf24" stroke-width="2.5"/>
+      <text x="256" y="448" font-family="'Asap', 'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif"
+            font-size="22.5" font-weight="700" fill="#ffffff" letter-spacing="3.4" text-anchor="middle">
+        HCMUTE UNIVERSITY
+      </text>
+    </g>
+
+    <!-- KHU CHỮ THƯƠNG HIỆU DẠNG NGANG -->
+    <g id="brandTypography">
+      <g transform="translate(362, 68) rotate(-1.5)">
+        <rect x="2" y="3" width="316" height="40" rx="20" fill="#0f2544" opacity="0.16"/>
+        <rect x="0" y="0" width="316" height="40" rx="20" fill="#dbeafe" stroke="#1d4ed8" stroke-width="3.2"/>
+        <circle cx="24" cy="20" r="6" fill="#e31e24" stroke="#0f2544" stroke-width="2"/>
+        <text x="173" y="26" font-family="'Asap', 'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif"
+              font-size="17.5" font-weight="700" fill="#0c2142" letter-spacing="3.1" text-anchor="middle">
+          HCMUTE UNIVERSITY
+        </text>
+      </g>
+
+      <text x="362" y="198" font-family="'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif"
+            font-size="68" font-weight="900" letter-spacing="-1.6" fill="#0c2142">
+        Legal <tspan fill="url(#wordBlueGrad)">Education</tspan>
+      </text>
+
+      <path d="M 364 214 C 460 226, 610 207, 742 217 C 792 221, 835 215, 868 210"
+            fill="none" stroke="#e31e24" stroke-width="7" stroke-linecap="round"/>
+      <path d="M 412 228 C 520 220, 685 233, 818 223"
+            fill="none" stroke="#fbbf24" stroke-width="4.5" stroke-linecap="round"/>
+
+      <g transform="translate(364, 268)">
+        <rect x="0" y="-13" width="28" height="6" rx="3" fill="#1d4ed8"/>
+        <text x="40" y="0" font-family="'Lora', Georgia, 'Times New Roman', serif"
+              font-size="30" font-weight="700" fill="#375070" letter-spacing="0.2">
+          Luật Giáo dục Việt Nam
+        </text>
+      </g>
+    </g>
+  </g>
+</svg>
