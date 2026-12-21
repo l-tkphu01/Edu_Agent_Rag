@@ -348,19 +348,23 @@ def _call_synthesis_llm(
 
     from langchain_openrouter import ChatOpenRouter
 
-    # Toán tử if/else tắt suy luận ngầm để phản hồi nhanh và tránh cắt token
-    extra_body = {"reasoning": {"enabled": False}} if not bool(model_cfg.get("reasoning_enabled", False)) else {}
-    client = ChatOpenRouter(
+    # Cấu hình đúng tham số ChatOpenRouter như Node 6 (timeout tính theo mili-giây, reasoning ở cấp top-level)
+    client_kwargs: dict[str, Any] = {
         # Toán tử 'or' đặt model DeepSeek mặc định khớp chuẩn Node 6
-        model=str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
-        api_key=api_key,
-        temperature=float(model_cfg.get("temperature", 0.1)),
-        max_tokens=int(model_cfg.get("max_tokens", 1800)),
-        max_retries=int(model_cfg.get("max_retries", 0)),
-        timeout=float(model_cfg.get("timeout_sec", 35)),
-        # Toán tử if/else chỉ truyền extra_body khi có cấu hình bổ sung
-        model_kwargs={"extra_body": extra_body} if extra_body else {},
-    )
+        "model": str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
+        "api_key": api_key,
+        "temperature": float(model_cfg.get("temperature", 0.1)),
+        "max_tokens": int(model_cfg.get("max_tokens", 1800)),
+        "top_p": float(model_cfg.get("top_p", 1.0)),
+        "timeout": int(float(model_cfg.get("timeout_sec", 35)) * 1000),  # ChatOpenRouter tính timeout theo ms
+        "max_retries": int(model_cfg.get("max_retries", 0)),
+        "model_kwargs": {"response_format": {"type": "json_object"}},
+    }
+    # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt suy luận ngầm)
+    if "reasoning_enabled" in model_cfg:
+        client_kwargs["reasoning"] = {"enabled": bool(model_cfg["reasoning_enabled"])}
+    # Unpacking **client_kwargs khởi tạo ChatOpenRouter đúng chuẩn Node 6
+    client = ChatOpenRouter(**client_kwargs)
     res = client.invoke(messages)
     # Toán tử 'or ""' tránh None khi phản hồi thiếu thuộc tính content
     return _boc_json_llm(str(getattr(res, "content", "") or ""))
