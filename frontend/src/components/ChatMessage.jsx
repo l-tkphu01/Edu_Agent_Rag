@@ -9,6 +9,7 @@ import {
   StopIcon,
 } from "./Icons";
 import { Node1ReviewCard } from "./Node1ReviewCard";
+import { PerplexityRichText } from "./InlineCitation";
 
 function renderFormattedText(text) {
   const str = String(text || "");
@@ -361,7 +362,13 @@ export function ChatMessage({
               {activeItem.status === "skipped" ? (
                 <p>Yêu cầu này bị bỏ qua do không hợp lệ hoặc ngoài phạm vi tra cứu.</p>
               ) : (
-                <AnswerPlainBlocks text={activeItem.answer_text} />
+                <PerplexityRichText
+                  text={activeItem.answer_text}
+                  lawCitations={citations}
+                  docMap={docMap}
+                  getCitationKey={getCitationKey}
+                  onOpenCite={onOpenCite}
+                />
               )}
             </div>
 
@@ -445,7 +452,10 @@ export function ChatMessage({
                 </div>
 
                 <div className="ai-prose" style={{ fontSize: 13.5 }}>
-                  <AnswerPlainBlocks text={webState.data.answer_text} />
+                  <PerplexityRichText
+                    text={webState.data.answer_text}
+                    webSources={webState.data.sources || []}
+                  />
                 </div>
 
                 {webState.data.missing_info_note && (

@@ -122,12 +122,12 @@ def test_tc05_anti_hallucinated_citations_and_reference_warning() -> None:
         }
 
     def _mock_llm_fake_url(role: str, cfg: dict[str, Any], messages: Any, max_tokens: int) -> dict[str, Any]:
-        """Giả lập LLM bịa thêm 1 URL ngoài danh sách."""
+        """Giả lập LLM bịa thêm 1 URL ngoài danh sách và chèn mốc ảo [99] cạnh mốc thật [1]."""
         return {
             "content": json.dumps(
                 {
                     "answer_status": "partial",
-                    "answer_text": "Tóm tắt từ nguồn tham khảo.",
+                    "answer_text": "Tóm tắt từ nguồn tham khảo. [1][99]",
                     "cited_urls": ["https://luatvietnam.vn/bai-viet.html", "https://fake-site.com/invented"],
                     "missing_info_note": "",
                 },
@@ -137,6 +137,7 @@ def test_tc05_anti_hallucinated_citations_and_reference_warning() -> None:
 
     kq = mod.run_web_search("Học bổng học sinh", search_fn=_mock_search_ref_only, llm_runner=_mock_llm_fake_url)
     assert kq["cited_urls"] == ["https://luatvietnam.vn/bai-viet.html"]
+    assert "[1]" in kq["answer_text"] and "[99]" not in kq["answer_text"], kq["answer_text"]
     assert kq["only_reference_sources"] is True and "vbpl.vn" in kq["missing_info_note"]
     assert "tham khảo" in kq["disclaimer"].lower()
 

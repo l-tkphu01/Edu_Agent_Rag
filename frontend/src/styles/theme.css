@@ -896,6 +896,170 @@ textarea {
   box-shadow: 0 2px 8px rgba(29, 78, 216, 0.25);
 }
 
+/* Perplexity-style inline citation pill right after sentence period */
+.pplx-cite-wrap {
+  position: relative;
+  display: inline-block;
+  margin-left: 4px;
+  vertical-align: 1px;
+}
+
+.pplx-cite-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px 1px 5px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #f1f5f9;
+  color: #475569;
+  font-family: inherit;
+  font-size: 11.4px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.pplx-cite-pill:hover {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.pplx-cite-pill.tone-official:hover {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+.pplx-cite-pill.tone-reference:hover {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+.pplx-cite-pill.tone-law:hover {
+  background: var(--blue-50);
+  border-color: var(--blue-500);
+  color: var(--blue-900);
+}
+
+.pplx-pill-more {
+  color: #64748b;
+  font-weight: 600;
+  font-size: 10.6px;
+}
+
+.pplx-popover {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: 310px;
+  max-width: 82vw;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pplx-popover.align-right {
+  left: auto;
+  right: 0;
+}
+
+.pplx-popover-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 9px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background 0.12s ease;
+}
+
+.pplx-popover-item:hover {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.pplx-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.4px;
+  color: #475569;
+  font-weight: 600;
+}
+
+.pplx-pop-source {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pplx-pop-badge {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.pplx-pop-badge.badge-official {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.pplx-pop-badge.badge-reference {
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.pplx-pop-badge.badge-law {
+  background: var(--blue-50);
+  color: var(--blue-700);
+}
+
+.pplx-pop-title {
+  font-size: 12.6px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pplx-pop-snippet {
+  font-size: 11.8px;
+  color: #475569;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pplx-pop-meta {
+  font-size: 10.8px;
+  color: #64748b;
+}
+
 /* Source strip */
 .source-strip {
   border-top: 1px solid var(--line);
