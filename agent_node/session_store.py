@@ -55,11 +55,16 @@ class SupabaseAuthClient:
     """Client xác thực Supabase Auth qua REST API (100% Python, không cần cài thêm SDK JS)."""
 
     def __init__(self, supabase_url: str = "", anon_key: str = ""):
-        """Đọc cấu hình SUPABASE_URL và SUPABASE_ANON_KEY từ tham số hoặc biến môi trường."""
+        """Đọc cấu hình SUPABASE_URL và khóa công khai (hỗ trợ cả SUPABASE_PUBLISHABLE_KEY mới lẫn SUPABASE_ANON_KEY cũ)."""
         raw_url = supabase_url or os.getenv("SUPABASE_URL") or ""
         self.supabase_url = _kiem_tra_url_an_toan(raw_url, "SUPABASE_URL")
-        # Toán tử 'or ""' tránh None khi chưa thiết lập biến môi trường
-        self.anon_key = (anon_key or os.getenv("SUPABASE_ANON_KEY") or "").strip()
+        # Toán tử 'or' ưu tiên khóa mới SUPABASE_PUBLISHABLE_KEY của Supabase, fallback sang SUPABASE_ANON_KEY cũ
+        self.anon_key = (
+            anon_key
+            or os.getenv("SUPABASE_PUBLISHABLE_KEY")
+            or os.getenv("SUPABASE_ANON_KEY")
+            or ""
+        ).strip()
 
     @property
     def configured(self) -> bool:
@@ -80,7 +85,7 @@ class SupabaseAuthClient:
         """Báo lỗi tiếng Việt rõ ràng nếu chưa điền biến môi trường Supabase Auth."""
         if not self.configured:
             raise RuntimeError(
-                "Chưa cấu hình SUPABASE_URL và SUPABASE_ANON_KEY trong file .env. "
+                "Chưa cấu hình SUPABASE_URL và SUPABASE_PUBLISHABLE_KEY (hoặc SUPABASE_ANON_KEY) trong file .env. "
                 "Vui lòng tiếp tục ở chế độ Khách (lưu trên máy) hoặc cấu hình Supabase."
             )
 
@@ -183,12 +188,22 @@ class SessionStore:
         self.checkpointer: Any = None
         self.init_error = ""
 
-        # Kết nối Supabase PostgreSQL + PostgresSaver chính thức của LangGraph nếu có SUPABASE_DB_URL
-        if self.db_url:
+        # Bỏ qua nếu người dùng mới copy nguyên placeholder từ .env.example (tránh treo 30s chờ DNS)
+        co_placeholder = any(tok in self.db_url for tok in ("<project-ref>", "<region>", "<password>"))
+        if self.db_url and co_placeholder:
+            self.init_error = "SUPABASE_DB_URL đang chứa chuỗi mẫu (<project-ref>/<region>/<password>), chưa kết nối."
+            self._khoi_tao_sqlite_fallback()
+        elif self.db_url:
             try:
                 self._khoi_tao_postgres()
             except Exception as err:
-                # Ghi nhận lỗi trung thực và rơi về SQLite cục bộ để không làm sập API khách
+                # Đóng pool lỗi nếu đã khởi tạo để không chạy nền retry vô hạn, rồi fallback SQLite
+                if self._pg_pool is not None:
+                    try:
+                        self._pg_pool.close()
+                    except Exception:
+                        pass
+                    self._pg_pool = None
                 self.init_error = str(err)
                 self._khoi_tao_sqlite_fallback()
         else:
@@ -203,9 +218,11 @@ class SessionStore:
         self._pg_pool = ConnectionPool(
             conninfo=self.db_url,
             max_size=int(os.getenv("LANGGRAPH_POSTGRES_POOL_MAX_SIZE", "10")),
+            timeout=5.0,
+            open=False,
             kwargs={"autocommit": True, "prepare_threshold": None},
-            open=True,
         )
+        self._pg_pool.open(wait=True, timeout=8.0)
         self.checkpointer = PostgresSaver(self._pg_pool)
         self.checkpointer.setup()
         self._dam_bao_schema_postgres()
