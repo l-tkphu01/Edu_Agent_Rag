@@ -9,8 +9,8 @@ model:
   api_address: https://openrouter.ai/api/v1
   api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.0                     # 0.0 để trích xuất đầy đủ, xác định, không lệch dữ kiện gốc
-  max_tokens: 2048                     # Đủ biên cho ~12-15 câu hỏi tiếng Việt đầy đủ ngữ cảnh
-  max_tokens_retry_cap: 4096           # Tự nâng tối đa 4096 nếu finish_reason == "length"
+  max_tokens: 3072                     # Ngưỡng an toàn cho ~12-15 câu hỏi tiếng Việt JSON đầy đủ ngữ cảnh
+  max_tokens_retry_cap: 6144           # Tự nâng tối đa 6144 nếu finish_reason == "length"
   reasoning_enabled: false             # Tắt token suy luận ngầm tránh tốn token & giảm độ trễ Node 1
   top_p: 1.0
   timeout_sec: 15                      # Tối đa 15 giây chưa phản hồi sẽ kích hoạt fallback
@@ -26,8 +26,8 @@ fallback_model:
   api_address: https://api.deepseek.com
   api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.0
-  max_tokens: 2048
-  max_tokens_retry_cap: 4096
+  max_tokens: 3072
+  max_tokens_retry_cap: 6144
   top_p: 1.0
   timeout_sec: 30
   max_retries: 1

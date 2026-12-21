@@ -323,6 +323,30 @@ def _boc_json_llm(raw_text: str) -> dict[str, Any]:
                 return obj
         except json.JSONDecodeError:
             pass
+    # Chống lộ chuỗi JSON thô lên giao diện khi model bị cắt cụt max_tokens hoặc gãy dấu ngoặc
+    if chuoi.startswith("{") and ('"answer_text"' in chuoi or '"answer_status"' in chuoi):
+        match_text = re.search(r'"answer_text"\s*:\s*"((?:\\.|[^"\\])*)', chuoi, flags=re.DOTALL)
+        # Cố gắng cứu phần nội dung đã sinh trọn trong trường answer_text nếu tách được
+        if match_text:
+            # Giải mã escape JSON an toàn; nếu gãy ký tự escape cuối thì giữ nguyên chuỗi đã cắt gọn
+            try:
+                recovered = json.loads(f'"{match_text.group(1)}"')
+            except json.JSONDecodeError:
+                recovered = match_text.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
+            # Chỉ trả nội dung đã cứu khi đủ dài (> 20 ký tự), kèm ghi chú cảnh báo bị cắt ngắn
+            if len(recovered.strip()) > 20:
+                return {
+                    "answer_status": "partial",
+                    "answer_text": recovered.strip(),
+                    "cited_urls": [],
+                    "missing_info_note": "Phản hồi tổng hợp web bị ngắt giữa chừng; bạn có thể bấm Chọn câu tìm web để thử lại.",
+                }
+        return {
+            "answer_status": "partial",
+            "answer_text": "Phản hồi tổng hợp từ nguồn web bị gián đoạn định dạng JSON. Vui lòng thử tra cứu lại câu này.",
+            "cited_urls": [],
+            "missing_info_note": "Phản hồi JSON từ model không đầy đủ.",
+        }
     return {"answer_status": "partial", "answer_text": chuoi, "cited_urls": [], "missing_info_note": ""}
 
 
@@ -354,9 +378,12 @@ def _call_synthesis_llm(
     )
     messages = [("system", system_prompt), ("human", human_prompt)]
 
+    max_tokens = int(model_cfg.get("max_tokens", 4096))
+    retry_cap = int(model_cfg.get("max_tokens_retry_cap", max(max_tokens, 6144)))
+
     # Ưu tiên llm_runner giả lập khi chạy unit test không cần tốn token API
     if llm_runner is not None:
-        raw_res = llm_runner("web_synthesis", model_cfg, messages, int(model_cfg.get("max_tokens", 1800)))
+        raw_res = llm_runner("web_synthesis", model_cfg, messages, max_tokens)
         # Toán tử if/else đọc content từ dict hoặc ép chuỗi trực tiếp
         content = raw_res.get("content", "") if isinstance(raw_res, dict) else str(raw_res)
         return _boc_json_llm(content)
@@ -371,26 +398,38 @@ def _call_synthesis_llm(
 
     from langchain_openrouter import ChatOpenRouter
 
-    # Cấu hình đúng tham số ChatOpenRouter như Node 6 (timeout tính theo mili-giây, reasoning ở cấp top-level)
-    client_kwargs: dict[str, Any] = {
-        # Toán tử 'or' đặt model DeepSeek mặc định khớp chuẩn Node 6
-        "model": str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
-        "api_key": api_key,
-        "temperature": float(model_cfg.get("temperature", 0.1)),
-        "max_tokens": int(model_cfg.get("max_tokens", 1800)),
-        "top_p": float(model_cfg.get("top_p", 1.0)),
-        "timeout": int(float(model_cfg.get("timeout_sec", 35)) * 1000),  # ChatOpenRouter tính timeout theo ms
-        "max_retries": int(model_cfg.get("max_retries", 0)),
-        "model_kwargs": {"response_format": {"type": "json_object"}},
-    }
-    # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt suy luận ngầm)
-    if "reasoning_enabled" in model_cfg:
-        client_kwargs["reasoning"] = {"enabled": bool(model_cfg["reasoning_enabled"])}
-    # Unpacking **client_kwargs khởi tạo ChatOpenRouter đúng chuẩn Node 6
-    client = ChatOpenRouter(**client_kwargs)
-    res = client.invoke(messages)
-    # Toán tử 'or ""' tránh None khi phản hồi thiếu thuộc tính content
-    return _boc_json_llm(str(getattr(res, "content", "") or ""))
+    # Thử tối đa 2 lần: tự nâng max_tokens lên retry_cap nếu lần đầu bị cắt finish_reason == "length"
+    for attempt in range(2):
+        # Cấu hình đúng tham số ChatOpenRouter như Node 6 (timeout tính theo mili-giây, reasoning ở cấp top-level)
+        client_kwargs: dict[str, Any] = {
+            # Toán tử 'or' đặt model DeepSeek mặc định khớp chuẩn Node 6
+            "model": str(model_cfg.get("model_name") or "deepseek/deepseek-v4.1-flash-1214"),
+            "api_key": api_key,
+            "temperature": float(model_cfg.get("temperature", 0.1)),
+            "max_tokens": max_tokens,
+            "top_p": float(model_cfg.get("top_p", 1.0)),
+            "timeout": int(float(model_cfg.get("timeout_sec", 35)) * 1000),  # ChatOpenRouter tính timeout theo ms
+            "max_retries": int(model_cfg.get("max_retries", 0)),
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+        }
+        # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt suy luận ngầm)
+        if "reasoning_enabled" in model_cfg:
+            client_kwargs["reasoning"] = {"enabled": bool(model_cfg["reasoning_enabled"])}
+        # Unpacking **client_kwargs khởi tạo ChatOpenRouter đúng chuẩn Node 6
+        client = ChatOpenRouter(**client_kwargs)
+        res = client.invoke(messages)
+        # Toán tử 'or {}' tránh None khi đọc response_metadata của AIMessage
+        meta = getattr(res, "response_metadata", None) or {}
+        # Toán tử 'or ""' chuẩn hóa finish_reason về chữ thường
+        finish_reason = str(meta.get("finish_reason") or "").lower()
+        # Toán tử 'or ""' tránh None khi phản hồi thiếu thuộc tính content
+        content = str(getattr(res, "content", "") or "")
+        # Nếu phản hồi bị cắt vì chạm trần max_tokens ở lần đầu thì nâng trần và gọi lại đúng 1 lần
+        if finish_reason == "length" and attempt == 0 and max_tokens < retry_cap:
+            max_tokens = min(max_tokens * 2, retry_cap)
+            continue
+        return _boc_json_llm(content)
+    return _boc_json_llm("")
 
 
 def run_web_search(

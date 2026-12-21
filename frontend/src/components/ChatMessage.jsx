@@ -10,6 +10,7 @@ import {
 } from "./Icons";
 import { Node1ReviewCard } from "./Node1ReviewCard";
 import { PerplexityRichText } from "./InlineCitation";
+import { WebSearchReviewCard } from "./WebSearchReviewCard";
 
 function renderFormattedText(text) {
   const str = String(text || "");
@@ -151,6 +152,8 @@ export function ChatMessage({
   // Đánh giá & trạng thái Tra cứu sâu Internet TÁCH BIỆT hoàn toàn theo từng taskId
   const [taskFeedback, setTaskFeedback] = useState({});
   const [webResultsByTask, setWebResultsByTask] = useState({});
+  const [webSelectOpen, setWebSelectOpen] = useState(false);
+  const [webBatchRunning, setWebBatchRunning] = useState(false);
 
   if (message.role === "user") {
     return <div className="msg-user">{message.text}</div>;
@@ -300,7 +303,17 @@ export function ChatMessage({
     const canLike = activeItem.status === "ok" && activeItem.answer_status !== "error";
 
     const webState = webResultsByTask[activeItem.task_id] || null;
-    const canWebSearch = activeItem.status !== "skipped" && Boolean(String(activeItem.q_main || "").trim());
+    const eligibleWebItems = items
+      .filter((it) => it.status !== "skipped" && Boolean(String(it.q_main || "").trim()))
+      .map((it) => ({
+        task_id: it.task_id,
+        q_main: String(it.q_main || "").trim(),
+        answer_status: it.answer_status,
+        needs_web_search: Boolean(it.needs_web_search),
+        hasWebResult: Boolean(webResultsByTask[it.task_id]?.data),
+      }));
+    const canWebSearch = eligibleWebItems.length > 0;
+    const hasAnyWebResult = items.some((it) => Boolean(webResultsByTask[it.task_id]?.data));
 
     const handleMarkCorrectReal = () => {
       setTaskFeedback((prev) => ({
@@ -310,29 +323,64 @@ export function ChatMessage({
       onNotify(`Đã ghi nhận đánh giá đúng cho câu ${safeIdx + 1}`);
     };
 
-    const handleTriggerRealWebSearch = async () => {
-      if (!canWebSearch || webState?.loading) return;
-      const tid = activeItem.task_id;
-      setWebResultsByTask((prev) => ({
-        ...prev,
-        [tid]: { loading: true, error: "", data: null },
-      }));
-      try {
-        const res = await runChatWebSearch({
-          query: activeItem.q_main,
-          taskId: tid,
-          useMock: Boolean(message.isMock),
+    const handleConfirmWebSearchSelection = async (selectedItems) => {
+      if (!selectedItems.length || webBatchRunning) return;
+      const selectedIds = selectedItems.map((it) => it.task_id);
+      setWebSelectOpen(false);
+      setWebBatchRunning(true);
+
+      // Chuyển sang câu đầu tiên trong danh sách vừa chọn nếu câu đang mở không nằm trong đó
+      if (!selectedIds.includes(activeItem.task_id)) {
+        const firstIdx = items.findIndex((it) => it.task_id === selectedIds[0]);
+        if (firstIdx >= 0) setTaskIdx(firstIdx);
+      }
+
+      setWebResultsByTask((prev) => {
+        const next = { ...prev };
+        selectedItems.forEach((it) => {
+          next[it.task_id] = {
+            loading: true,
+            error: "",
+            data: prev[it.task_id]?.data || null,
+          };
         });
-        setWebResultsByTask((prev) => ({
-          ...prev,
-          [tid]: { loading: false, error: "", data: res },
-        }));
-      } catch (err) {
-        setWebResultsByTask((prev) => ({
-          ...prev,
-          [tid]: { loading: false, error: err.message || "Lỗi tra cứu web.", data: null },
-        }));
-        onNotify(`Tra cứu web lỗi: ${err.message}`);
+        return next;
+      });
+
+      const settled = await Promise.allSettled(
+        selectedItems.map((it) =>
+          runChatWebSearch({
+            query: it.q_main,
+            taskId: it.task_id,
+            useMock: Boolean(message.isMock),
+          }).then((data) => ({ taskId: it.task_id, data }))
+        )
+      );
+
+      const okCount = settled.filter((e) => e.status === "fulfilled").length;
+      const errCount = settled.length - okCount;
+      setWebResultsByTask((prev) => {
+        const next = { ...prev };
+        settled.forEach((entry, idx) => {
+          const tid = selectedItems[idx].task_id;
+          if (entry.status === "fulfilled") {
+            next[tid] = { loading: false, error: "", data: entry.value.data };
+          } else {
+            next[tid] = {
+              loading: false,
+              error: entry.reason?.message || "Lỗi tra cứu web.",
+              data: prev[tid]?.data || null,
+            };
+          }
+        });
+        return next;
+      });
+
+      setWebBatchRunning(false);
+      if (errCount === 0) {
+        onNotify(`Đã tra cứu web cho ${okCount} câu đã chọn`);
+      } else {
+        onNotify(`Tra cứu web xong: ${okCount} thành công, ${errCount} lỗi`);
       }
     };
 
@@ -536,20 +584,31 @@ export function ChatMessage({
                 </button>
                 <button
                   type="button"
-                  className={`fb-btn ${webState?.data ? "is-web-active" : ""}`}
-                  disabled={!canWebSearch || Boolean(webState?.loading)}
-                  onClick={handleTriggerRealWebSearch}
-                  title="Tìm trực tiếp trên vbpl.vn, congbao.chinhphu.vn, moj.gov.vn, thuvienphapluat.vn, luatvietnam.vn kèm [MỚI NHẤT]"
+                  className={`fb-btn ${webSelectOpen || webState?.data || hasAnyWebResult ? "is-web-active" : ""}`}
+                  disabled={!canWebSearch || webBatchRunning}
+                  onClick={() => setWebSelectOpen((v) => !v)}
+                  title="Mở danh sách để tự chọn câu hỏi cần tìm trên vbpl.vn, congbao.chinhphu.vn, moj.gov.vn, thuvienphapluat.vn, luatvietnam.vn kèm [MỚI NHẤT]"
                 >
-                  {webState?.loading
+                  {webBatchRunning
                     ? "Đang tìm web…"
-                    : webState?.data
-                      ? "Tìm lại web [MỚI NHẤT]"
-                      : "Tra cứu sâu Internet"}
+                    : webSelectOpen
+                      ? "Đóng danh sách chọn web"
+                      : hasAnyWebResult
+                        ? "Chọn câu tìm web [MỚI NHẤT]"
+                        : "Tra cứu sâu Internet"}
                 </button>
               </div>
             </div>
           </div>
+
+          {webSelectOpen && (
+            <WebSearchReviewCard
+              items={eligibleWebItems}
+              submitting={webBatchRunning}
+              onConfirm={handleConfirmWebSearchSelection}
+              onCancel={() => setWebSelectOpen(false)}
+            />
+          )}
 
           {items.length > 1 && (
             <div className="task-dots" aria-hidden="true">
@@ -558,6 +617,7 @@ export function ChatMessage({
                   type="button"
                   key={t.task_id}
                   className={`task-dot ${i === safeIdx ? "active" : ""} ${taskFeedback[t.task_id]?.liked ? "liked" : ""}`}
+                  title={webResultsByTask[t.task_id]?.data ? `Câu ${i + 1} (đã có kết quả web)` : `Câu ${i + 1}`}
                   onClick={() => setTaskIdx(i)}
                   tabIndex={-1}
                 />

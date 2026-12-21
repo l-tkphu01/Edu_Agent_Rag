@@ -9,7 +9,7 @@ model:
   api_address: https://openrouter.ai/api/v1
   api_key_env: OPENROUTER_API_KEY      # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.0                     # 0.0 để gọi tool và trích xuất JSON hành động chính xác, xác định
-  max_tokens: 3072
+  max_tokens: 4096
   top_p: 1.0
   timeout_sec: 15                      # Quá 15 giây chưa phản hồi sẽ kích hoạt fallback
   max_retries: 0                       # Giữ 0 để không cộng dồn thời gian vượt quá 15 giây
@@ -23,7 +23,7 @@ fallback_model:
   api_address: https://api.deepseek.com
   api_key_env: DEEPSEEK_API_KEY        # CHỈ ghi tên biến trong .env, tuyệt đối không dán key thật
   temperature: 0.0
-  max_tokens: 3072
+  max_tokens: 4096
   top_p: 1.0
   timeout_sec: 30
   max_retries: 1
