@@ -1,9 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { INITIAL_SESSIONS, LAW_DOCS, QUICK_SUGGESTIONS } from "../data/lawDocs";
+import { QUICK_SUGGESTIONS } from "../data/lawDocs";
 import {
   cancelChatRequest,
   createPipelineRequestId,
-  getCitationKey,
   mapCitationToDoc,
   runChatExecute,
   runChatRewrite,
@@ -19,7 +18,14 @@ import {
   saveCloudSession,
 } from "../services/sessionApi";
 import { ChatMessage } from "./ChatMessage";
-import { DocIcon, MenuIcon, SendIcon, StopIcon } from "./Icons";
+import {
+  ArrowRightIcon,
+  DocIcon,
+  MenuIcon,
+  SendIcon,
+  SidebarToggleIcon,
+  StopIcon,
+} from "./Icons";
 import { LoginModal } from "./LoginModal";
 import { ReferenceDrawer } from "./ReferenceDrawer";
 import { Sidebar } from "./Sidebar";
@@ -68,49 +74,60 @@ function makeUserDisplay(userObj) {
 
 function buildNewBlankSession(isGuest) {
   const uid = createPipelineRequestId().slice(0, 12);
+  const now = Date.now();
   return {
     id: isGuest ? `guest-${uid}` : `s-${uid}`,
     group: "today",
     title: "Cuộc trò chuyện mới",
     date: "Vừa xong",
+    updatedAt: now,
+    lastActivityAt: now,
     contextDocs: [],
     messages: [],
     conversationSummary: "",
     conversationHistory: [],
-    lastActivityAt: Date.now(),
   };
 }
 
-function seedDemoSessions() {
-  return INITIAL_SESSIONS.map((s) => ({
-    ...s,
-    isDemo: true,
-    conversationSummary: "",
-    conversationHistory: [],
-    lastActivityAt: Date.now(),
-  }));
+function loadInitialGuestSessions() {
+  const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
+  const cleaned = pruneExpiredGuestSessions(saved).filter(
+    (s) =>
+      s &&
+      typeof s === "object" &&
+      !s.isDemo &&
+      Array.isArray(s.messages) &&
+      !s.messages.some((m) => m.role === "sample_ai")
+  );
+  return cleaned.length > 0 ? cleaned : [buildNewBlankSession(true)];
+}
+
+function formatCloudSession(c) {
+  const rawTs = c.lastActivityAt;
+  const ts = typeof rawTs === "number" ? rawTs : Date.parse(rawTs || "");
+  const epoch = Number.isFinite(ts) ? ts : Date.now();
+  return {
+    ...c,
+    group: "today",
+    updatedAt: epoch,
+    lastActivityAt: rawTs || epoch,
+    date: Number.isFinite(ts) ? new Date(ts).toLocaleDateString("vi-VN") : "Đã lưu",
+  };
 }
 
 export function LawChatApp() {
-  const [sessions, setSessions] = useState(() => {
-    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
-    const cleaned = pruneExpiredGuestSessions(saved);
-    return cleaned.length > 0 ? cleaned : seedDemoSessions();
-  });
-  const [activeSessionId, setActiveSessionId] = useState(() => {
-    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
-    const cleaned = pruneExpiredGuestSessions(saved);
-    return cleaned.length > 0 ? cleaned[0].id : INITIAL_SESSIONS[0].id;
-  });
+  const [sessions, setSessions] = useState(loadInitialGuestSessions);
+  const [activeSessionId, setActiveSessionId] = useState("");
   const [input, setInput] = useState("");
   const [refOpen, setRefOpen] = useState(false);
-  const [refWidthPx, setRefWidthPx] = useState(390);
+  const [refWidthPx, setRefWidthPx] = useState(420);
   const [isResizingRef, setIsResizingRef] = useState(false);
   const [refTab, setRefTab] = useState("chunk");
-  const [activeCiteId, setActiveCiteId] = useState("lgd-85-k4");
+  const [activeCiteId, setActiveCiteId] = useState("");
   const [pdfZoom, setPdfZoom] = useState(1);
+  const [sideCollapsed, setSideCollapsed] = useState(false);
   const [mobileSideOpen, setMobileSideOpen] = useState(false);
-  // Mặc định là Khách (lưu riêng trong localStorage máy này); chỉ đồng bộ Supabase khi đã đăng nhập
+
   const [accessToken, setAccessToken] = useState("");
   const [loggedIn, setLoggedIn] = useState(false);
   const [user, setUser] = useState(null);
@@ -124,20 +141,40 @@ export function LawChatApp() {
   const [loginOpen, setLoginOpen] = useState(false);
   const [toast, setToast] = useState("");
 
-  // Bản đồ trích dẫn thật từ backend (chunk_id::start:end -> doc cho ReferenceDrawer & Sidebar)
   const [realDocs, setRealDocs] = useState(() => {
     const saved = loadStoredJson(GUEST_DOCS_KEY, {});
     return saved && typeof saved === "object" ? saved : {};
   });
 
-  // Kiểm tra trạng thái backend Supabase & khôi phục token đã lưu (nếu có)
+  const [pendingTurn, setPendingTurn] = useState(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const activeReqRef = useRef(null);
+  const scrollEndRef = useRef(null);
+  const inputRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const sessionsRef = useRef(sessions);
+  const realDocsRef = useRef(realDocs);
+  sessionsRef.current = sessions;
+  realDocsRef.current = realDocs;
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
+  const isLoading = pendingTurn !== null;
+
   useEffect(() => {
+    if (activeSession && activeSession.id !== activeSessionId) {
+      setActiveSessionId(activeSession.id);
+    }
+  }, [activeSession, activeSessionId]);
+
+  useEffect(() => {
+    let active = true;
     fetchStorageStatus().then((st) => {
-      if (st) setStorageInfo(st);
+      if (active && st) setStorageInfo(st);
     });
     const savedAuth = loadStoredJson(AUTH_STORAGE_KEY, null);
     if (savedAuth?.accessToken) {
       authMe(savedAuth.accessToken).then(async (verifiedUser) => {
+        if (!active) return;
         if (!verifiedUser) {
           window.localStorage.removeItem(AUTH_STORAGE_KEY);
           return;
@@ -147,14 +184,11 @@ export function LawChatApp() {
         setLoggedIn(true);
         try {
           const cloud = await listCloudSessions(savedAuth.accessToken);
+          if (!active) return;
           const mergedDocs = {};
           const formatted = cloud.map((c) => {
             Object.assign(mergedDocs, c.realDocs || {});
-            return {
-              ...c,
-              group: "today",
-              date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
-            };
+            return formatCloudSession(c);
           });
           setRealDocs(mergedDocs);
           if (formatted.length > 0) {
@@ -170,16 +204,18 @@ export function LawChatApp() {
         }
       });
     }
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Ở chế độ Khách (chưa đăng nhập): chỉ lưu cục bộ trong localStorage và tự xóa phiên quá 30 ngày
   useEffect(() => {
     if (loggedIn) return;
     try {
       const cleaned = pruneExpiredGuestSessions(sessions).slice(0, 30);
       window.localStorage.setItem(GUEST_SESSIONS_KEY, JSON.stringify(cleaned));
     } catch {
-      // Bỏ qua nếu trình duyệt chặn localStorage hoặc hết dung lượng
+      // Bỏ qua nếu trình duyệt chặn localStorage hoặc hết quota
     }
   }, [sessions, loggedIn]);
 
@@ -191,26 +227,11 @@ export function LawChatApp() {
       // Bỏ qua nếu hết dung lượng localStorage
     }
   }, [realDocs, loggedIn]);
-  // Trạng thái lượt gọi backend đang chạy (không lưu vào phiên nếu người dùng bấm Tạm dừng)
-  const [pendingTurn, setPendingTurn] = useState(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const activeReqRef = useRef(null);
-  const scrollEndRef = useRef(null);
-  const inputRef = useRef(null);
-  const toastTimerRef = useRef(null);
-  const sessionsRef = useRef(sessions);
-  const realDocsRef = useRef(realDocs);
-  sessionsRef.current = sessions;
-  realDocsRef.current = realDocs;
-
-  const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
-  const isLoading = pendingTurn !== null;
-  const docMap = { ...LAW_DOCS, ...realDocs };
 
   const showToast = useCallback((msg) => {
     setToast(msg);
     clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(""), 2400);
+    toastTimerRef.current = setTimeout(() => setToast(""), 2600);
   }, []);
 
   useEffect(() => {
@@ -231,7 +252,6 @@ export function LawChatApp() {
 
   useEffect(() => {
     return () => {
-      // Dọn dẹp request đang chạy nếu component bị gỡ
       if (activeReqRef.current) {
         activeReqRef.current.controller.abort();
         cancelChatRequest(activeReqRef.current.requestId);
@@ -241,25 +261,32 @@ export function LawChatApp() {
   }, []);
 
   const appendMessages = (sessionId, newMsgs, newTitleIfBlank) => {
+    const now = Date.now();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId) return s;
         return {
           ...s,
           title: newTitleIfBlank && s.title === "Cuộc trò chuyện mới" ? newTitleIfBlank : s.title,
+          date: "Vừa xong",
+          updatedAt: now,
+          lastActivityAt: now,
+          group: "today",
           messages: [...s.messages, ...newMsgs],
-          lastActivityAt: Date.now(),
         };
       })
     );
   };
 
   const replaceMessage = (sessionId, msgId, replacement) => {
+    const now = Date.now();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId) return s;
         return {
           ...s,
+          updatedAt: now,
+          lastActivityAt: now,
           messages: s.messages.map((m) => (m.id === msgId ? replacement : m)),
         };
       })
@@ -283,7 +310,6 @@ export function LawChatApp() {
     active.controller.abort();
     cancelChatRequest(active.requestId);
 
-    // Không lưu bất kỳ tin nhắn, kết quả hay lịch sử nào khi người dùng bấm Tạm dừng
     setPendingTurn(null);
     if (active.phase === "rewrite") {
       setInput(active.query);
@@ -291,26 +317,19 @@ export function LawChatApp() {
     } else if (active.phase === "execute" && active.reviewMsg) {
       replaceMessage(active.sessionId, active.loadingMsgId, active.reviewMsg);
     }
-    showToast("Đã tạm dừng — không lưu dữ liệu");
+    showToast("Đã dừng xử lý — không lưu dữ liệu");
   }, [showToast]);
 
   const handleSend = async (rawText) => {
     const query = rawText.trim();
     if (!query || isLoading) return;
 
-    const targetSessionId = activeSession ? activeSession.id : `s-${Date.now()}`;
-    if (!activeSession) {
-      setSessions((prev) => [
-        {
-          id: targetSessionId,
-          group: "today",
-          title: query.length > 44 ? `${query.slice(0, 44)}…` : query,
-          date: "Vừa xong",
-          contextDocs: [],
-          messages: [],
-        },
-        ...prev,
-      ]);
+    let targetSessionId = activeSession?.id;
+    if (!targetSessionId) {
+      const blank = buildNewBlankSession(!loggedIn);
+      blank.title = query.length > 48 ? `${query.slice(0, 48)}…` : query;
+      targetSessionId = blank.id;
+      setSessions((prev) => [blank, ...prev]);
       setActiveSessionId(targetSessionId);
     }
 
@@ -324,15 +343,16 @@ export function LawChatApp() {
       sessionId: targetSessionId,
     };
 
-    // Giữ câu hỏi ở trạng thái tạm (pendingTurn), CHƯA ghi vào session cho đến khi Node 1 trả kết quả
     setPendingTurn({
       sessionId: targetSessionId,
       query,
-      label: "Đang phân tích câu hỏi…",
+      label: "Đang tra cứu…",
       phase: "rewrite",
     });
     setInput("");
     if (inputRef.current) inputRef.current.style.height = "auto";
+
+    const shortTitle = query.length > 48 ? `${query.slice(0, 48)}…` : query;
 
     try {
       const res = await runChatRewrite({
@@ -347,7 +367,6 @@ export function LawChatApp() {
         guestConversationHistory: !loggedIn ? activeSession?.conversationHistory || [] : [],
       });
 
-      // Nếu người dùng đã bấm Tạm dừng đúng lúc response vừa về -> bỏ qua hoàn toàn
       if (activeReqRef.current?.requestId !== requestId || res.status === "CANCELLED") {
         return;
       }
@@ -361,7 +380,7 @@ export function LawChatApp() {
         const rawErr = meta?.error || res.error || "";
         const errMsg =
           rawErr.includes("Không tách được câu hỏi hợp lệ") || !rawErr
-            ? "Tôi chưa phân tích được câu hỏi cần tra cứu, vui lòng nhập rõ ràng hơn"
+            ? "Tôi chưa phân tích được câu hỏi cần tra cứu, vui lòng nhập rõ ràng hơn."
             : rawErr;
         appendMessages(
           targetSessionId,
@@ -369,7 +388,7 @@ export function LawChatApp() {
             { id: `u-${requestId}`, role: "user", text: query },
             { id: `e-${requestId}`, role: "error", error: errMsg, retryQuery: query },
           ],
-          query.length > 44 ? `${query.slice(0, 44)}…` : query
+          shortTitle
         );
         return;
       }
@@ -390,7 +409,7 @@ export function LawChatApp() {
             truncatedItemCount: meta?.truncated_item_count || 0,
           },
         ],
-        query.length > 44 ? `${query.slice(0, 44)}…` : query
+        shortTitle
       );
     } catch (err) {
       if (err.name === "AbortError" || activeReqRef.current?.requestId !== requestId) {
@@ -405,11 +424,11 @@ export function LawChatApp() {
           {
             id: `e-${requestId}`,
             role: "error",
-            error: `Không kết nối được backend: ${err.message}`,
+            error: `Không kết nối được máy chủ: ${err.message}`,
             retryQuery: query,
           },
         ],
-        query.length > 44 ? `${query.slice(0, 44)}…` : query
+        shortTitle
       );
     }
   };
@@ -436,12 +455,13 @@ export function LawChatApp() {
       sessionId,
       query: "",
       phase: "execute",
-      label: "Đang tra cứu kho luật & kiểm duyệt câu trả lời…",
+      label: "Đang tra cứu…",
     });
     replaceMessage(sessionId, msgId, {
       id: loadingMsgId,
       role: "loading",
-      label: "Đang tra cứu kho luật & kiểm duyệt câu trả lời…",
+      phase: "execute",
+      label: "Đang tra cứu…",
     });
 
     try {
@@ -468,7 +488,6 @@ export function LawChatApp() {
       activeReqRef.current = null;
       setPendingTurn(null);
 
-      // Đăng ký toàn bộ trích dẫn thật vào realDocs và danh sách chip ngữ cảnh Sidebar
       const newDocs = {};
       const newCiteKeys = [];
       (data.answer_items || []).forEach((ans) => {
@@ -510,32 +529,33 @@ export function LawChatApp() {
           : latestSession?.conversationHistory || []
         : latestSession?.conversationHistory || [];
 
-      // Lấy bản phiên mới nhất từ sessionsRef và khớp cả loadingMsgId lẫn msgId (chống lỗi snapshot cũ nuốt mất aiMsg)
       const mergedDocs = [...(latestSession.contextDocs || [])];
       newCiteKeys.forEach((k) => {
         if (!mergedDocs.includes(k)) mergedDocs.push(k);
       });
+      const now = Date.now();
       const nextMsgs = latestSession.messages.map((m) =>
         m.id === loadingMsgId || m.id === msgId ? aiMsg : m
       );
       const updatedSessionSnapshot = {
         ...latestSession,
+        date: "Vừa xong",
+        updatedAt: now,
+        lastActivityAt: now,
         contextDocs: mergedDocs,
         messages: nextMsgs,
         conversationSummary: nextSummary,
         conversationHistory: nextHistory,
-        lastActivityAt: Date.now(),
       };
       setSessions((prev) => prev.map((s) => (s.id === sessionId ? updatedSessionSnapshot : s)));
 
-      // Nếu đã đăng nhập Supabase: đồng bộ nguyên phiên chat (chỉ docs của phiên đó) lên Postgres
       if (loggedIn && accessToken) {
         const docsSubset = {};
         (updatedSessionSnapshot.contextDocs || []).forEach((k) => {
           if (updatedAllDocs[k]) docsSubset[k] = updatedAllDocs[k];
         });
         saveCloudSession(accessToken, updatedSessionSnapshot, docsSubset).catch((err) => {
-          showToast(`Chưa đồng bộ được Supabase: ${err.message}`);
+          showToast(`Chưa lưu được phiên lên tài khoản: ${err.message}`);
         });
       }
     } catch (err) {
@@ -573,19 +593,22 @@ export function LawChatApp() {
     const blank = buildNewBlankSession(!loggedIn);
     setSessions((prev) => [blank, ...prev]);
     setActiveSessionId(blank.id);
+    setActiveCiteId("");
     setRefOpen(false);
     setMobileSideOpen(false);
     inputRef.current?.focus();
-    showToast("Đã tạo phiên mới (context sạch hoàn toàn)");
+    showToast("Đã tạo phiên mới");
   };
 
   const handleDeleteSession = async (sessionId) => {
-    if (isLoading) handleStopLoading();
+    if (isLoading && activeReqRef.current?.sessionId === sessionId) {
+      handleStopLoading();
+    }
     if (loggedIn && accessToken) {
       try {
         const deleted = await deleteCloudSession(accessToken, sessionId);
         if (!deleted) {
-          showToast("Không xóa được phiên trên máy chủ (có thể phiên không tồn tại).");
+          showToast("Không xóa được phiên trên máy chủ.");
         }
       } catch (err) {
         showToast(`Chưa xóa được phiên trên máy chủ: ${err.message}`);
@@ -597,10 +620,14 @@ export function LawChatApp() {
       if (remaining.length === 0) {
         const blank = buildNewBlankSession(!loggedIn);
         setActiveSessionId(blank.id);
+        setActiveCiteId("");
+        setRefOpen(false);
         return [blank];
       }
       if (activeSessionId === sessionId) {
         setActiveSessionId(remaining[0].id);
+        setActiveCiteId("");
+        setRefOpen(false);
       }
       return remaining;
     });
@@ -610,19 +637,23 @@ export function LawChatApp() {
   const handleSelectSession = (id) => {
     if (isLoading) handleStopLoading();
     setActiveSessionId(id);
+    const chosen = sessions.find((s) => s.id === id);
+    if (chosen && (!chosen.contextDocs || chosen.contextDocs.length === 0)) {
+      setActiveCiteId("");
+    }
     setMobileSideOpen(false);
   };
 
   const handleOpenCite = (citeId) => {
     setActiveCiteId(citeId);
+    setRefTab("chunk");
     setRefOpen(true);
     setMobileSideOpen(false);
   };
 
-  // Giới hạn chiều rộng khung Trích dẫn: tối thiểu 320px, tối đa đúng 50% màn hình
   const clampRefWidth = useCallback((raw) => {
     const maxW = Math.floor(window.innerWidth * 0.5);
-    const minW = Math.min(320, maxW);
+    const minW = Math.min(340, maxW);
     return Math.max(minW, Math.min(maxW, Math.round(raw)));
   }, []);
 
@@ -636,7 +667,6 @@ export function LawChatApp() {
     (e) => {
       e.preventDefault();
       setIsResizingRef(true);
-
       const onMove = (moveEvt) => {
         setRefWidthPx(clampRefWidth(window.innerWidth - moveEvt.clientX));
       };
@@ -645,7 +675,6 @@ export function LawChatApp() {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
       };
-
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
     },
@@ -654,21 +683,19 @@ export function LawChatApp() {
 
   const handleToggleRefWide = useCallback(() => {
     const maxW = Math.floor(window.innerWidth * 0.5);
-    setRefWidthPx((prev) => (prev >= maxW - 12 ? clampRefWidth(390) : maxW));
+    setRefWidthPx((prev) => (prev >= maxW - 12 ? clampRefWidth(420) : maxW));
   }, [clampRefWidth]);
 
-  const refWide = typeof window !== "undefined" && refWidthPx >= Math.floor(window.innerWidth * 0.5) - 12;
+  const refWide =
+    typeof window !== "undefined" && refWidthPx >= Math.floor(window.innerWidth * 0.5) - 12;
 
   const handleCopyQuote = (doc) => {
-    if (doc.isReal) {
-      const snippet = doc.quoteSnippet || doc.parentText;
-      const text = `${doc.docName}${doc.docCode ? ` (${doc.docCode})` : ""} - ${doc.locationTag}: "${snippet}"`;
-      navigator.clipboard?.writeText(text).catch(() => {});
-      showToast("Đã sao chép trích dẫn");
-      return;
-    }
-    const matched = doc.clauses.find((c) => c.matched);
-    const text = `${doc.docName} (${doc.docCode}) - ${doc.locationTag}: "${matched?.text || ""}"`;
+    if (!doc) return;
+    const snippet = doc.quoteSnippet || doc.parentText || "";
+    const name = String(doc.docName || "").trim();
+    const code = String(doc.docCode || "").trim();
+    const title = code && !name.toLowerCase().includes(code.toLowerCase()) ? `${name} (${code})` : name;
+    const text = `${title} - ${doc.locationTag || doc.article}: "${snippet}"`;
     navigator.clipboard?.writeText(text).catch(() => {});
     showToast("Đã sao chép trích dẫn");
   };
@@ -679,6 +706,8 @@ export function LawChatApp() {
     setUser(display);
     setLoggedIn(true);
     setLoginOpen(false);
+    setActiveCiteId("");
+    setRefOpen(false);
     try {
       window.localStorage.setItem(
         AUTH_STORAGE_KEY,
@@ -693,11 +722,7 @@ export function LawChatApp() {
       const mergedDocs = {};
       const formatted = cloud.map((c) => {
         Object.assign(mergedDocs, c.realDocs || {});
-        return {
-          ...c,
-          group: "today",
-          date: c.lastActivityAt ? new Date(c.lastActivityAt).toLocaleDateString("vi-VN") : "Đã lưu",
-        };
+        return formatCloudSession(c);
       });
       setRealDocs(mergedDocs);
       if (formatted.length > 0) {
@@ -711,7 +736,7 @@ export function LawChatApp() {
     } catch (err) {
       showToast(`Đã đăng nhập nhưng lỗi tải phiên: ${err.message}`);
     }
-    showToast(`Xin chào ${display.name} — đang đồng bộ Supabase`);
+    showToast(`Xin chào ${display.name}`);
   };
 
   const handleLogout = async () => {
@@ -720,9 +745,9 @@ export function LawChatApp() {
     setAccessToken("");
     setUser(null);
     setLoggedIn(false);
-    const saved = loadStoredJson(GUEST_SESSIONS_KEY, null);
-    const cleaned = pruneExpiredGuestSessions(saved);
-    const nextSessions = cleaned.length > 0 ? cleaned : seedDemoSessions();
+    setActiveCiteId("");
+    setRefOpen(false);
+    const nextSessions = loadInitialGuestSessions();
     setSessions(nextSessions);
     setActiveSessionId(nextSessions[0].id);
     setRealDocs(loadStoredJson(GUEST_DOCS_KEY, {}));
@@ -730,17 +755,18 @@ export function LawChatApp() {
   };
 
   const storageLabel = loggedIn
-    ? `Supabase PostgreSQL · tự xóa sau ${storageInfo.retention_days || 30} ngày`
-    : `Lưu trên máy (Khách · tự xóa sau ${storageInfo.retention_days || 30} ngày)`;
+    ? `Đã đồng bộ tài khoản · Lưu ${storageInfo.retention_days || 30} ngày`
+    : `Chế độ khách · Lưu trên máy ${storageInfo.retention_days || 30} ngày`;
 
-  const activeDoc = docMap[activeCiteId] || LAW_DOCS["lgd-85-k4"];
+  const activeDoc = activeCiteId ? realDocs[activeCiteId] || null : null;
   const visibleMessages = activeSession?.messages || [];
   const showPendingHere =
     pendingTurn && pendingTurn.phase === "rewrite" && pendingTurn.sessionId === activeSession?.id;
-  const isEmpty = !visibleMessages.length && !showPendingHere;
+  const isEmpty = visibleMessages.length === 0 && !showPendingHere;
 
   const shellClasses = [
     "app-shell",
+    sideCollapsed ? "side-collapsed" : "",
     refOpen ? "ref-open" : "",
     isResizingRef ? "is-resizing" : "",
     mobileSideOpen ? "side-mobile-open" : "",
@@ -750,22 +776,29 @@ export function LawChatApp() {
 
   return (
     <div className={shellClasses} style={{ "--ref-width": `${refWidthPx}px` }}>
+      <div
+        className="mobile-backdrop"
+        onClick={() => setMobileSideOpen(false)}
+        aria-hidden="true"
+      />
+
       <Sidebar
         sessions={sessions}
         activeSession={activeSession}
-        docMap={docMap}
+        docMap={realDocs}
         storageLabel={storageLabel}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
         onNewChat={handleNewChat}
         onOpenCite={handleOpenCite}
+        onToggleCollapse={() => setSideCollapsed((v) => !v)}
         loggedIn={loggedIn}
         user={user || { name: "Khách", email: "Lưu cục bộ trên máy", initials: "KH" }}
         onOpenLogin={() => setLoginOpen(true)}
         onLogout={handleLogout}
       />
 
-      <main className="chat-stage" aria-label="Khung hỏi đáp">
+      <main className="chat-stage" aria-label="Khung hỏi đáp pháp luật">
         <header className="chat-topbar">
           <div className="topbar-left">
             <button
@@ -776,6 +809,17 @@ export function LawChatApp() {
             >
               <MenuIcon />
             </button>
+            {sideCollapsed && (
+              <button
+                type="button"
+                className="btn-side-expand"
+                onClick={() => setSideCollapsed(false)}
+                title="Mở rộng thanh bên"
+                aria-label="Mở rộng thanh bên"
+              >
+                <SidebarToggleIcon size={16} />
+              </button>
+            )}
             <div className="chat-title">{activeSession?.title || "Cuộc trò chuyện mới"}</div>
           </div>
 
@@ -793,27 +837,64 @@ export function LawChatApp() {
         <div className="chat-messages">
           <div className="chat-thread">
             {isEmpty ? (
-              <div className="welcome">
-                <img
-                  src="/logos/legal-education-horizontal-brand.svg"
-                  alt="Legal Education — Luật Giáo dục Việt Nam"
-                  className="welcome-brand-banner"
-                />
-                <h2>Bạn cần tra cứu quy định giáo dục nào?</h2>
-                <p>
-                  Đặt câu hỏi để tách rõ từng yêu cầu, chỉnh sửa trực tiếp trước khi tra cứu văn
-                  bản luật.
-                </p>
-                <div className="suggestion-grid">
-                  {QUICK_SUGGESTIONS.map((item, idx) => (
+              <div className="hero-workspace">
+                <div className="hero-brand-row">
+                  <img
+                    src="/logos/legal-education-horizontal-brand.svg"
+                    alt="Legal Education — Luật Giáo dục Việt Nam"
+                    className="welcome-brand-banner"
+                  />
+                  <h1 className="hero-title">Tra cứu Pháp luật Giáo dục Việt Nam</h1>
+                  <p className="hero-subtitle">
+                    Giải đáp nhanh mọi thắc mắc về học phí, lương giáo viên, chính sách sinh viên và
+                    quy định trường học — kèm điều luật đối chiếu rõ ràng.
+                  </p>
+                </div>
+
+                <div className="hero-composer">
+                  <textarea
+                    ref={inputRef}
+                    rows={2}
+                    value={input}
+                    placeholder="Nhập câu hỏi..."
+                    onChange={(e) => {
+                      setInput(e.target.value);
+                      e.target.style.height = "auto";
+                      e.target.style.height = `${Math.min(160, Math.max(58, e.target.scrollHeight))}px`;
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        if (!isLoading && input.trim()) handleSend(input);
+                      }
+                    }}
+                  />
+                  <div className="hero-composer-bar" style={{ justifyContent: "flex-end" }}>
                     <button
                       type="button"
-                      key={idx}
-                      className="suggestion-btn"
+                      className="btn-hero-submit"
+                      disabled={!input.trim() || isLoading}
+                      onClick={() => handleSend(input)}
+                    >
+                      <span>Tra cứu</span>
+                      <ArrowRightIcon size={15} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="prompt-list" aria-label="Gợi ý câu hỏi nhanh">
+                  {QUICK_SUGGESTIONS.map((item) => (
+                    <button
+                      type="button"
+                      key={item.id}
+                      className="prompt-row"
                       onClick={() => handleSend(item.text)}
                     >
-                      {item.text}
-                      <small>{item.meta}</small>
+                      <span className="prompt-tag">{item.tag}</span>
+                      <span className="prompt-text">{item.text}</span>
+                      <span className="prompt-arrow" aria-hidden="true">
+                        <ArrowRightIcon size={14} />
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -824,7 +905,8 @@ export function LawChatApp() {
                   <ChatMessage
                     key={msg.id}
                     message={msg}
-                    docMap={docMap}
+                    sessionId={activeSession?.id || ""}
+                    docMap={realDocs}
                     elapsedSec={elapsedSec}
                     activeCiteId={activeCiteId}
                     refOpen={refOpen}
@@ -841,7 +923,8 @@ export function LawChatApp() {
                   <>
                     <ChatMessage
                       message={{ id: "pending-user", role: "user", text: pendingTurn.query }}
-                      docMap={docMap}
+                      sessionId={activeSession?.id || ""}
+                      docMap={realDocs}
                       elapsedSec={elapsedSec}
                       activeCiteId={activeCiteId}
                       refOpen={refOpen}
@@ -849,8 +932,14 @@ export function LawChatApp() {
                       onStopLoading={handleStopLoading}
                     />
                     <ChatMessage
-                      message={{ id: "pending-ai", role: "loading", label: pendingTurn.label }}
-                      docMap={docMap}
+                      message={{
+                        id: "pending-ai",
+                        role: "loading",
+                        phase: "rewrite",
+                        label: pendingTurn.label,
+                      }}
+                      sessionId={activeSession?.id || ""}
+                      docMap={realDocs}
                       elapsedSec={elapsedSec}
                       activeCiteId={activeCiteId}
                       refOpen={refOpen}
@@ -865,49 +954,51 @@ export function LawChatApp() {
           </div>
         </div>
 
-        <div className="composer-wrap">
-          <div className="composer">
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={input}
-              placeholder="Hỏi về học phí, sinh viên sư phạm, chuẩn giáo viên, miễn giảm…"
-              onChange={(e) => {
-                setInput(e.target.value);
-                e.target.style.height = "auto";
-                e.target.style.height = `${Math.min(128, e.target.scrollHeight)}px`;
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  if (!isLoading) handleSend(input);
-                }
-              }}
-            />
+        {!isEmpty && (
+          <div className="composer-wrap">
+            <div className="composer">
+              <textarea
+                ref={inputRef}
+                rows={1}
+                value={input}
+                placeholder="Nhập câu hỏi..."
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${Math.min(132, e.target.scrollHeight)}px`;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    if (!isLoading) handleSend(input);
+                  }
+                }}
+              />
 
-            {isLoading ? (
-              <button
-                type="button"
-                className="btn-send stop-mode"
-                onClick={handleStopLoading}
-                title="Tạm dừng"
-                aria-label="Tạm dừng xử lý"
-              >
-                <StopIcon size={14} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn-send"
-                disabled={!input.trim()}
-                onClick={() => handleSend(input)}
-                aria-label="Gửi câu hỏi"
-              >
-                <SendIcon />
-              </button>
-            )}
+              {isLoading ? (
+                <button
+                  type="button"
+                  className="btn-send stop-mode"
+                  onClick={handleStopLoading}
+                  title="Dừng xử lý ngay"
+                  aria-label="Dừng xử lý"
+                >
+                  <StopIcon size={14} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-send"
+                  disabled={!input.trim()}
+                  onClick={() => handleSend(input)}
+                  aria-label="Gửi câu hỏi"
+                >
+                  <SendIcon />
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </main>
 
       <ReferenceDrawer
@@ -923,7 +1014,6 @@ export function LawChatApp() {
         onTabChange={setRefTab}
         onZoomChange={setPdfZoom}
         onCopyQuote={handleCopyQuote}
-        onNotify={showToast}
       />
 
       <LoginModal

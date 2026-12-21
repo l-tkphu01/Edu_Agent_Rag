@@ -1,44 +1,121 @@
 import React from "react";
-import { LAW_DOCS } from "../data/lawDocs";
-import { NotebookCiteIcon, PlusIcon } from "./Icons";
+import { NotebookCiteIcon, PlusIcon, SidebarToggleIcon, TrashIcon } from "./Icons";
+
+function isTodaySession(session) {
+  const rawTs = session.lastActivityAt || session.updatedAt;
+  if (rawTs) {
+    const ts = typeof rawTs === "number" ? rawTs : Date.parse(rawTs || "");
+    if (Number.isFinite(ts)) {
+      const d = new Date(ts);
+      const now = new Date();
+      return (
+        d.getFullYear() === now.getFullYear() &&
+        d.getMonth() === now.getMonth() &&
+        d.getDate() === now.getDate()
+      );
+    }
+  }
+  return session.group !== "past";
+}
+
+function renderSessionGroup(items, activeId, onSelectSession, onDeleteSession) {
+  return (
+    <div className="history-group">
+      {items.map((s) => (
+        <div key={s.id} className={`hist-row ${s.id === activeId ? "active" : ""}`}>
+          <button
+            type="button"
+            className="hist-item"
+            onClick={() => onSelectSession(s.id)}
+            title={s.title}
+          >
+            <span className="hist-title">{s.title}</span>
+          </button>
+          {onDeleteSession && (
+            <button
+              type="button"
+              className="hist-del-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteSession(s.id);
+              }}
+              title="Xóa cuộc trò chuyện"
+              aria-label={`Xóa ${s.title}`}
+            >
+              <TrashIcon size={13} />
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function Sidebar({
   sessions,
   activeSession,
-  docMap = LAW_DOCS,
-  storageLabel = "Lưu trên máy (Khách · tự xóa 30 ngày)",
+  docMap = {},
   onSelectSession,
   onDeleteSession,
   onNewChat,
   onOpenCite,
+  onToggleCollapse,
   loggedIn,
   user,
   onOpenLogin,
   onLogout,
 }) {
-  const todayList = sessions.filter((s) => s.group === "today");
-  const pastList = sessions.filter((s) => s.group === "past");
-  const contextDocs = activeSession?.contextDocs || [];
+  const savedSessions = sessions.filter(
+    (s) => (s.messages && s.messages.length > 0) || s.id === activeSession?.id
+  );
+  const todayList = savedSessions.filter(isTodaySession);
+  const pastList = savedSessions.filter((s) => !isTodaySession(s));
+
+  // Khử trùng các điều luật theo nhãn ngắn để danh sách trích dẫn gọn sạch
+  const seenLabels = new Set();
+  const uniqueContextDocs = [];
+  (activeSession?.contextDocs || []).forEach((cid) => {
+    const doc = docMap[cid];
+    if (!doc) return;
+    const dedupeKey = String(doc.shortLabel || doc.locationTag || cid).trim().toLowerCase();
+    if (seenLabels.has(dedupeKey)) return;
+    seenLabels.add(dedupeKey);
+    uniqueContextDocs.push({ cid, doc });
+  });
 
   return (
-    <aside className="sidebar" aria-label="Thanh bên ngữ cảnh và phiên chat">
-      <button
-        type="button"
-        className="brand brand-home-btn"
-        onClick={onNewChat}
-        title="Về trang chủ — Legal Education"
-        aria-label="Về trang chủ Legal Education"
-      >
-        <img
-          src="/logos/legal-education-round-home.svg"
-          alt="Logo Legal Education"
-          className="brand-logo-round"
-        />
-        <span className="brand-text">
-          <span className="brand-name">Legal Education</span>
-          <span className="brand-sub">Luật Giáo dục Việt Nam</span>
-        </span>
-      </button>
+    <aside className="sidebar" aria-label="Thanh bên lịch sử và điều luật">
+      <div className="brand-header">
+        <button
+          type="button"
+          className="brand brand-home-btn"
+          onClick={onNewChat}
+          title="Về trang chủ — Legal Education"
+          aria-label="Về trang chủ Legal Education"
+        >
+          <img
+            src="/logos/legal-education-round-home.svg"
+            alt="Logo Legal Education"
+            className="brand-logo-round"
+          />
+          <span className="brand-text">
+            <span className="brand-name">Legal Education</span>
+            <span className="brand-sub">Luật Giáo dục Việt Nam</span>
+          </span>
+        </button>
+
+        {onToggleCollapse && (
+          <button
+            type="button"
+            className="side-collapse-btn"
+            onClick={onToggleCollapse}
+            title="Thu gọn thanh bên"
+            aria-label="Thu gọn thanh bên"
+          >
+            <SidebarToggleIcon size={16} />
+          </button>
+        )}
+      </div>
 
       <div className="side-action">
         <button type="button" className="btn-new-chat" onClick={onNewChat}>
@@ -48,116 +125,50 @@ export function Sidebar({
       </div>
 
       <div className="side-scroll">
-        <section aria-label="Ngữ cảnh phiên chat hiện tại">
-          <h2 className="side-lbl">Ngữ cảnh phiên hiện tại</h2>
-          <div className="context-card">
-            <div className="ctx-topic">
-              {activeSession ? activeSession.title : "Chưa bắt đầu cuộc trò chuyện"}
-            </div>
-
-            {contextDocs.length ? (
-              <div className="ctx-chips">
-                {contextDocs.map((cid) => {
-                  const doc = docMap[cid];
-                  if (!doc) return null;
-                  return (
-                    <button
-                      type="button"
-                      key={cid}
-                      className="ctx-chip"
-                      onClick={() => onOpenCite(cid)}
-                    >
-                      <span className="ctx-chip-left">
-                        <NotebookCiteIcon size={14} />
-                        <span>{doc.docName}</span>
-                      </span>
-                      <small>{doc.shortLabel}</small>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="ctx-empty">
-                Đặt câu hỏi để tách yêu cầu tra cứu trước khi đối chiếu văn bản luật.
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section aria-label="Lịch sử phiên chat">
+        <section className="side-section" aria-label="Lịch sử cuộc trò chuyện">
           {todayList.length > 0 && (
             <>
               <h2 className="side-lbl">Hôm nay</h2>
-              <div className="history-group">
-                {todayList.map((s) => (
-                  <div
-                    key={s.id}
-                    className={`hist-item ${s.id === activeSession?.id ? "active" : ""}`}
-                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
-                  >
-                    <button
-                      type="button"
-                      style={{ flex: 1, minWidth: 0, textAlign: "left", background: "transparent", border: "none", padding: 0, color: "inherit", cursor: "pointer" }}
-                      onClick={() => onSelectSession(s.id)}
-                    >
-                      <span className="hist-title" style={{ display: "block" }}>{s.title}</span>
-                      <span className="hist-date">{s.date}</span>
-                    </button>
-                    {onDeleteSession && (
-                      <button
-                        type="button"
-                        aria-label="Xóa phiên"
-                        title="Xóa phiên chat này"
-                        onClick={() => onDeleteSession(s.id)}
-                        style={{ background: "transparent", border: "none", color: "var(--ink-muted)", cursor: "pointer", padding: "2px 5px", fontSize: 14, lineHeight: 1 }}
-                      >
-                        ×
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
+              {renderSessionGroup(todayList, activeSession?.id, onSelectSession, onDeleteSession)}
             </>
           )}
 
           {pastList.length > 0 && (
             <>
-              <h2 className="side-lbl" style={{ marginTop: 14 }}>
+              <h2 className={`side-lbl ${todayList.length > 0 ? "side-lbl-spaced" : ""}`}>
                 7 ngày qua
               </h2>
-              <div className="history-group">
-                {pastList.map((s) => (
-                  <button
-                    type="button"
-                    key={s.id}
-                    className={`hist-item ${s.id === activeSession?.id ? "active" : ""}`}
-                    onClick={() => onSelectSession(s.id)}
-                  >
-                    <span className="hist-title">{s.title}</span>
-                    <span className="hist-date">{s.date}</span>
-                  </button>
-                ))}
-              </div>
+              {renderSessionGroup(pastList, activeSession?.id, onSelectSession, onDeleteSession)}
             </>
           )}
+
+          {todayList.length === 0 && pastList.length === 0 && (
+            <div className="history-empty">Chưa có cuộc trò chuyện nào.</div>
+          )}
         </section>
+
+        {uniqueContextDocs.length > 0 && (
+          <section className="side-section side-cites-section" aria-label="Trích dẫn trong phiên">
+            <h2 className="side-lbl">Trích dẫn trong phiên</h2>
+            <div className="ctx-list">
+              {uniqueContextDocs.map(({ cid, doc }) => (
+                <button
+                  type="button"
+                  key={cid}
+                  className="ctx-row-btn"
+                  onClick={() => onOpenCite(cid)}
+                  title={`${doc.docName}${doc.locationTag ? ` — ${doc.locationTag}` : ""}`}
+                >
+                  <NotebookCiteIcon size={14} />
+                  <span className="ctx-row-label">{doc.shortLabel || doc.locationTag}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
 
       <div className="side-footer">
-        <div
-          style={{
-            fontSize: 10.8,
-            color: loggedIn ? "#047857" : "var(--ink-muted)",
-            background: loggedIn ? "#ecfdf5" : "var(--bg-app)",
-            border: `1px solid ${loggedIn ? "#a7f3d0" : "var(--line)"}`,
-            borderRadius: 8,
-            padding: "5px 8px",
-            marginBottom: 8,
-            textAlign: "center",
-          }}
-        >
-          {storageLabel}
-        </div>
         {loggedIn ? (
           <div className="account-row">
             <div className="avatar">{user.initials}</div>

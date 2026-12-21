@@ -16,6 +16,7 @@ import {
   submitIngestDecision,
 } from "../services/adminApi";
 import { BrandBookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, DocIcon, PlusIcon } from "./Icons";
+import { LegalMarkdownView } from "./LegalMarkdownView";
 import "../styles/admin.css";
 
 const STATUS_LABEL = {
@@ -393,33 +394,27 @@ export function AdminApp({ onOpenChat }) {
 
   if (authChecking) {
     return (
-      <div className="admin-shell" style={{ alignItems: "center", justifyContent: "center" }}>
-        <div style={{ fontSize: 13.5, color: "var(--ink-muted)" }}>Đang kiểm tra phiên quản trị…</div>
+      <div className="admin-login-page">
+        <div className="admin-checking-text">Đang kiểm tra phiên quản trị…</div>
       </div>
     );
   }
 
   if (!adminUser) {
     return (
-      <div
-        style={{
-          minHeight: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          background: "var(--bg-app)",
-          padding: 20,
-        }}
-      >
-        <form
-          onSubmit={handleAdminLoginSubmit}
-          className="modal-card"
-          style={{ width: "100%", maxWidth: 420, boxShadow: "0 16px 40px rgba(15, 23, 42, 0.1)" }}
-        >
-          <div>
-            <h3 style={{ margin: 0 }}>Cổng Quản Trị Hệ Thống</h3>
-            <div style={{ fontSize: 12.6, color: "var(--ink-muted)", marginTop: 4 }}>
-              Trang riêng biệt dành cho Admin nạp và duyệt văn bản luật (yêu cầu đủ Tài khoản, Mật khẩu và Secret Key).
+      <div className="admin-login-page">
+        <form onSubmit={handleAdminLoginSubmit} className="admin-login-card">
+          <div className="admin-login-brand">
+            <img
+              src="/logos/legal-education-round-home.svg"
+              alt="Logo Legal Education"
+              className="brand-logo-round"
+            />
+            <div>
+              <h3 className="admin-login-title">Cổng Quản Trị Hệ Thống</h3>
+              <div className="admin-login-sub">
+                Quản lý nạp, kiểm tra OCR và duyệt văn bản luật Legal Education
+              </div>
             </div>
           </div>
 
@@ -429,7 +424,7 @@ export function AdminApp({ onOpenChat }) {
               type="text"
               autoComplete="username"
               value={loginUser}
-              placeholder="ADMIN_USERNAME"
+              placeholder="Nhập tên tài khoản quản trị"
               onChange={(e) => setLoginUser(e.target.value)}
               required
             />
@@ -440,18 +435,18 @@ export function AdminApp({ onOpenChat }) {
               type="password"
               autoComplete="current-password"
               value={loginPassword}
-              placeholder="ADMIN_PASSWORD"
+              placeholder="Nhập mật khẩu quản trị"
               onChange={(e) => setLoginPassword(e.target.value)}
               required
             />
           </label>
           <label className="field">
-            Admin Secret Key
+            Khóa bí mật (Secret Key)
             <input
               type="password"
               autoComplete="off"
               value={loginSecret}
-              placeholder="ADMIN_SECRET_KEY"
+              placeholder="Nhập Admin Secret Key"
               onChange={(e) => setLoginSecret(e.target.value)}
               required
             />
@@ -459,9 +454,9 @@ export function AdminApp({ onOpenChat }) {
 
           {loginError && <div className="admin-error">{loginError}</div>}
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <div className="admin-login-actions">
             <button type="button" className="btn-sm" onClick={onOpenChat}>
-              Về trang chủ
+              Về trang tra cứu
             </button>
             <button type="submit" className="btn-sm ok" disabled={loggingIn}>
               {loggingIn ? "Đang xác thực…" : "Đăng nhập Admin"}
@@ -475,13 +470,17 @@ export function AdminApp({ onOpenChat }) {
   return (
     <div className="admin-shell">
       <aside className="sidebar" aria-label="Điều hướng quản trị chunking">
-        <div className="brand">
-          <div className="brand-mark">
-            <BrandBookIcon />
-          </div>
-          <div>
-            <div className="brand-name">LuậtGD</div>
-            <div className="brand-sub">Quản trị Chunking</div>
+        <div className="brand-header">
+          <div className="brand">
+            <img
+              src="/logos/legal-education-round-home.svg"
+              alt="Logo Legal Education"
+              className="brand-logo-round"
+            />
+            <span className="brand-text">
+              <span className="brand-name">Legal Education</span>
+              <span className="brand-sub">Quản trị kho luật</span>
+            </span>
           </div>
         </div>
 
@@ -1287,7 +1286,9 @@ export function AdminApp({ onOpenChat }) {
                         ))}
                     </div>
 
-                    <pre className="admin-detail-pre">{activeChunk.text}</pre>
+                    <div className="admin-detail-legal">
+                      <LegalMarkdownView text={activeChunk.text} />
+                    </div>
                   </div>
                 )}
               </>

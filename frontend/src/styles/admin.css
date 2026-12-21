@@ -1,10 +1,69 @@
 /* ============================================================================
-   Quản trị Chunking — Đồng nhất bảng màu & bố cục sáng xanh dương với LuậtGD
+   Quản trị kho luật (/admin) — Đồng bộ Perplexity Teal & Ice Paper (#FCFCFA / #0F5C6E)
    ============================================================================ */
+
+.admin-login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-app);
+  padding: 20px;
+}
+
+.admin-checking-text {
+  font-size: 13.5px;
+  color: var(--ink-muted);
+}
+
+.admin-login-card {
+  width: 100%;
+  max-width: 430px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--teal-700);
+  border-radius: var(--radius-lg);
+  padding: 24px 26px;
+  box-shadow: var(--shadow-hero);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.admin-login-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin-login-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--teal-950);
+}
+
+.admin-login-sub {
+  font-size: 12.2px;
+  color: var(--ink-muted);
+  margin-top: 3px;
+  line-height: 1.45;
+}
+
+.admin-login-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
 
 .admin-shell {
   display: grid;
-  grid-template-columns: 276px 1fr;
+  grid-template-columns: 272px 1fr;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
@@ -26,8 +85,8 @@
   background: transparent;
   color: var(--ink-secondary);
   border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 13.4px;
+  padding: 9.5px 12px;
+  font-size: 13.2px;
   font-weight: 500;
   display: flex;
   align-items: center;
@@ -39,16 +98,15 @@
 }
 
 .admin-nav-btn:hover {
-  background: var(--bg-tint);
-  color: var(--blue-800);
+  background: var(--bg-subtle);
+  color: var(--teal-900);
 }
 
 .admin-nav-btn.active {
   background: var(--bg-surface);
-  border-color: var(--blue-200);
-  color: var(--blue-700);
+  border-color: var(--teal-200);
+  color: var(--teal-900);
   font-weight: 600;
-  box-shadow: var(--shadow-xs);
 }
 
 .admin-nav-left {
@@ -63,8 +121,8 @@
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--blue-100);
-  color: var(--blue-700);
+  background: var(--teal-100);
+  color: var(--teal-800);
 }
 
 .admin-stage {
@@ -72,9 +130,7 @@
   flex-direction: column;
   height: 100vh;
   min-width: 0;
-  background:
-    radial-gradient(ellipse 80% 45% at 50% 0%, rgba(219, 234, 254, 0.45), transparent 70%),
-    var(--bg-app);
+  background: var(--bg-app);
 }
 
 .admin-scroll {
@@ -91,7 +147,6 @@
   gap: 18px;
 }
 
-/* Lưới 4 chỉ số thật từ Qdrant */
 .admin-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -103,7 +158,6 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   padding: 14px 16px;
-  box-shadow: var(--shadow-xs);
 }
 
 .admin-stat-label {
@@ -115,7 +169,7 @@
 .admin-stat-value {
   font-size: 22px;
   font-weight: 700;
-  color: var(--blue-950);
+  color: var(--teal-950);
   line-height: 1.15;
 }
 
@@ -125,13 +179,11 @@
   margin-top: 4px;
 }
 
-/* Card chuẩn trắng viền xanh nhạt */
 .admin-card {
   background: var(--bg-surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   padding: 18px 20px;
-  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -146,9 +198,10 @@
 }
 
 .admin-card-title {
-  font-size: 15px;
+  font-family: var(--font-serif);
+  font-size: 15.5px;
   font-weight: 700;
-  color: var(--blue-950);
+  color: var(--teal-950);
   margin: 0;
 }
 
@@ -187,8 +240,8 @@
 .admin-input:focus,
 .admin-select:focus,
 .admin-textarea:focus {
-  border-color: var(--blue-600);
-  box-shadow: 0 0 0 3px var(--blue-100);
+  border-color: var(--teal-700);
+  box-shadow: 0 0 0 3px rgba(15, 92, 110, 0.14);
 }
 
 .admin-textarea {
@@ -210,7 +263,7 @@
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
-  color: var(--blue-900);
+  color: var(--teal-900);
   font-size: 13px;
   font-weight: 600;
   padding: 8px 14px;
@@ -218,29 +271,29 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  transition: all 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .admin-btn:hover:not(:disabled) {
-  background: var(--blue-50);
-  border-color: var(--blue-400, var(--blue-300));
-  color: var(--blue-700);
+  background: var(--teal-50);
+  border-color: var(--teal-300);
+  color: var(--teal-950);
 }
 
 .admin-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .admin-btn.primary {
-  background: var(--blue-700);
-  border-color: var(--blue-700);
+  background: var(--teal-700);
+  border-color: var(--teal-700);
   color: #ffffff;
 }
 
 .admin-btn.primary:hover:not(:disabled) {
-  background: var(--blue-800);
-  border-color: var(--blue-800);
+  background: var(--teal-800);
+  border-color: var(--teal-800);
   color: #ffffff;
 }
 
@@ -254,45 +307,6 @@
   background: var(--danger-bg);
 }
 
-/* Status pills gọn, rõ */
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.4px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.status-pill.active,
-.status-pill.ok {
-  background: var(--ok-bg);
-  color: var(--ok-ink);
-  border: 1px solid var(--ok-border);
-}
-
-.status-pill.amended,
-.status-pill.info {
-  background: var(--blue-50);
-  color: var(--blue-700);
-  border: 1px solid var(--blue-200);
-}
-
-.status-pill.expired,
-.status-pill.danger {
-  background: var(--danger-bg);
-  color: var(--danger-ink);
-  border: 1px solid var(--danger-border);
-}
-
-.status-pill.warn {
-  background: #fffbeb;
-  color: #92400e;
-  border: 1px solid #fde68a;
-}
-
-/* Bảng dữ liệu sạch */
 .admin-table-wrap {
   width: 100%;
   overflow-x: auto;
@@ -307,8 +321,8 @@
 }
 
 .admin-table th {
-  background: var(--bg-tint);
-  color: var(--blue-900);
+  background: var(--bg-side);
+  color: var(--teal-950);
   font-weight: 600;
   text-align: left;
   padding: 10px 12px;
@@ -323,21 +337,15 @@
   vertical-align: top;
 }
 
-.admin-table tr:last-child td {
-  border-bottom: none;
-}
-
-.admin-table tbody tr:hover {
-  background: var(--bg-app);
-}
+.admin-table tr:last-child td { border-bottom: none; }
+.admin-table tbody tr:hover { background: var(--bg-app); }
 
 .admin-mono {
   font-family: var(--font-mono);
   font-size: 11.8px;
-  color: var(--blue-800);
+  color: var(--teal-800);
 }
 
-/* Hàng chờ duyệt 2 khu vực rõ ràng */
 .review-item {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -350,7 +358,7 @@
 
 .review-item.attention {
   background: #ffffff;
-  border-color: var(--blue-200);
+  border-color: var(--teal-200);
 }
 
 .review-item.expire {
@@ -377,7 +385,7 @@
 .diff-pane strong {
   display: block;
   font-size: 11.6px;
-  color: var(--blue-900);
+  color: var(--teal-900);
   margin-bottom: 5px;
 }
 
@@ -402,14 +410,10 @@
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
-.admin-list-btn:hover {
-  border-color: var(--blue-300);
-  background: var(--blue-50);
-}
-
+.admin-list-btn:hover,
 .admin-list-btn.active {
-  border-color: var(--blue-600);
-  background: var(--blue-50);
+  border-color: var(--teal-500);
+  background: var(--teal-50);
 }
 
 .admin-empty {
@@ -426,6 +430,15 @@
   border: 1px solid var(--danger-border);
   color: var(--danger-ink);
   font-size: 12.8px;
+}
+
+.admin-detail-legal {
+  background: var(--bg-app);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 15px 16px;
+  max-height: 420px;
+  overflow-y: auto;
 }
 
 .admin-detail-pre {
@@ -459,9 +472,9 @@
   width: 100%;
   padding: 8px 11px;
   border-radius: 9px;
-  border: 1px solid var(--line);
-  background: var(--bg-app);
-  color: var(--blue-800);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--teal-900);
   font-size: 12.4px;
   font-weight: 600;
   cursor: pointer;
@@ -473,8 +486,8 @@
 }
 
 .admin-switch-btn:hover {
-  background: var(--blue-50);
-  border-color: var(--blue-300);
+  background: var(--teal-50);
+  border-color: var(--teal-300);
 }
 
 .admin-review-footer {
