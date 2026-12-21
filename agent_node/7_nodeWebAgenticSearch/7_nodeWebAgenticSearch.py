@@ -38,12 +38,35 @@ DEFAULT_SYSTEM_PROMPT = (
     "Quy tắc bắt buộc:\n"
     "1. Ưu tiên nguồn chính thống (vbpl.vn, congbao.chinhphu.vn, moj.gov.vn).\n"
     "2. Nếu chỉ có nguồn thương mại (thuvienphapluat.vn, luatvietnam.vn), ghi rõ cần đối chiếu lại với vbpl.vn.\n"
-    "3. Nếu dữ liệu trích dẫn không đủ để trả lời, đặt answer_status='insufficient' và nói rõ phần còn thiếu.\n"
-    "4. Không tự bịa số hiệu điều luật hay URL không có trong <web_context>.\n"
-    "5. Trả về đúng JSON hợp lệ theo mẫu:\n"
+    "3. Gắn trích dẫn inline kiểu Perplexity: NGAY SAU dấu chấm kết thúc câu có thông tin lấy từ nguồn nào, "
+    "chèn số thứ tự `[index]` tương ứng thuộc tính `index` của `<source_doc>` (VD: `...từ 15/5/2026. [1]` hoặc `...từ 20% đến 80%. [1][2]`). "
+    "KHÔNG dồn hết trích dẫn xuống cuối bài; KHÔNG gắn số nằm ngoài danh sách `<source_doc>`.\n"
+    "4. Nếu dữ liệu trích dẫn không đủ để trả lời, đặt answer_status='insufficient' và nói rõ phần còn thiếu.\n"
+    "5. Không tự bịa số hiệu điều luật hay URL không có trong <web_context>.\n"
+    "6. Trả về đúng JSON hợp lệ theo mẫu:\n"
     '{"answer_status": "sufficient"|"partial"|"insufficient", "answer_text": "string", '
     '"cited_urls": ["https://..."], "missing_info_note": "string"}'
 )
+
+
+def _loc_moc_trich_dan_hop_le(answer_text: str, total_sources: int) -> str:
+    """Giữ đúng các mốc [1]..[N] hợp lệ ngay sau câu và xóa mọi mốc vượt ngoài phạm vi nguồn."""
+    # Toán tử 'or ""' tránh None khi LLM trả chuỗi rỗng
+    chuoi = str(answer_text or "")
+    # Nếu không có nguồn nào thì xóa sạch toàn bộ mốc [số]
+    if total_sources <= 0:
+        return re.sub(r"\s*\[\d{1,2}\]", "", chuoi).strip()
+
+    def _thay_moc(khop: re.Match[str]) -> str:
+        """Kiểm tra chỉ số trong dấu [n]; hợp lệ thì giữ nguyên, sai thì xóa bỏ."""
+        so = int(khop.group(1))
+        # Chỉ chấp nhận số thứ tự nằm đúng khoảng 1..total_sources
+        if 1 <= so <= total_sources:
+            return f"[{so}]"
+        return ""
+
+    ket_qua = re.sub(r"\[(\d{1,2})\]", _thay_moc, chuoi)
+    return re.sub(r"[ \t]{2,}", " ", ket_qua).strip()
 
 
 def _kiem_tra_url_an_toan(url: str, ten_truong: str) -> str:
@@ -442,6 +465,13 @@ def run_web_search(
         # Toán tử if/else nối cảnh báo đối chiếu vào note hiện có
         missing_note = f"{missing_note} {ref_note}".strip() if missing_note else ref_note
 
+    # Lọc mốc [1]..[N] hợp lệ ngay sau dấu chấm câu và xóa mọi mốc ảo vượt ngoài số nguồn
+    clean_answer_text = _loc_moc_trich_dan_hop_le(
+        # Toán tử 'or ""' tránh None khi đọc nội dung câu trả lời
+        str(synthesis.get("answer_text") or ""),
+        len(sources),
+    )
+
     # Định dạng :.1f làm tròn tổng thời gian (search + synthesis) còn 1 chữ số thập phân
     total_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
     return {
@@ -450,8 +480,7 @@ def run_web_search(
         "allowed_domains": allowed,
         # Toán tử 'or "partial"' đặt trạng thái mặc định an toàn nếu LLM thiếu trường này
         "answer_status": str(synthesis.get("answer_status") or "partial"),
-        # Toán tử 'or ""' tránh None khi đọc nội dung câu trả lời
-        "answer_text": str(synthesis.get("answer_text") or "").strip(),
+        "answer_text": clean_answer_text,
         "sources": sources,
         "cited_urls": cited_urls,
         "only_reference_sources": only_ref,
