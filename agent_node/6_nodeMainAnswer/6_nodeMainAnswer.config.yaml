@@ -26,6 +26,7 @@ verifier_model:
   temperature: 0.0
   max_tokens: 2048
   max_tokens_retry_cap: 4096
+  reasoning_enabled: false             # Tắt token suy luận ngầm (đo thật: tránh đốt 100% max_tokens gây content rỗng, nhanh gấp 5x)
   top_p: 1.0
   timeout_sec: 30
   max_retries: 0

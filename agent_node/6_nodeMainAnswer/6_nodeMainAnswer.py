@@ -151,17 +151,22 @@ def _tao_client(cfg: dict[str, Any], max_tokens: int):
     if cfg.get("provider") == "openrouter":
         from langchain_openrouter import ChatOpenRouter
 
-        return ChatOpenRouter(
-            model=cfg["model_name"],
-            base_url=api_address,
-            api_key=api_key,
-            temperature=float(cfg.get("temperature", 0.1)),
-            max_tokens=int(max_tokens),
-            top_p=float(cfg.get("top_p", 1.0)),
-            timeout=int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
-            max_retries=int(cfg.get("max_retries", 0)),
-            model_kwargs={"response_format": {"type": "json_object"}},
-        )
+        kwargs: dict[str, Any] = {
+            "model": cfg["model_name"],
+            "base_url": api_address,
+            "api_key": api_key,
+            "temperature": float(cfg.get("temperature", 0.1)),
+            "max_tokens": int(max_tokens),
+            "top_p": float(cfg.get("top_p", 1.0)),
+            "timeout": int(timeout_sec * 1000),  # ChatOpenRouter tính timeout theo mili-giây
+            "max_retries": int(cfg.get("max_retries", 0)),
+            "model_kwargs": {"response_format": {"type": "json_object"}},
+        }
+        # Chỉ truyền reasoning khi YAML cấu hình rõ (VD: false để tắt thinking ngầm trên OpenRouter)
+        if "reasoning_enabled" in cfg:
+            kwargs["reasoning"] = {"enabled": bool(cfg["reasoning_enabled"])}
+        # Unpacking **kwargs khởi tạo ChatOpenRouter với tập tham số đã lọc gọn
+        return ChatOpenRouter(**kwargs)
 
     from langchain_deepseek import ChatDeepSeek
 
@@ -281,8 +286,8 @@ def _tim_vi_tri_trich_dan(parent_text: str, quote_snippet: str) -> tuple[bool, i
     so_tu_q = len(cac_tu_quote)
     tu_dau_q = cac_tu_quote[0]
 
+    # Vòng 1: So khớp chính xác từng từ (giữ nguyên cả dấu câu)
     for i in range(len(tu_goc_lower) - so_tu_q + 1):
-        # Chỉ so khớp phần đầu trước khi cắt cả đoạn để tăng tốc độ
         if tu_goc_lower[i] != tu_dau_q:
             continue
         # Cú pháp [i : i + so_tu_q] lấy đúng cửa sổ số từ bằng quote_snippet
@@ -292,9 +297,36 @@ def _tim_vi_tri_trich_dan(parent_text: str, quote_snippet: str) -> tuple[bool, i
             vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
             return (True, vi_tri_dau, vi_tri_cuoi)
 
-    # Dự phòng trường hợp snippet dính dấu câu ở biên (VD dấu chấm/phẩy cuối câu)
+    # Vòng 2: Bỏ dấu câu ở biên từng từ (sửa lỗi 'đi học,' không khớp 'đi học' gây offset -1:-1)
+    dau_cau_bien = ".,;:!?()[]{}\"'“”‘’"
+    # List comprehension làm sạch dấu câu biên cho từng từ gốc
+    tu_goc_sach = [t.strip(dau_cau_bien) for t in tu_goc_lower]
+    # List comprehension làm sạch dấu câu biên cho từng từ quote
+    tu_quote_sach = [t.strip(dau_cau_bien) for t in cac_tu_quote]
+    if any(tu_quote_sach):
+        for i in range(len(tu_goc_sach) - so_tu_q + 1):
+            if tu_goc_sach[i] != tu_quote_sach[0]:
+                continue
+            # Cú pháp [i : i + so_tu_q] trượt cửa sổ so khớp sau khi bỏ dấu câu biên
+            if tu_goc_sach[i : i + so_tu_q] == tu_quote_sach:
+                token_dau = cac_tu_goc[i].group(0)
+                token_cuoi = cac_tu_goc[i + so_tu_q - 1].group(0)
+                # Tính độ dịch đầu/cuối để lát cắt parent_text[start:end] khớp sạch đúng chữ quote
+                bo_dau = len(token_dau) - len(token_dau.lstrip(dau_cau_bien))
+                bo_cuoi = len(token_cuoi) - len(token_cuoi.rstrip(dau_cau_bien))
+                vi_tri_dau = cac_tu_goc[i].start() + bo_dau
+                vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end() - bo_cuoi
+                # Bảo đảm giữ nguyên nếu chính quote có dấu câu biên khớp sát ký tự
+                if cac_tu_quote[0].startswith(token_dau[:bo_dau].lower()):
+                    vi_tri_dau = cac_tu_goc[i].start()
+                if bo_cuoi > 0 and cac_tu_quote[-1].endswith(token_cuoi[-bo_cuoi:].lower()):  # Cú pháp [-bo_cuoi:] lấy phần dấu câu cuối
+                    vi_tri_cuoi = cac_tu_goc[i + so_tu_q - 1].end()
+                if vi_tri_cuoi > vi_tri_dau:
+                    return (True, vi_tri_dau, vi_tri_cuoi)
+
+    # Vòng 3: Dự phòng cuối cùng nếu chuỗi khớp sau khi bỏ dấu câu toàn cục
     goc_phang = _chuan_hoa_khoang_trang(parent_text).lower()
-    if snippet_sach.lower().strip(".,;: ") in goc_phang:
+    if snippet_sach.lower().strip(dau_cau_bien + " ") in goc_phang:
         return (True, -1, -1)
     return (False, -1, -1)
 

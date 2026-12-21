@@ -430,8 +430,32 @@ class MainAnswerNodeTester(BaseNodeTester):
             saved_data = json.loads(saved_path.read_text(encoding="utf-8"))
             assert saved_data["answer_items"][0]["task_id"] == "t1"
 
+    def run_tc14_quote_offset_with_boundary_punctuation(self) -> None:
+        """TC-14 (hồi quy BUG-02): Quote thiếu/thừa dấu phẩy, ngoặc, chấm ở biên vẫn lấy đúng offset highlight."""
+        mod = self.load_target_node()
+        parent_text = (
+            "5. Không áp dụng miễn, giảm, hỗ trợ học phí đối với trường hợp đang hưởng lương "
+            "hoặc sinh hoạt phí khi đi học, các trường hợp học cao học.\n"
+            "(Áp dụng từ ngày 01 tháng 01 năm 2026)."
+        )
+        ok1, s1, e1 = mod._tim_vi_tri_trich_dan(parent_text, "đang hưởng lương hoặc sinh hoạt phí khi đi học")
+        assert ok1 is True and s1 >= 0 and e1 > s1
+        # Cú pháp [s1:e1] kiểm tra lát cắt bỏ gọn dấu phẩy cuối dính liền từ 'học,'
+        assert parent_text[s1:e1] == "đang hưởng lương hoặc sinh hoạt phí khi đi học"
+
+        ok2, s2, e2 = mod._tim_vi_tri_trich_dan(parent_text, "Áp dụng từ ngày 01 tháng 01 năm 2026")
+        assert ok2 is True and s2 >= 0 and e2 > s2
+        # Cú pháp [s2:e2] kiểm tra lát cắt bỏ gọn dấu ngoặc ngoài '().'
+        assert parent_text[s2:e2] == "Áp dụng từ ngày 01 tháng 01 năm 2026"
+
+        # Kiểm tra cấu hình BUG-01 (tắt reasoning ngầm ở verifier_model để không đốt 100% max_tokens)
+        cfg = mod.load_config()
+        assert cfg["verifier_model"].get("reasoning_enabled") is False
+        assert int(cfg["verifier_model"]["max_tokens_retry_cap"]) >= 4096
+        assert 'cleaned_answer_text": ""' in mod.load_prompts()["VERIFIER"]
+
     def run_all_unit_tests(self) -> int:
-        """Chạy toàn bộ 13 kịch bản mock/graph."""
+        """Chạy toàn bộ 14 kịch bản mock/graph."""
         cases = [
             ("TC-01 Trích đúng chunk_id + quote_snippet qua dòng mới", self.run_tc01_grounded_citation_and_quote_span),
             ("TC-02 Loại bỏ chunk_id bịa đặt, giữ chunk_id thật", self.run_tc02_drop_hallucinated_chunk_id),
@@ -446,6 +470,7 @@ class MainAnswerNodeTester(BaseNodeTester):
             ("TC-11 Agent Kiểm duyệt 'prune' cắt câu vô căn cứ", self.run_tc11_verifier_prune_removes_uncited_claim),
             ("TC-12 Agent Kiểm duyệt 'rewrite' tối đa 1 lần", self.run_tc12_verifier_rewrite_capped_at_once),
             ("TC-13 Verifier lỗi báo trung thực + lưu JSON an toàn", self.run_tc13_verifier_error_honest_and_json_save),
+            ("TC-14 Offset quote xuyên dấu câu biên & cấu hình Verifier (BUG-01/02)", self.run_tc14_quote_offset_with_boundary_punctuation),
         ]
         passed = 0
         for ten, fn in cases:

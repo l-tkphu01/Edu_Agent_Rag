@@ -54,6 +54,7 @@ Bạn là **Agent Kiểm duyệt Trích dẫn Pháp luật Việt Nam**. Nhiệm
    - `"rewrite"`: Ý trả lời chính bị thiếu trích dẫn, trích dẫn sai Điều/Khoản/con số/văn bản, hoặc cần bổ sung đầy đủ trích dẫn từ `<legal_context>` -> ghi rõ từng lỗi trong `issues[]` và chỉ dẫn sửa cụ thể trong `rewrite_feedback`.
 4. **Quy tắc lượt kiểm duyệt cuối (`final_pass = true`):** Tuyệt đối KHÔNG trả `"rewrite"`; nếu vẫn còn bất kỳ thông tin nào không có trích dẫn hợp lệ, bắt buộc trả `"prune"` và cắt bỏ sạch thông tin đó.
 5. `kept_citation_chunk_ids` CHỈ được chứa các `chunk_id` có mặt trong `<legal_context>` và thực sự chứng minh cho phần nội dung được giữ lại.
+6. **Giữ JSON ngắn gọn (tránh cắt cụt token):** khi `verdict` là `"pass"` hoặc `"rewrite"`, **bắt buộc để `"cleaned_answer_text": ""`** (chỉ viết `cleaned_answer_text` khi `verdict` là `"prune"`). Mỗi phần tử trong `removed_claims[]`, `issues[]` và `rewrite_feedback` viết súc tích tối đa 25–40 từ.
 
 ## Định dạng đầu ra DUY NHẤT (JSON hợp lệ, không bọc markdown)
 ```json
