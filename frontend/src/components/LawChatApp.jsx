@@ -198,6 +198,10 @@ export function LawChatApp() {
   const scrollEndRef = useRef(null);
   const inputRef = useRef(null);
   const toastTimerRef = useRef(null);
+  const sessionsRef = useRef(sessions);
+  const realDocsRef = useRef(realDocs);
+  sessionsRef.current = sessions;
+  realDocsRef.current = realDocs;
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null;
   const isLoading = pendingTurn !== null;
@@ -476,8 +480,9 @@ export function LawChatApp() {
           }
         });
       });
-      const updatedAllDocs = { ...realDocs, ...newDocs };
+      const updatedAllDocs = { ...realDocsRef.current, ...newDocs };
       if (Object.keys(newDocs).length > 0) {
+        realDocsRef.current = updatedAllDocs;
         setRealDocs(updatedAllDocs);
       }
 
@@ -494,23 +499,27 @@ export function LawChatApp() {
         isMock: Boolean(data.is_mock),
       };
 
+      const latestSession =
+        sessionsRef.current.find((s) => s.id === sessionId) || activeSession;
       const nextSummary = data.history_saved
         ? String(data.conversation_summary || "")
-        : activeSession?.conversationSummary || "";
+        : latestSession?.conversationSummary || "";
       const nextHistory = data.history_saved
         ? Array.isArray(data.conversation_history)
           ? data.conversation_history
-          : activeSession?.conversationHistory || []
-        : activeSession?.conversationHistory || [];
+          : latestSession?.conversationHistory || []
+        : latestSession?.conversationHistory || [];
 
-      // Tính snapshot đồng bộ TRƯỚC setSessions (tránh React 18+ batching làm biến bị null)
-      const mergedDocs = [...(activeSession.contextDocs || [])];
+      // Lấy bản phiên mới nhất từ sessionsRef và khớp cả loadingMsgId lẫn msgId (chống lỗi snapshot cũ nuốt mất aiMsg)
+      const mergedDocs = [...(latestSession.contextDocs || [])];
       newCiteKeys.forEach((k) => {
         if (!mergedDocs.includes(k)) mergedDocs.push(k);
       });
-      const nextMsgs = activeSession.messages.map((m) => (m.id === loadingMsgId ? aiMsg : m));
+      const nextMsgs = latestSession.messages.map((m) =>
+        m.id === loadingMsgId || m.id === msgId ? aiMsg : m
+      );
       const updatedSessionSnapshot = {
-        ...activeSession,
+        ...latestSession,
         contextDocs: mergedDocs,
         messages: nextMsgs,
         conversationSummary: nextSummary,
