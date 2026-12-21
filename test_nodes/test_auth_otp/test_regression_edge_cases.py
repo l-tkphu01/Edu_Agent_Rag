@@ -17,6 +17,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from pathlib import Path
 from typing import Any
+from unittest import mock
 import http.client
 import http.server
 import json
@@ -44,7 +45,9 @@ class _TestEnv:
         """Khởi tạo SessionStore, AuthService giả lập mailer và ThreadingHTTPServer cổng ngẫu nhiên."""
         self.sent: list[tuple[str, str]] = []
         self.db_file = Path(tmp_dir) / "regression.sqlite3"
-        self.store = SessionStore(db_url="", sqlite_path=self.db_file, ttl_days=30)
+        # Cô lập bộ test hồi quy trên SQLite tạm để không ghi dữ liệu thử vào Supabase thật
+        with mock.patch.dict(os.environ, {"SUPABASE_DB_URL": "", "DATABASE_URL": ""}, clear=False):
+            self.store = SessionStore(db_url="", sqlite_path=self.db_file, ttl_days=30)
 
         def _mailer(email: str, full_name: str, otp_code: str, purpose: str) -> None:
             """Ghi lại mã OTP vừa gửi để kiểm thử xác thực."""

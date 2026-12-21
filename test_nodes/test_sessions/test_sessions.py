@@ -11,6 +11,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from pathlib import Path
 from typing import Any
+from unittest import mock
 import http.server
 import json
 import sqlite3
@@ -176,7 +177,9 @@ def test_tc03_ttl_30_days_and_user_isolation() -> None:
     """TC-03: Tự động xóa phiên quá 30 ngày không hoạt động và cô lập tuyệt đối theo user_id."""
     with tempfile.TemporaryDirectory() as tmp:
         db_file = Path(tmp) / "sessions.sqlite3"
-        store = SessionStore(db_url="", sqlite_path=db_file, ttl_days=30)
+        # Tắt tạm biến SUPABASE_DB_URL để TC-03 kiểm chứng trên SQLite cục bộ, không đụng DB thật
+        with mock.patch.dict(os.environ, {"SUPABASE_DB_URL": "", "DATABASE_URL": ""}, clear=False):
+            store = SessionStore(db_url="", sqlite_path=db_file, ttl_days=30)
         assert store.ttl_days == 30
         assert store.status_info()["retention_days"] == 30
 

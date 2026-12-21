@@ -33,7 +33,9 @@ from session_store import SessionStore
 def _tao_dich_vu_test(tmp_dir: str, sent_mails: list[dict[str, str]]) -> tuple[SessionStore, AuthService, Path]:
     """Khởi tạo SessionStore SQLite tạm và AuthService dùng mock mailer_fn ghi lại OTP."""
     db_file = Path(tmp_dir) / "auth_test.sqlite3"
-    store = SessionStore(db_url="", sqlite_path=db_file, ttl_days=30)
+    # Tắt tạm biến SUPABASE_DB_URL để test đơn vị luôn chạy trên SQLite tạm, không ghi đè DB thật
+    with mock.patch.dict(os.environ, {"SUPABASE_DB_URL": "", "DATABASE_URL": ""}, clear=False):
+        store = SessionStore(db_url="", sqlite_path=db_file, ttl_days=30)
 
     def _mock_mailer(to_email: str, full_name: str, otp_code: str, purpose: str) -> None:
         """Lưu lại email OTP giả lập để test đối chiếu mã thật."""
@@ -56,7 +58,9 @@ def test_tc01_hash_validation_and_smtp_guard() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         db_file = Path(tmp) / "no_smtp.sqlite3"
-        store = SessionStore(db_url="", sqlite_path=db_file)
+        # Cô lập test khỏi SUPABASE_DB_URL thật trong .env
+        with mock.patch.dict(os.environ, {"SUPABASE_DB_URL": "", "DATABASE_URL": ""}, clear=False):
+            store = SessionStore(db_url="", sqlite_path=db_file)
         # Dùng SmtpMailer rỗng để mô phỏng chưa cấu hình SMTP trong .env
         with mock.patch.dict(os.environ, {"SMTP_HOST": "", "SMTP_USER": "", "SMTP_PASSWORD": ""}, clear=False):
             auth = AuthService(session_store=store, mailer=SmtpMailer(), otp_secret="k")
@@ -297,7 +301,9 @@ def test_tc05_http_end_to_end_and_sql_migration() -> None:
 
     sent: list[dict[str, str]] = []
     with tempfile.TemporaryDirectory() as tmp:
-        tmp_store = SessionStore(db_url="", sqlite_path=Path(tmp) / "http_sessions.sqlite3", ttl_days=30)
+        # Cô lập HTTP test khỏi SUPABASE_DB_URL thật trong .env
+        with mock.patch.dict(os.environ, {"SUPABASE_DB_URL": "", "DATABASE_URL": ""}, clear=False):
+            tmp_store = SessionStore(db_url="", sqlite_path=Path(tmp) / "http_sessions.sqlite3", ttl_days=30)
 
         def _mail_fn(to_email: str, full_name: str, otp_code: str, purpose: str) -> None:
             """Ghi lại OTP để xác thực qua HTTP endpoint."""
