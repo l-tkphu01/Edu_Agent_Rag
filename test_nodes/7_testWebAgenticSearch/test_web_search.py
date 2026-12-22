@@ -206,8 +206,34 @@ def test_tc07_http_web_search_endpoint() -> None:
         httpd.server_close()
 
 
+def test_tc08_legal_research_prompt_and_multiline_markers() -> None:
+    """TC-08: Prompt Node 7 đọc từ 7_nodeWebAgenticSearch.prompt.md đủ 3 phần chuyên viên pháp lý và giữ nguyên dòng + mốc [1][2]."""
+    mod = _load_node7()
+    cfg = mod.load_config()
+    assert float(cfg["model"]["temperature"]) == 0.0
+    assert int(cfg["model"]["max_tokens"]) >= 6144
+    prompt = mod.load_system_prompt()
+    assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in prompt
+    assert "PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT" in prompt
+    assert "PHẦN 3. TÓM LẠI" in prompt
+    assert "Trích dẫn nguyên văn" in prompt
+
+    multiline_raw = (
+        "**PHẦN 1. CĂN CỨ PHÁP LÝ**\n\n"
+        "1. Theo Điều 4 Nghị định 116/2020/NĐ-CP: [1]\n"
+        '"Sinh viên sư phạm được hỗ trợ 3,63 triệu đồng/tháng." [1][99]\n\n'
+        "**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n"
+        "- Áp dụng trực tiếp cho sinh viên sư phạm. [1][2]\n\n"
+        "**PHẦN 3. TÓM LẠI**\n"
+        "Mức hỗ trợ là 3,63 triệu đồng/tháng. [1][2]"
+    )
+    cleaned = mod._loc_moc_trich_dan_hop_le(multiline_raw, total_sources=2)
+    assert "\n\n**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n" in cleaned
+    assert "[1]" in cleaned and "[2]" in cleaned and "[99]" not in cleaned
+
+
 def main() -> int:
-    """Chạy toàn bộ 7 ca kiểm thử cho Node 7 Perplexity Search API."""
+    """Chạy toàn bộ 8 ca kiểm thử cho Node 7 Perplexity Search API."""
     cases = [
         ("TC-01", "Cấu hình khóa đúng 5 domain & URL https an toàn", test_tc01_config_exact_five_domains),
         ("TC-02", "Luôn nối hậu tố [MỚI NHẤT] đúng 1 lần", test_tc02_append_latest_tag),
@@ -216,6 +242,7 @@ def main() -> int:
         ("TC-05", "Chống LLM bịa URL & nhắc đối chiếu vbpl.vn", test_tc05_anti_hallucinated_citations_and_reference_warning),
         ("TC-06", "LangGraph StateGraph partial update", test_tc06_langgraph_node_partial_update),
         ("TC-07", "HTTP /api/chat/web-search (400/503/200)", test_tc07_http_web_search_endpoint),
+        ("TC-08", "Prompt chuyên viên pháp lý 3 phần & giữ xuống dòng + mốc [1][2]", test_tc08_legal_research_prompt_and_multiline_markers),
     ]
     failed = 0
     # Duyệt lần lượt từng ca kiểm thử và in kết quả PASS/FAIL
