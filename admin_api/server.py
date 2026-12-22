@@ -257,28 +257,141 @@ def _chuan_hoa_ten_file_md(raw_name: str, so_hieu: str) -> str:
     return ten_sach
 
 
+def _tu_trich_metadata_tu_markdown(
+    noi_dung: str,
+    filename: str = "",
+    today_iso: str = "",
+) -> dict[str, str]:
+    """Tự nhận diện so_hieu, loai_van_ban, ten_van_ban và ngay_ban_hanh (YYYY-MM-DD) từ nội dung OCR/Markdown."""
+    dau = noi_dung[:3000]
+    cuoi = noi_dung[-2000:] if len(noi_dung) > 2000 else noi_dung
+
+    # 1. Số hiệu văn bản (ưu tiên trong nội dung đầu trang 1, sau đó đến tên file)
+    so_hieu = ""
+    khop_sh = re.search(
+        r"\b(\d{1,3}/(?:\d{4}/)?(?:QH\d{1,2}|NĐ-CP|ND-CP|NQ-CP|NQ-QH\d{1,2}|NQ-UBTVQH\d{1,2}|TT-[A-ZĐ]{2,10}|TTLT-[A-ZĐ\-]{3,15}|QĐ-TTg|QD-TTg|VBHN-[A-ZĐ\-]{2,12}))\b",
+        dau,
+        flags=re.IGNORECASE,
+    )
+    if khop_sh:
+        so_hieu = khop_sh.group(1).strip().upper().replace("ND-CP", "NĐ-CP").replace("QD-TTG", "QĐ-TTg").replace("TT-BGDDT", "TT-BGDĐT")
+    elif filename:
+        stem = Path(filename).stem
+        khop_fn = re.search(r"(\d{1,3})-(\d{4})-([A-Za-z]+(?:-[A-Za-z]+)?)", stem)
+        if khop_fn:
+            loai_fn = khop_fn.group(3).upper().replace("ND-CP", "NĐ-CP").replace("QD-TTG", "QĐ-TTg").replace("TT-BGDDT", "TT-BGDĐT")
+            so_hieu = f"{khop_fn.group(1)}/{khop_fn.group(2)}/{loai_fn}"
+        else:
+            khop_vbhn = re.search(r"(\d{1,3})-(VBHN-[A-Za-z]+)", stem, flags=re.IGNORECASE)
+            if khop_vbhn:
+                so_hieu = f"{khop_vbhn.group(1)}/{khop_vbhn.group(2).upper().replace('BGDDT', 'BGDĐT')}"
+            else:
+                so_hieu = stem
+    if not so_hieu:
+        so_hieu = "VAN-BAN-MOI"
+
+    # 2. Ngày ban hành YYYY-MM-DD (tìm 'ngày DD tháng MM năm YYYY' ở đầu trang 1, rồi ở cuối văn bản)
+    ngay_iso = ""
+    for vung in (dau, cuoi):
+        khop_ngay = re.search(
+            r"ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})",
+            vung,
+            flags=re.IGNORECASE,
+        )
+        if khop_ngay:
+            dd, mm, yyyy = int(khop_ngay.group(1)), int(khop_ngay.group(2)), int(khop_ngay.group(3))
+            if 1 <= mm <= 12 and 1 <= dd <= 31:
+                ngay_iso = f"{yyyy:04d}-{mm:02d}-{dd:02d}"
+                break
+    if not ngay_iso:
+        ngay_iso = today_iso or datetime.now(_VN_TZ).strftime("%Y-%m-%d")
+
+    # 3. Loại văn bản & Tên văn bản (từ dòng tiêu đề ngay sau NGHỊ ĐỊNH / NGHỊ QUYẾT / THÔNG TƯ / LUẬT / QUYẾT ĐỊNH)
+    loai_vb = ""
+    ten_vb = ""
+    dong_list = [d.strip() for d in dau.splitlines() if d.strip() and not d.strip().startswith("<!--")]
+    loai_map = [
+        ("VĂN BẢN HỢP NHẤT", "Văn bản hợp nhất"),
+        ("NGHỊ QUYẾT", "Nghị quyết"),
+        ("NGHỊ ĐỊNH", "Nghị định"),
+        ("THÔNG TƯ LIÊN TỊCH", "Thông tư liên tịch"),
+        ("THÔNG TƯ", "Thông tư"),
+        ("QUYẾT ĐỊNH", "Quyết định"),
+        ("LUẬT", "Luật"),
+    ]
+    dung_re = re.compile(r"^(Căn cứ|QUỐC HỘI|CHÍNH PHỦ|BỘ TRƯỞNG|QUYẾT NGHỊ|QUYẾT ĐỊNH:|Chương\b|#{1,3}\s*Điều\b|Điều\s+\d)", re.IGNORECASE)
+    for idx, dong in enumerate(dong_list[:35]):
+        upper_d = dong.upper()
+        matched_label = ""
+        for pat, label in loai_map:
+            if pat in upper_d and len(dong) <= 180 and not dong.lower().startswith("căn cứ"):
+                matched_label = label
+                break
+        if matched_label:
+            loai_vb = matched_label
+            # Gom tối đa 4 dòng mô tả tên văn bản ngay bên dưới tiêu đề loại văn bản
+            ten_parts: list[str] = []
+            for j in range(idx + 1, min(idx + 6, len(dong_list))):
+                cand = dong_list[j]
+                if dung_re.match(cand):
+                    break
+                ten_parts.append(cand)
+                if len(" ".join(ten_parts)) >= 220:
+                    break
+            if ten_parts:
+                ten_vb = re.sub(r"\s+", " ", " ".join(ten_parts)).strip(" .,:;")
+            break
+
+    if not ten_vb:
+        ten_vb = f"{loai_vb} {so_hieu}".strip() if loai_vb else so_hieu
+
+    return {
+        "so_hieu": so_hieu,
+        "loai_van_ban": loai_vb,
+        "ten_van_ban": ten_vb[:260],
+        "ngay_ban_hanh": ngay_iso,
+    }
+
+
 def _dam_bao_frontmatter_markdown(
     markdown_text: str,
     so_hieu: str,
     original_law_name: str,
     effective_date: str,
+    filename: str = "",
+    today_iso: str = "",
 ) -> str:
-    """Nếu nội dung dán vào chưa có YAML frontmatter, tự ghép header tối thiểu để legal_chunker nhận diện chuẩn."""
+    """Bảo đảm Markdown luôn có YAML frontmatter hợp lệ (tự trích metadata từ OCR nếu admin để trống)."""
     noi_dung = markdown_text.lstrip("\ufeff").strip()
-    if noi_dung.startswith("---"):
-        return noi_dung + "\n"
+    # Nếu đã có khối YAML frontmatter thật sự hợp lệ (không phải ---\n--- rỗng) thì giữ nguyên
+    khop_cu = re.match(r"^---\s*\n(.*?)\n---\s*\n", noi_dung, flags=re.DOTALL)
+    if khop_cu:
+        try:
+            fm_cu = yaml.safe_load(khop_cu.group(1))
+            if isinstance(fm_cu, dict) and fm_cu.get("so_hieu") and fm_cu.get("ngay_ban_hanh"):
+                return noi_dung + "\n"
+        except Exception:
+            pass
+        # Nếu frontmatter cũ bị rỗng hoặc thiếu trường -> gỡ phần --- ... --- cũ để tạo lại chuẩn
+        noi_dung = noi_dung[khop_cu.end() :].lstrip()
 
-    dong_fm: list[str] = ["---"]
-    if so_hieu:
-        dong_fm.append(f'so_hieu: "{so_hieu}"')
-    if original_law_name:
-        dong_fm.append(f'ten_van_ban: "{original_law_name}"')
-    if effective_date:
-        dong_fm.append(f'ngay_ban_hanh: "{effective_date}"')
-    dong_fm.append("---")
-    dong_fm.append("")
-    dong_fm.append(noi_dung)
-    return "\n".join(dong_fm) + "\n"
+    tu_trich = _tu_trich_metadata_tu_markdown(noi_dung, filename=filename, today_iso=today_iso)
+    eff_so_hieu = so_hieu.strip() or tu_trich["so_hieu"]
+    eff_ten_vb = original_law_name.strip() or tu_trich["ten_van_ban"]
+    eff_ngay = effective_date.strip() or tu_trich["ngay_ban_hanh"]
+
+    fm_dict: dict[str, str] = {
+        "so_hieu": eff_so_hieu,
+        "ten_van_ban": eff_ten_vb,
+        "ngay_ban_hanh": eff_ngay,
+    }
+    if tu_trich.get("loai_van_ban"):
+        fm_dict["loai_van_ban"] = tu_trich["loai_van_ban"]
+    if effective_date.strip():
+        fm_dict["ngay_hieu_luc"] = effective_date.strip()
+
+    yaml_str = yaml.safe_dump(fm_dict, allow_unicode=True, sort_keys=False).strip()
+    return f"---\n{yaml_str}\n---\n\n{noi_dung}\n"
 
 
 def _doc_pending_effective() -> list[dict[str, Any]]:
@@ -2083,7 +2196,14 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         UPLOADED_DOCS_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(_VN_TZ).strftime("%Y%m%d_%H%M%S")
         md_path = UPLOADED_DOCS_DIR / f"{stamp}_{filename}"
-        noi_dung_chuan = _dam_bao_frontmatter_markdown(markdown_text, so_hieu, original_law_name, effective_date)
+        noi_dung_chuan = _dam_bao_frontmatter_markdown(
+            markdown_text,
+            so_hieu,
+            original_law_name,
+            effective_date,
+            filename=filename,
+            today_iso=today_iso,
+        )
         md_path.write_text(noi_dung_chuan, encoding="utf-8")
 
         store = _tao_qdrant_store_that()
