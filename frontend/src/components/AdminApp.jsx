@@ -1135,7 +1135,7 @@ export function AdminApp({ onOpenChat }) {
                         <div className="ocr-progress-bar">
                           <span>
                             Đang chạy OCR PDF-To-Text → trích xuất Markdown
-                            {ocrAutoAnalyze ? " → phân tích Agentic DeepSeek" : ""}… (PDF scan nhiều trang có thể mất 15–90 giây)
+                            {ocrAutoAnalyze ? " → phân tích Agentic DeepSeek" : ""}… (PDF scan dài 30+ trang chạy VietOCR trên CPU thường mất ~5–8 phút; chọn Tesseract + Nhanh nếu muốn nhanh hơn)
                           </span>
                         </div>
                       )}
