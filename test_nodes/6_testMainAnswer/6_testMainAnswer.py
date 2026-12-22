@@ -473,8 +473,8 @@ class MainAnswerNodeTester(BaseNodeTester):
             assert "<!-- SECTION:" not in p_file.read_text(encoding="utf-8")
         main_p = prompts["MAIN"]
         assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in main_p
-        assert "PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT" in main_p
-        assert "PHẦN 3. TÓM LẠI" in main_p
+        assert "PHẦN 2. TÓM LẠI" in main_p
+        assert "PHẦN 3. TÓM LẠI" not in main_p
         assert "Trích dẫn nguyên văn" in main_p
 
         seen_main_msgs: list[str] = []
@@ -488,10 +488,8 @@ class MainAnswerNodeTester(BaseNodeTester):
                         "**PHẦN 1. CĂN CỨ PHÁP LÝ**\n\n"
                         "1. Theo Khoản 4 Điều 85 Luật Giáo dục (72/VBHN-VPQH):\n"
                         "\"hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học\"\n\n"
-                        "**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n"
-                        "- Theo Khoản 4 Điều 85 (72/VBHN-VPQH), sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí.\n\n"
-                        "**PHẦN 3. TÓM LẠI**\n"
-                        "Sinh viên sư phạm thuộc diện được hỗ trợ học phí và chi phí sinh hoạt theo quy định nêu trên."
+                        "**PHẦN 2. TÓM LẠI**\n"
+                        "Sinh viên sư phạm thuộc diện được hỗ trợ tiền đóng học phí và chi phí sinh hoạt theo Khoản 4 Điều 85 (72/VBHN-VPQH)."
                     ),
                     "citations": [
                         {
@@ -547,7 +545,7 @@ class MainAnswerNodeTester(BaseNodeTester):
             ("TC-12 Agent Kiểm duyệt 'rewrite' tối đa 1 lần", self.run_tc12_verifier_rewrite_capped_at_once),
             ("TC-13 Verifier lỗi báo trung thực + lưu JSON an toàn", self.run_tc13_verifier_error_honest_and_json_save),
             ("TC-14 Offset quote xuyên dấu câu biên & cấu hình Verifier (BUG-01/02)", self.run_tc14_quote_offset_with_boundary_punctuation),
-            ("TC-15 Prompt chuyên viên pháp lý 3 phần & truyền đủ user_query_list + context", self.run_tc15_legal_research_prompt_and_full_context_passing),
+            ("TC-15 Prompt chuyên viên pháp lý 2 phần & truyền đủ user_query_list + context", self.run_tc15_legal_research_prompt_and_full_context_passing),
         ]
         passed = 0
         for ten, fn in cases:
