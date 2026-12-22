@@ -102,6 +102,8 @@ class Node6State(TypedDict, total=False):
     """Schema State chuẩn LangGraph cho Node 6 (raw_answer_items dùng reducer có reset chống H1)."""
 
     task_retrieval_results: list[dict[str, Any]]
+    sub_queries: list[str]
+    conversation_summary: str
     session_id: str
     turn_id: str
     expected_task_count: int
@@ -663,13 +665,25 @@ def _goi_main_llm(
     rewrite_feedback: str = "",
     previous_draft: str = "",
     llm_runner: Callable[..., Any] | None = None,
+    user_query_list: list[str] | None = None,
+    conversation_summary: str = "",
 ) -> dict[str, Any]:
-    """Bước 6b: Gọi Main LLM (OpenRouter DeepSeek) trả lời 1 câu hỏi và hậu kiểm Python lớp 1."""
+    """Bước 6b: Gọi Main LLM (OpenRouter DeepSeek) trả lời 1 câu hỏi kèm ngữ cảnh đầy đủ và hậu kiểm Python lớp 1."""
     limits = cfg.get("limits") or {}
-    human_parts = [
+    human_parts: list[str] = [
         f"<user_question>\n{_thoat_the_xml_gia(q_main)}\n</user_question>",
-        legal_xml,
     ]
+    # Đính kèm danh sách câu hỏi cùng lượt (chỉ khi có >= 2 câu) để LLM nắm mạch hỏi nhưng vẫn tập trung đúng <user_question>
+    ds_cau_sach = [str(q).strip() for q in (user_query_list or []) if str(q or "").strip()]
+    if len(ds_cau_sach) >= 2:
+        dong_list = "\n".join(f"{i}. {_thoat_the_xml_gia(q)}" for i, q in enumerate(ds_cau_sach, start=1))
+        human_parts.append(f"<user_query_list>\n{dong_list}\n</user_query_list>")
+    # Đính kèm tóm tắt hội thoại lượt trước (nếu có) để không đứt ngữ cảnh đối tượng/tình huống
+    tom_tat_sach = normalize_vn_text(conversation_summary).strip()
+    if tom_tat_sach:
+        # Cú pháp [:1800] giữ giới hạn tóm tắt gọn tránh phình ngữ cảnh
+        human_parts.append(f"<conversation_context>\n{_thoat_the_xml_gia(tom_tat_sach[:1800])}\n</conversation_context>")
+    human_parts.append(legal_xml)
     if rewrite_feedback:
         human_parts.append(f"<previous_draft>\n{_thoat_the_xml_gia(previous_draft)}\n</previous_draft>")
         human_parts.append(
@@ -1195,6 +1209,8 @@ def tra_loi_va_kiem_duyet_mot_task(
     cfg: dict[str, Any] | None = None,
     prompts: dict[str, str] | None = None,
     llm_runner: Callable[..., Any] | None = None,
+    user_query_list: list[str] | None = None,
+    conversation_summary: str = "",
 ) -> dict[str, Any]:
     """Chạy độc lập nhánh Biểu mẫu (nếu intent=='form_template') hoặc Main LLM + Kiểm duyệt 6b2 (luật) cho 1 Qi."""
     start = time.perf_counter()
@@ -1277,9 +1293,17 @@ def tra_loi_va_kiem_duyet_mot_task(
         max_rewrites = max(0, parse_int_safe(limits.get("max_rewrite_attempts"), 1))
         verifier_enabled = bool((cfg.get("verifier_model") or {}).get("enabled", True))
 
-        # Bước 6b: Gọi Main LLM lần đầu
+        # Bước 6b: Gọi Main LLM lần đầu (truyền đầy đủ <user_question>, <user_query_list>, <conversation_context> & <legal_context>)
         draft = _goi_main_llm(
-            task_id, q_main, parent_chunks, legal_xml, prompts, cfg, llm_runner=llm_runner
+            task_id,
+            q_main,
+            parent_chunks,
+            legal_xml,
+            prompts,
+            cfg,
+            llm_runner=llm_runner,
+            user_query_list=user_query_list,
+            conversation_summary=conversation_summary,
         )
         all_dropped = list(draft["dropped_ids"])
         main_fallback = draft["fallback"]
@@ -1345,6 +1369,8 @@ def tra_loi_va_kiem_duyet_mot_task(
                     rewrite_feedback=feedback_txt,
                     previous_draft=draft["answer_text"],
                     llm_runner=llm_runner,
+                    user_query_list=user_query_list,
+                    conversation_summary=conversation_summary,
                 )
                 all_dropped.extend(draft_2["dropped_ids"])
                 main_fallback = main_fallback or draft_2["fallback"]
@@ -1722,15 +1748,40 @@ def run_node(state: dict[str, Any], llm_runner: Callable[..., Any] | None = None
             "node6_meta": _kiem_tra_gate_va_meta([], [], start),
         }
 
+    # Trích danh sách câu hỏi cùng lượt (chỉ khi state truyền sub_queries từ Node 1/UI1) và tóm tắt hội thoại
+    raw_subs = state.get("sub_queries") or []
+    user_query_list = [str(q).strip() for q in raw_subs if str(q or "").strip()]
+    conv_summary = str(state.get("conversation_summary") or "").strip()
+
     max_workers = max(1, parse_int_safe((cfg.get("limits") or {}).get("max_workers"), 5))
     ket_qua: list[dict[str, Any]] = []
     if len(tasks) == 1:
-        ket_qua.append(tra_loi_va_kiem_duyet_mot_task(tasks[0], cfg=cfg, prompts=prompts, llm_runner=llm_runner))
+        ket_qua.append(
+            tra_loi_va_kiem_duyet_mot_task(
+                tasks[0],
+                cfg=cfg,
+                prompts=prompts,
+                llm_runner=llm_runner,
+                user_query_list=user_query_list,
+                conversation_summary=conv_summary,
+            )
+        )
     else:
         so_luong = min(max_workers, len(tasks))
         with ThreadPoolExecutor(max_workers=so_luong) as pool:
             # List comprehension chạy song song từng cặp Main + Kiểm duyệt cho mỗi câu Qi
-            futures = [pool.submit(tra_loi_va_kiem_duyet_mot_task, t, cfg, prompts, llm_runner) for t in tasks]
+            futures = [
+                pool.submit(
+                    tra_loi_va_kiem_duyet_mot_task,
+                    t,
+                    cfg,
+                    prompts,
+                    llm_runner,
+                    user_query_list,
+                    conv_summary,
+                )
+                for t in tasks
+            ]
             for fut in futures:
                 ket_qua.append(fut.result())
 
@@ -1772,12 +1823,30 @@ def build_node6_graph(checkpointer: Any = None, llm_runner: Callable[..., Any] |
         tasks = state.get("task_retrieval_results") or []
         if not tasks:
             return "6c_checkAllDoneAndSummarize"
-        # List comprehension tạo đúng 1 nhánh Send() cho từng câu hỏi
-        return [Send("6b_answerAndVerifyTask", {"task_res": t}) for t in tasks]
+        raw_subs = state.get("sub_queries") or []
+        user_query_list = [str(q).strip() for q in raw_subs if str(q or "").strip()]
+        conv_summary = str(state.get("conversation_summary") or "").strip()
+        # List comprehension tạo đúng 1 nhánh Send() cho từng câu hỏi kèm ngữ cảnh danh sách và hội thoại
+        return [
+            Send(
+                "6b_answerAndVerifyTask",
+                {
+                    "task_res": t,
+                    "user_query_list": user_query_list,
+                    "conversation_summary": conv_summary,
+                },
+            )
+            for t in tasks
+        ]
 
     def _answer_and_verify_node(payload: dict[str, Any]) -> dict[str, Any]:
         """Bước 6b + 6b2: Trả lời và kiểm duyệt độc lập đúng 1 câu Qi."""
-        kq = tra_loi_va_kiem_duyet_mot_task(payload["task_res"], llm_runner=llm_runner)
+        kq = tra_loi_va_kiem_duyet_mot_task(
+            payload["task_res"],
+            llm_runner=llm_runner,
+            user_query_list=payload.get("user_query_list"),
+            conversation_summary=str(payload.get("conversation_summary") or ""),
+        )
         return {"raw_answer_items": [kq]}
 
     def _gate_and_summarize_node(state: Node6State) -> dict[str, Any]:
