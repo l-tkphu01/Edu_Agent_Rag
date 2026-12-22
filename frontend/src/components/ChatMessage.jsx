@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { getCitationKey } from "../services/pipelineApi";
+import React, { useEffect, useRef, useState } from "react";
+import { getCitationKey, submitChatFeedback } from "../services/pipelineApi";
 import {
   AlertTriangleIcon,
   ChevronLeftIcon,
@@ -42,8 +42,45 @@ function TaskStepper({ total, index, onChange }) {
   );
 }
 
+function buildLocalChunksSnapshot(citations = [], docMap = {}) {
+  return (citations || []).map((cite) => {
+    const citeKey = getCitationKey(cite);
+    const doc = docMap[citeKey] || {};
+    return {
+      chunk_id: cite.chunk_id || doc.chunkId || "",
+      law_name: cite.law_name || cite.original_law_name || doc.docName || "",
+      doc_code: cite.doc_code || doc.docCode || "",
+      article: cite.article || cite.law_clause_title || doc.article || "",
+      clause: cite.clause || "",
+      point: cite.point || "",
+      short_label: doc.shortLabel || cite.short_label || cite.chunk_id || "",
+      status: cite.status || doc.status || "",
+      source_stage: cite.source_stage || doc.sourceStage || "",
+      quote_snippet: cite.quote_snippet || doc.quoteSnippet || "",
+      parent_text: cite.parent_text || doc.parentText || "",
+      public_source_path: cite.public_source_path || "",
+      source_url: cite.source_url || doc.sourceUrl || "",
+    };
+  });
+}
+
+function buildWebSourcesSnapshot(sources = []) {
+  return (sources || []).map((src) => ({
+    title: src.title || "",
+    url: src.url || "",
+    domain: src.domain || "",
+    snippet: src.snippet || src.excerpt || "",
+    tier: src.tier || src.source_tier || "",
+    tier_label: src.tier_label || src.source_label || "",
+  }));
+}
+
+const MAX_REPORT_COMMENT_CHARS = 500;
+
 export function ChatMessage({
   message,
+  sessionId = "",
+  accessToken = "",
   docMap = {},
   activeCiteId,
   refOpen,
@@ -54,11 +91,150 @@ export function ChatMessage({
   onCancelReview,
   onRunWebSearch,
   onRetryError,
-  onNotify,
 }) {
   const [taskIdx, setTaskIdx] = useState(0);
   const [taskFeedback, setTaskFeedback] = useState({});
+  const [reportState, setReportState] = useState({});
   const [webSelectOpen, setWebSelectOpen] = useState(false);
+  const fadeTimersRef = useRef([]);
+
+  useEffect(() => {
+    return () => {
+      fadeTimersRef.current.forEach((tid) => clearTimeout(tid));
+      fadeTimersRef.current = [];
+    };
+  }, []);
+
+  const markHelpful = (activeItem, sourceMode) => {
+    const taskId = activeItem?.task_id;
+    if (!taskId || taskFeedback[taskId]?.liked) return;
+    setTaskFeedback((prev) => ({
+      ...prev,
+      [taskId]: { ...prev[taskId], liked: true, phase: "shown" },
+    }));
+    const tFade = setTimeout(() => {
+      setTaskFeedback((prev) => ({
+        ...prev,
+        [taskId]: { ...prev[taskId], liked: true, phase: "fading" },
+      }));
+    }, 1100);
+    const tHide = setTimeout(() => {
+      setTaskFeedback((prev) => ({
+        ...prev,
+        [taskId]: { ...prev[taskId], liked: true, phase: "hidden" },
+      }));
+    }, 1750);
+    fadeTimersRef.current.push(tFade, tHide);
+
+    const extractedChunks =
+      sourceMode === "web"
+        ? buildWebSourcesSnapshot(activeItem.sources || [])
+        : buildLocalChunksSnapshot(activeItem.citations || [], docMap);
+
+    // Lưu đánh giá Hữu ích ngầm vào CSDL để Admin xem (không hiện toast theo yêu cầu)
+    submitChatFeedback({
+      feedbackType: "helpful",
+      sourceMode,
+      question: activeItem.q_main || "",
+      answerText: activeItem.answer_text || "",
+      extractedChunks,
+      sessionId,
+      turnId: message.id || "",
+      taskId,
+      accessToken,
+    }).catch(() => {});
+  };
+
+  const toggleReportForm = (taskId) => {
+    if (!taskId) return;
+    setReportState((prev) => {
+      const cur = prev[taskId] || { open: false, comment: "", submitting: false, submitted: false, error: "" };
+      if (cur.submitted) return prev;
+      return {
+        ...prev,
+        [taskId]: { ...cur, open: !cur.open, error: "" },
+      };
+    });
+  };
+
+  const updateReportComment = (taskId, value) => {
+    const trimmed = String(value || "").slice(0, MAX_REPORT_COMMENT_CHARS);
+    setReportState((prev) => ({
+      ...prev,
+      [taskId]: {
+        ...(prev[taskId] || { open: true, submitting: false, submitted: false, error: "" }),
+        comment: trimmed,
+        error: "",
+      },
+    }));
+  };
+
+  const submitReport = async (activeItem, sourceMode) => {
+    const taskId = activeItem?.task_id;
+    if (!taskId) return;
+    const cur = reportState[taskId] || { comment: "", submitting: false, submitted: false };
+    if (cur.submitting || cur.submitted) return;
+
+    setReportState((prev) => ({
+      ...prev,
+      [taskId]: { ...cur, open: true, submitting: true, error: "" },
+    }));
+
+    const extractedChunks =
+      sourceMode === "web"
+        ? buildWebSourcesSnapshot(activeItem.sources || [])
+        : buildLocalChunksSnapshot(activeItem.citations || [], docMap);
+
+    try {
+      await submitChatFeedback({
+        feedbackType: "inaccurate_report",
+        sourceMode,
+        question: activeItem.q_main || "",
+        answerText: activeItem.answer_text || "",
+        extractedChunks,
+        sessionId,
+        turnId: message.id || "",
+        taskId,
+        userComment: cur.comment || "",
+        accessToken,
+      });
+      setReportState((prev) => ({
+        ...prev,
+        [taskId]: {
+          open: false,
+          comment: "",
+          submitting: false,
+          submitted: true,
+          phase: "shown",
+          error: "",
+        },
+      }));
+      const tFade = setTimeout(() => {
+        setReportState((prev) => ({
+          ...prev,
+          [taskId]: { ...prev[taskId], phase: "fading" },
+        }));
+      }, 1100);
+      const tHide = setTimeout(() => {
+        setReportState((prev) => ({
+          ...prev,
+          [taskId]: { ...prev[taskId], phase: "hidden" },
+        }));
+      }, 1750);
+      fadeTimersRef.current.push(tFade, tHide);
+    } catch (err) {
+      setReportState((prev) => ({
+        ...prev,
+        [taskId]: {
+          ...cur,
+          open: true,
+          submitting: false,
+          submitted: false,
+          error: err.message || "Không gửi được góp ý, vui lòng thử lại.",
+        },
+      }));
+    }
+  };
 
   if (message.role === "user") {
     return <div className="msg-user">{message.text}</div>;
@@ -144,19 +320,18 @@ export function ChatMessage({
     const activeItem = items[safeIdx];
     if (!activeItem) return null;
 
-    const fb = taskFeedback[activeItem.task_id] || { liked: false };
-    const canLike = activeItem.status === "ok";
-
-    const handleMarkHelpful = () => {
-      const nextLiked = !fb.liked;
-      setTaskFeedback((prev) => ({
-        ...prev,
-        [activeItem.task_id]: { ...prev[activeItem.task_id], liked: nextLiked },
-      }));
-      if (nextLiked) {
-        onNotify?.(`Đã đánh giá hữu ích cho câu ${safeIdx + 1}`);
-      }
+    const fb = taskFeedback[activeItem.task_id] || { liked: false, phase: "idle" };
+    const rp = reportState[activeItem.task_id] || {
+      open: false,
+      comment: "",
+      submitting: false,
+      submitted: false,
+      phase: "idle",
+      error: "",
     };
+    const canLike = activeItem.status === "ok";
+    const showHelpfulBtn = fb.phase !== "hidden";
+    const showReportControl = !rp.submitted || rp.phase !== "hidden";
 
     return (
       <div className="msg-ai">
@@ -199,18 +374,81 @@ export function ChatMessage({
               </>
             )}
 
-            <div className="reply-feedback">
-              <div className="fb-actions">
-                <button
-                  type="button"
-                  className={`fb-btn fb-ghost ${fb.liked ? "is-done" : ""}`}
-                  disabled={!canLike}
-                  onClick={handleMarkHelpful}
-                >
-                  {fb.liked ? "Đã đánh giá hữu ích" : "Hữu ích"}
-                </button>
+            {canLike && (showHelpfulBtn || showReportControl) && (
+              <div className="reply-feedback">
+                <div className="fb-actions">
+                  {showHelpfulBtn && (
+                    <button
+                      type="button"
+                      className={`fb-btn fb-ghost ${fb.liked ? "is-done" : ""} ${
+                        fb.phase === "fading" ? "is-fading" : ""
+                      }`}
+                      disabled={!canLike || fb.liked}
+                      onClick={() => markHelpful(activeItem, "web")}
+                    >
+                      {fb.liked ? "Đã đánh dấu hữu ích" : "Hữu ích"}
+                    </button>
+                  )}
+                  {rp.submitted ? (
+                    rp.phase !== "hidden" && (
+                      <span
+                        className={`fb-report-done ${
+                          rp.phase === "fading" ? "is-fading" : ""
+                        }`}
+                      >
+                        Đã ghi nhận góp ý để quản trị viên rà soát
+                      </span>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      className={`fb-btn ${rp.open ? "is-web-active" : ""}`}
+                      onClick={() => toggleReportForm(activeItem.task_id)}
+                    >
+                      Góp ý
+                    </button>
+                  )}
+                </div>
+
+                {!rp.open && !rp.submitted && (
+                  <div className="fb-report-hint">
+                    Nếu thông tin chưa đúng vui lòng góp ý để chúng tôi rà soát lại
+                  </div>
+                )}
+
+                {rp.open && !rp.submitted && (
+                  <div className="fb-report-panel">
+                    <textarea
+                      className="fb-report-textarea"
+                      placeholder="Mô tả điểm chưa chính xác hoặc văn bản cần đối chiếu lại (không bắt buộc)..."
+                      value={rp.comment}
+                      onChange={(e) => updateReportComment(activeItem.task_id, e.target.value)}
+                    />
+                    {rp.error && <div className="fb-report-error">{rp.error}</div>}
+                    <div className="fb-report-foot">
+                      <div className="fb-actions">
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          disabled={rp.submitting}
+                          onClick={() => toggleReportForm(activeItem.task_id)}
+                        >
+                          Hủy
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-sm ok"
+                          disabled={rp.submitting}
+                          onClick={() => submitReport(activeItem, "web")}
+                        >
+                          {rp.submitting ? "Đang gửi…" : "Gửi góp ý"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
+            )}
           </div>
 
           {items.length > 1 && (
@@ -241,9 +479,18 @@ export function ChatMessage({
     const activeItem = items[safeIdx];
     if (!activeItem) return null;
 
-    const fb = taskFeedback[activeItem.task_id] || { liked: false };
+    const fb = taskFeedback[activeItem.task_id] || { liked: false, phase: "idle" };
+    const rp = reportState[activeItem.task_id] || {
+      open: false,
+      comment: "",
+      submitting: false,
+      submitted: false,
+      phase: "idle",
+      error: "",
+    };
     const citations = activeItem.citations || [];
     const canLike = activeItem.status === "ok" && activeItem.answer_status !== "error";
+    const showHelpfulBtn = fb.phase !== "hidden";
 
     const eligibleWebItems = items
       .filter((it) => it.status !== "skipped" && Boolean(String(it.q_main || "").trim()))
@@ -252,17 +499,6 @@ export function ChatMessage({
         q_main: String(it.q_main || "").trim(),
       }));
     const canWebSearch = eligibleWebItems.length > 0 && Boolean(onRunWebSearch);
-
-    const handleMarkCorrect = () => {
-      const nextLiked = !fb.liked;
-      setTaskFeedback((prev) => ({
-        ...prev,
-        [activeItem.task_id]: { ...prev[activeItem.task_id], liked: nextLiked },
-      }));
-      if (nextLiked) {
-        onNotify?.(`Đã đánh giá hữu ích cho câu ${safeIdx + 1}`);
-      }
-    };
 
     const handleConfirmWebSearchSelection = (selectedItems) => {
       if (!selectedItems.length || isBusy || !onRunWebSearch) return;
@@ -331,14 +567,18 @@ export function ChatMessage({
 
             <div className="reply-feedback">
               <div className="fb-actions">
-                <button
-                  type="button"
-                  className={`fb-btn fb-ghost ${fb.liked ? "is-done" : ""}`}
-                  disabled={!canLike}
-                  onClick={handleMarkCorrect}
-                >
-                  {fb.liked ? "Đã đánh giá hữu ích" : "Hữu ích"}
-                </button>
+                {showHelpfulBtn && (
+                  <button
+                    type="button"
+                    className={`fb-btn fb-ghost ${fb.liked ? "is-done" : ""} ${
+                      fb.phase === "fading" ? "is-fading" : ""
+                    }`}
+                    disabled={!canLike || fb.liked}
+                    onClick={() => markHelpful(activeItem, "local")}
+                  >
+                    {fb.liked ? "Đã đánh dấu hữu ích" : "Hữu ích"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`fb-btn ${webSelectOpen ? "is-web-active" : ""}`}
@@ -347,7 +587,65 @@ export function ChatMessage({
                 >
                   {webSelectOpen ? "Đóng chọn câu hỏi" : "Tra cứu sâu Internet"}
                 </button>
+                {canLike &&
+                  (rp.submitted ? (
+                    rp.phase !== "hidden" && (
+                      <span
+                        className={`fb-report-done ${
+                          rp.phase === "fading" ? "is-fading" : ""
+                        }`}
+                      >
+                        Đã ghi nhận góp ý để quản trị viên rà soát
+                      </span>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      className={`fb-btn ${rp.open ? "is-web-active" : ""}`}
+                      onClick={() => toggleReportForm(activeItem.task_id)}
+                    >
+                      Góp ý
+                    </button>
+                  ))}
               </div>
+
+              {canLike && !rp.open && !rp.submitted && (
+                <div className="fb-report-hint">
+                  Nếu thông tin chưa đúng vui lòng góp ý để chúng tôi rà soát lại
+                </div>
+              )}
+
+              {rp.open && !rp.submitted && (
+                <div className="fb-report-panel">
+                  <textarea
+                    className="fb-report-textarea"
+                    placeholder="Mô tả điểm chưa chính xác hoặc văn bản cần đối chiếu lại (không bắt buộc)..."
+                    value={rp.comment}
+                    onChange={(e) => updateReportComment(activeItem.task_id, e.target.value)}
+                  />
+                  {rp.error && <div className="fb-report-error">{rp.error}</div>}
+                  <div className="fb-report-foot">
+                    <div className="fb-actions">
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        disabled={rp.submitting}
+                        onClick={() => toggleReportForm(activeItem.task_id)}
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm ok"
+                        disabled={rp.submitting}
+                        onClick={() => submitReport(activeItem, "local")}
+                      >
+                        {rp.submitting ? "Đang gửi…" : "Gửi góp ý"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

@@ -154,3 +154,91 @@ export function runScheduledExpiries(todayIso) {
     body: JSON.stringify({ today_iso: todayIso }),
   });
 }
+
+export function fetchAdminFeedback({
+  type = "",
+  sourceMode = "",
+  reviewStatus = "",
+  q = "",
+  limit = 40,
+  offset = 0,
+} = {}) {
+  const params = new URLSearchParams();
+  if (type) params.set("type", type);
+  if (sourceMode) params.set("source_mode", sourceMode);
+  if (reviewStatus) params.set("review_status", reviewStatus);
+  if (q) params.set("q", q);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  return requestJson(`/admin/feedback?${params.toString()}`);
+}
+
+export function updateAdminFeedbackReview({ feedbackId, reviewStatus, adminNote = "" }) {
+  return requestJson("/admin/feedback/review", {
+    method: "POST",
+    body: JSON.stringify({
+      feedback_id: feedbackId,
+      review_status: reviewStatus,
+      admin_note: adminNote,
+    }),
+  });
+}
+
+export function deleteAdminFeedback(feedbackId) {
+  return requestJson(`/admin/feedback/${encodeURIComponent(feedbackId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchAdminOcrStatus() {
+  return requestJson("/admin/ocr/status");
+}
+
+export function uploadPdfForOcrAndAnalyze(payload) {
+  return requestJson("/admin/ingest/ocr-pdf", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePendingReviewChunk(payload) {
+  return requestJson("/admin/pending-reviews/chunk/update", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addPendingReviewChunk(payload) {
+  return requestJson("/admin/pending-reviews/chunk/add", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePendingReviewChunk(payload) {
+  return requestJson("/admin/pending-reviews/chunk/delete", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateQdrantChunk(payload) {
+  return requestJson("/admin/chunks/update", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addQdrantChunk(payload) {
+  return requestJson("/admin/chunks/add", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteQdrantChunk(payload) {
+  return requestJson("/admin/chunks/delete", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

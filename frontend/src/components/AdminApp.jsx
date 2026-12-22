@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  addPendingReviewChunk,
+  addQdrantChunk,
   adminLogin,
   adminLogout,
   adminMe,
   analyzeDocumentForIngest,
+  deleteAdminFeedback,
+  deletePendingReviewChunk,
+  deleteQdrantChunk,
   fetchAdminChunks,
+  fetchAdminFeedback,
   fetchAdminLogs,
+  fetchAdminOcrStatus,
   fetchAdminOverview,
   fetchPendingReviewDetail,
   fetchPendingReviews,
@@ -14,6 +21,10 @@ import {
   runScheduledExpiries,
   setAdminUnauthorizedHandler,
   submitIngestDecision,
+  updateAdminFeedbackReview,
+  updatePendingReviewChunk,
+  updateQdrantChunk,
+  uploadPdfForOcrAndAnalyze,
 } from "../services/adminApi";
 import { BrandBookIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, DocIcon, PlusIcon } from "./Icons";
 import { LegalMarkdownView } from "./LegalMarkdownView";
@@ -38,6 +49,15 @@ const EVENT_LABEL = {
   BATCH_CANCELLED: "Đã hủy lô",
   BATCH_ROLLBACK: "Hoàn tác",
   SCHEDULED_EXPIRY_RUN: "Chạy hẹn giờ",
+  CHUNK_ADDED: "Thêm chunk",
+  CHUNK_UPDATED: "Sửa chunk",
+  CHUNK_DELETED: "Xóa chunk",
+};
+
+const FEEDBACK_STATUS_LABEL = {
+  pending: "Chờ rà soát",
+  reviewed: "Đã rà soát",
+  resolved: "Đã xử lý",
 };
 
 function todayIsoVN() {
@@ -64,13 +84,45 @@ export function AdminApp({ onOpenChat }) {
   const [selectedSessionId, setSelectedSessionId] = useState("");
   const [reviewDetail, setReviewDetail] = useState(null);
 
-  // Form nạp văn bản mới
+  // Form nạp văn bản mới (hỗ trợ cả PDF gốc qua OCR DocExtract lẫn Markdown .md)
+  const [ingestMode, setIngestMode] = useState("pdf");
+  const [ocrStatus, setOcrStatus] = useState(null);
+  const [pdfFile, setPdfFile] = useState(null);
+  const [ocrEngine, setOcrEngine] = useState("auto");
+  const [ocrMode, setOcrMode] = useState("balanced");
+  const [ocrAutoAnalyze, setOcrAutoAnalyze] = useState(true);
+  const [ocrRunning, setOcrRunning] = useState(false);
+  const [ocrSummary, setOcrSummary] = useState(null);
+
   const [filename, setFilename] = useState("");
   const [soHieu, setSoHieu] = useState("");
   const [lawName, setLawName] = useState("");
   const [effectiveDate, setEffectiveDate] = useState("");
   const [markdownText, setMarkdownText] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
+
+  // Chỉnh sửa / thêm / xóa chunk trong Hàng chờ duyệt
+  const [pendingEditId, setPendingEditId] = useState("");
+  const [pendingEditTitle, setPendingEditTitle] = useState("");
+  const [pendingEditText, setPendingEditText] = useState("");
+  const [pendingSaving, setPendingSaving] = useState(false);
+  const [pendingAddOpen, setPendingAddOpen] = useState(false);
+  const [pendingAddTitle, setPendingAddTitle] = useState("");
+  const [pendingAddText, setPendingAddText] = useState("");
+
+  // Chỉnh sửa / thêm / xóa chunk trực tiếp trong Kho Qdrant
+  const [qEditOpen, setQEditOpen] = useState(false);
+  const [qEditTitle, setQEditTitle] = useState("");
+  const [qEditStatus, setQEditStatus] = useState("active");
+  const [qEditText, setQEditText] = useState("");
+  const [qSaving, setQSaving] = useState(false);
+  const [qAddOpen, setQAddOpen] = useState(false);
+  const [qAddLawName, setQAddLawName] = useState("");
+  const [qAddSoHieu, setQAddSoHieu] = useState("");
+  const [qAddTitle, setQAddTitle] = useState("");
+  const [qAddStatus, setQAddStatus] = useState("active");
+  const [qAddIssueDate, setQAddIssueDate] = useState("");
+  const [qAddText, setQAddText] = useState("");
 
   // Trạng thái quyết định trong màn hình duyệt
   const [newSelectedIds, setNewSelectedIds] = useState([]);
@@ -95,6 +147,30 @@ export function AdminApp({ onOpenChat }) {
   // Log & Hẹn giờ
   const [logsData, setLogsData] = useState({ events: [] });
   const [scheduledItems, setScheduledItems] = useState([]);
+
+  // Đánh giá Hữu ích & Góp ý rà soát
+  const [fbType, setFbType] = useState("");
+  const [fbSource, setFbSource] = useState("");
+  const [fbStatus, setFbStatus] = useState("");
+  const [fbQuery, setFbQuery] = useState("");
+  const [fbData, setFbData] = useState({
+    items: [],
+    total: 0,
+    stats: {
+      total: 0,
+      helpful_count: 0,
+      report_count: 0,
+      pending_reports_count: 0,
+      local_count: 0,
+      web_count: 0,
+    },
+  });
+  const [loadingFb, setLoadingFb] = useState(false);
+  const [activeFb, setActiveFb] = useState(null);
+  const [fbEditStatus, setFbEditStatus] = useState("reviewed");
+  const [fbEditNote, setFbEditNote] = useState("");
+  const [savingFb, setSavingFb] = useState(false);
+
   const [errorMsg, setErrorMsg] = useState("");
   const [toast, setToast] = useState("");
 
@@ -105,9 +181,14 @@ export function AdminApp({ onOpenChat }) {
 
   const refreshOverview = useCallback(async () => {
     try {
-      const [ov, pr] = await Promise.all([fetchAdminOverview(), fetchPendingReviews()]);
+      const [ov, pr, ocr] = await Promise.all([
+        fetchAdminOverview(),
+        fetchPendingReviews(),
+        fetchAdminOcrStatus().catch(() => null),
+      ]);
       setOverview(ov);
       setPendingList(pr.items || []);
+      if (ocr) setOcrStatus(ocr);
     } catch (err) {
       setErrorMsg(err.message);
     }
@@ -179,6 +260,28 @@ export function AdminApp({ onOpenChat }) {
     }
   }, []);
 
+  const loadFeedback = useCallback(
+    async (opts = {}) => {
+      setLoadingFb(true);
+      try {
+        const res = await fetchAdminFeedback({
+          type: opts.type ?? fbType,
+          sourceMode: opts.sourceMode ?? fbSource,
+          reviewStatus: opts.reviewStatus ?? fbStatus,
+          q: opts.q ?? fbQuery,
+          limit: 50,
+          offset: 0,
+        });
+        setFbData(res);
+      } catch (err) {
+        setErrorMsg(err.message);
+      } finally {
+        setLoadingFb(false);
+      }
+    },
+    [fbType, fbSource, fbStatus, fbQuery]
+  );
+
   useEffect(() => {
     setAdminUnauthorizedHandler(() => {
       setAdminUser(null);
@@ -200,10 +303,11 @@ export function AdminApp({ onOpenChat }) {
     if (!adminUser) return;
     if (tab === "chunks") loadChunks();
     if (tab === "logs") loadLogs();
+    if (tab === "feedback") loadFeedback();
     if (tab === "review" && !reviewDetail && pendingList.length > 0) {
       loadReviewDetail(pendingList[0].session_id);
     }
-  }, [adminUser, tab, loadChunks, loadLogs, reviewDetail, pendingList, loadReviewDetail]);
+  }, [adminUser, tab, loadChunks, loadLogs, loadFeedback, reviewDetail, pendingList, loadReviewDetail]);
 
   const handleAdminLoginSubmit = async (e) => {
     e.preventDefault();
@@ -246,6 +350,241 @@ export function AdminApp({ onOpenChat }) {
       setMarkdownText(String(reader.result || ""));
     };
     reader.readAsText(file, "utf-8");
+  };
+
+  const handleSelectPdf = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPdfFile(file);
+    setOcrSummary(null);
+    setErrorMsg("");
+  };
+
+  const readFileAsBase64 = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error("Không đọc được tệp PDF."));
+      reader.readAsDataURL(file);
+    });
+
+  const handleRunPdfOcr = async (e) => {
+    e.preventDefault();
+    setErrorMsg("");
+    if (!pdfFile) {
+      setErrorMsg("Vui lòng chọn tệp PDF gốc để chạy OCR.");
+      return;
+    }
+    if (pdfFile.size > 40 * 1024 * 1024) {
+      setErrorMsg("Tệp PDF vượt quá 40 MB.");
+      return;
+    }
+    setOcrRunning(true);
+    setOcrSummary(null);
+    try {
+      const pdfBase64 = await readFileAsBase64(pdfFile);
+      const data = await uploadPdfForOcrAndAnalyze({
+        filename: pdfFile.name,
+        pdf_base64: pdfBase64,
+        engine: ocrEngine,
+        mode: ocrMode,
+        lang: "vie+eng",
+        auto_analyze: ocrAutoAnalyze,
+        acknowledge_signature: true,
+        so_hieu: soHieu.trim(),
+        original_law_name: lawName.trim(),
+        effective_date: effectiveDate.trim(),
+        today_iso: todayIsoVN(),
+      });
+
+      if (data.status === "OCR_DONE") {
+        setMarkdownText(data.ocr?.markdown_text || "");
+        setFilename(data.filename || `${pdfFile.name.replace(/\.pdf$/i, "")}.md`);
+        setOcrSummary({
+          pageCount: data.ocr?.page_count || 0,
+          warnings: data.ocr?.warnings || [],
+          elapsedMs: data.ocr?.elapsed_ms || 0,
+        });
+        setIngestMode("md");
+        showToast(`Đã trích xuất Markdown (${data.ocr?.page_count || 0} trang)`);
+      } else {
+        await refreshOverview();
+        await loadReviewDetail(data.session_id);
+        setTab("review");
+        setPdfFile(null);
+        showToast("Đã chạy OCR, tách Markdown và phân tích bằng Agentic DeepSeek");
+      }
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setOcrRunning(false);
+    }
+  };
+
+  const applyPendingReviewUpdate = (updatedDetail) => {
+    setReviewDetail(updatedDetail);
+    setNewSelectedIds((updatedDetail.auto_pass || []).map((it) => it.review_id));
+  };
+
+  const openPendingChunkEditor = (chunkId, title, fullText) => {
+    setPendingEditId(chunkId);
+    setPendingEditTitle(title || "");
+    setPendingEditText(fullText || "");
+  };
+
+  const handleSavePendingChunk = async () => {
+    if (!reviewDetail || !pendingEditId) return;
+    setPendingSaving(true);
+    setErrorMsg("");
+    try {
+      const res = await updatePendingReviewChunk({
+        session_id: reviewDetail.session_id,
+        chunk_id: pendingEditId,
+        law_clause_title: pendingEditTitle.trim(),
+        text: pendingEditText,
+        mark_ocr_fixed: true,
+      });
+      applyPendingReviewUpdate(res.review);
+      setPendingEditId("");
+      showToast(`Đã lưu sửa chunk ${pendingEditId}`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setPendingSaving(false);
+    }
+  };
+
+  const handleAddPendingChunk = async () => {
+    if (!reviewDetail) return;
+    if (!pendingAddText.trim()) {
+      setErrorMsg("Vui lòng nhập nội dung chunk mới.");
+      return;
+    }
+    setPendingSaving(true);
+    setErrorMsg("");
+    try {
+      const res = await addPendingReviewChunk({
+        session_id: reviewDetail.session_id,
+        law_clause_title: pendingAddTitle.trim() || "Điều bổ sung thủ công",
+        text: pendingAddText,
+      });
+      applyPendingReviewUpdate(res.review);
+      setPendingAddOpen(false);
+      setPendingAddTitle("");
+      setPendingAddText("");
+      showToast(`Đã thêm chunk ${res.added?.new_chunk_id || ""}`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setPendingSaving(false);
+    }
+  };
+
+  const handleDeletePendingChunk = async (chunkId) => {
+    if (!reviewDetail || !window.confirm(`Xóa chunk '${chunkId}' khỏi lô chờ duyệt?`)) return;
+    setErrorMsg("");
+    try {
+      const res = await deletePendingReviewChunk({
+        session_id: reviewDetail.session_id,
+        chunk_id: chunkId,
+      });
+      applyPendingReviewUpdate(res.review);
+      if (pendingEditId === chunkId) setPendingEditId("");
+      showToast(`Đã xóa chunk ${chunkId}`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  const openQdrantChunkEditor = (chunk) => {
+    setQEditOpen(true);
+    setQEditTitle(chunk.law_clause_title || "");
+    setQEditStatus(chunk.status || "active");
+    setQEditText(chunk.text || "");
+  };
+
+  const handleSaveQdrantChunk = async () => {
+    if (!activeChunk) return;
+    setQSaving(true);
+    setErrorMsg("");
+    try {
+      const isSem = Boolean(activeChunk.parent_chunk_id);
+      const res = await updateQdrantChunk({
+        chunk_id: activeChunk.chunk_id,
+        is_semantic: isSem,
+        law_clause_title: isSem ? undefined : qEditTitle.trim(),
+        status: qEditStatus,
+        text: qEditText,
+      });
+      setActiveChunk({ ...activeChunk, ...res.chunk });
+      setQEditOpen(false);
+      await loadChunks({ refresh: true });
+      await refreshOverview();
+      showToast(res.re_embedded ? "Đã sửa & nhúng lại vector trên Qdrant" : "Đã cập nhật metadata chunk");
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setQSaving(false);
+    }
+  };
+
+  const handleAddQdrantChunk = async () => {
+    if (!qAddText.trim()) {
+      setErrorMsg("Vui lòng nhập nội dung chunk mới.");
+      return;
+    }
+    setQSaving(true);
+    setErrorMsg("");
+    try {
+      const res = await addQdrantChunk({
+        original_law_name: qAddLawName.trim(),
+        so_hieu: qAddSoHieu.trim(),
+        law_clause_title: qAddTitle.trim() || "Điều bổ sung thủ công",
+        status: qAddStatus,
+        issue_date: qAddIssueDate.trim(),
+        text: qAddText,
+      });
+      setQAddOpen(false);
+      setQAddLawName("");
+      setQAddSoHieu("");
+      setQAddTitle("");
+      setQAddText("");
+      await loadChunks({ refresh: true });
+      await refreshOverview();
+      showToast(`Đã thêm chunk ${res.chunk?.chunk_id || ""} vào Qdrant`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setQSaving(false);
+    }
+  };
+
+  const handleDeleteQdrantChunk = async (chunk) => {
+    if (!chunk) return;
+    const isSem = Boolean(chunk.parent_chunk_id);
+    const msg = isSem
+      ? `Xóa Semantic chunk '${chunk.chunk_id}' khỏi Qdrant?`
+      : `Xóa Parent chunk '${chunk.chunk_id}' và toàn bộ Semantic con khỏi Qdrant?`;
+    if (!window.confirm(msg)) return;
+    setErrorMsg("");
+    try {
+      const res = await deleteQdrantChunk({
+        chunk_id: chunk.chunk_id,
+        is_semantic: isSem,
+        delete_children: true,
+      });
+      setActiveChunk(null);
+      setQEditOpen(false);
+      await loadChunks({ refresh: true });
+      await refreshOverview();
+      showToast(`Đã xóa ${res.deleted_count} điểm khỏi Qdrant`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
   };
 
   const handleAnalyze = async (e) => {
@@ -351,6 +690,47 @@ export function AdminApp({ onOpenChat }) {
     }
   };
 
+  const handleOpenFeedback = (item) => {
+    setActiveFb(item);
+    setFbEditStatus(item.review_status || "reviewed");
+    setFbEditNote(item.admin_note || "");
+  };
+
+  const handleSaveFeedbackReview = async () => {
+    if (!activeFb) return;
+    setSavingFb(true);
+    setErrorMsg("");
+    try {
+      const res = await updateAdminFeedbackReview({
+        feedbackId: activeFb.feedback_id,
+        reviewStatus: fbEditStatus,
+        adminNote: fbEditNote.trim(),
+      });
+      setActiveFb((prev) => (prev ? { ...prev, ...res.item } : null));
+      await loadFeedback();
+      await refreshOverview();
+      showToast("Đã cập nhật trạng thái rà soát");
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setSavingFb(false);
+    }
+  };
+
+  const handleDeleteFeedback = async (feedbackId) => {
+    if (!window.confirm("Xóa mục đánh giá / góp ý này?")) return;
+    setErrorMsg("");
+    try {
+      await deleteAdminFeedback(feedbackId);
+      if (activeFb?.feedback_id === feedbackId) setActiveFb(null);
+      await loadFeedback();
+      await refreshOverview();
+      showToast("Đã xóa mục góp ý");
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
   const toggleNewId = (revId) => {
     setNewSelectedIds((prev) =>
       prev.includes(revId) ? prev.filter((id) => id !== revId) : [...prev, revId]
@@ -389,6 +769,7 @@ export function AdminApp({ onOpenChat }) {
     ingest: "Nạp văn bản luật mới",
     review: "Hàng chờ duyệt chunking",
     chunks: "Kho chunk Qdrant",
+    feedback: "Đánh giá & Góp ý người dùng",
     logs: "Nhật ký Admin",
   };
 
@@ -523,6 +904,20 @@ export function AdminApp({ onOpenChat }) {
 
           <button
             type="button"
+            className={`admin-nav-btn ${tab === "feedback" ? "active" : ""}`}
+            onClick={() => setTab("feedback")}
+          >
+            <span className="admin-nav-left">
+              <DocIcon size={15} />
+              <span>Đánh giá & Góp ý</span>
+            </span>
+            {(overview?.pending_feedback_count || 0) > 0 && (
+              <span className="admin-nav-count">{overview.pending_feedback_count}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
             className={`admin-nav-btn ${tab === "logs" ? "active" : ""}`}
             onClick={() => setTab("logs")}
           >
@@ -618,13 +1013,33 @@ export function AdminApp({ onOpenChat }) {
                   </div>
                 </div>
 
-                <form className="admin-card" onSubmit={handleAnalyze}>
+                <div className="admin-card">
                   <div className="admin-card-head">
-                    <h2 className="admin-card-title">Đưa văn bản luật mới vào hàng chờ duyệt</h2>
-                    <label className="admin-btn">
-                      Chọn tệp .md
-                      <input type="file" accept=".md,.txt" hidden onChange={handleUploadFile} />
-                    </label>
+                    <div>
+                      <h2 className="admin-card-title">Đưa văn bản luật mới vào hàng chờ duyệt</h2>
+                      <div className="admin-stat-sub" style={{ marginTop: 4 }}>
+                        OCR DocExtract:{" "}
+                        <span className={`status-pill ${ocrStatus?.available ? "ok" : "warn"}`}>
+                          {ocrStatus?.available ? "Sẵn sàng (VietOCR + Tesseract)" : "Chưa kết nối cổng 8000"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="ingest-mode-tabs">
+                      <button
+                        type="button"
+                        className={`ingest-mode-btn ${ingestMode === "pdf" ? "active" : ""}`}
+                        onClick={() => setIngestMode("pdf")}
+                      >
+                        Từ PDF gốc (OCR tự động)
+                      </button>
+                      <button
+                        type="button"
+                        className={`ingest-mode-btn ${ingestMode === "md" ? "active" : ""}`}
+                        onClick={() => setIngestMode("md")}
+                      >
+                        Từ file Markdown (.md)
+                      </button>
+                    </div>
                   </div>
 
                   <div className="admin-form-grid">
@@ -643,7 +1058,7 @@ export function AdminApp({ onOpenChat }) {
                       <input
                         id="admLawName"
                         className="admin-input"
-                        placeholder="Tên đầy đủ (tùy chọn nếu có frontmatter)"
+                        placeholder="Tên đầy đủ (tùy chọn nếu có trong nội dung)"
                         value={lawName}
                         onChange={(e) => setLawName(e.target.value)}
                       />
@@ -660,38 +1075,141 @@ export function AdminApp({ onOpenChat }) {
                     </div>
                   </div>
 
-                  <div className="admin-field">
-                    <label htmlFor="admMd">
-                      Nội dung Markdown {filename ? `(${filename})` : ""}
-                    </label>
-                    <textarea
-                      id="admMd"
-                      className="admin-textarea"
-                      placeholder="Dán nội dung điều luật hoặc chọn tệp .md ở góc phải..."
-                      value={markdownText}
-                      onChange={(e) => setMarkdownText(e.target.value)}
-                    />
-                  </div>
+                  {ingestMode === "pdf" ? (
+                    <form onSubmit={handleRunPdfOcr} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                      <div className="pdf-drop-box">
+                        <div className="pdf-drop-meta">
+                          <span className="pdf-drop-name">
+                            {pdfFile ? pdfFile.name : "Chưa chọn tệp PDF gốc"}
+                          </span>
+                          <span className="admin-stat-sub">
+                            {pdfFile
+                              ? `Dung lượng: ${(pdfFile.size / (1024 * 1024)).toFixed(2)} MB`
+                              : "Phần mềm sẽ gửi PDF sang công cụ OCR PDF-To-Text → trích xuất Markdown → nạp tự động bằng Agentic DeepSeek"}
+                          </span>
+                        </div>
+                        <label className="admin-btn">
+                          Chọn tệp .pdf
+                          <input type="file" accept=".pdf,application/pdf" hidden onChange={handleSelectPdf} />
+                        </label>
+                      </div>
 
-                  <div className="admin-row" style={{ justifyContent: "flex-end" }}>
-                    <button
-                      type="button"
-                      className="admin-btn"
-                      onClick={() => {
-                        setMarkdownText("");
-                        setFilename("");
-                        setSoHieu("");
-                        setLawName("");
-                        setEffectiveDate("");
-                      }}
-                    >
-                      Xóa nhập
-                    </button>
-                    <button type="submit" className="admin-btn primary" disabled={analyzing}>
-                      {analyzing ? "Đang phân tích…" : "Phân tích & Chờ duyệt"}
-                    </button>
-                  </div>
-                </form>
+                      <div className="admin-form-grid" style={{ gridTemplateColumns: "1fr 1fr 1.4fr" }}>
+                        <div className="admin-field">
+                          <label>Công cụ OCR</label>
+                          <select
+                            className="admin-select"
+                            value={ocrEngine}
+                            onChange={(e) => setOcrEngine(e.target.value)}
+                          >
+                            <option value="auto">Tự động (ưu tiên VietOCR)</option>
+                            <option value="vietocr">VietOCR (chuẩn dấu tiếng Việt)</option>
+                            <option value="tesseract">Tesseract (nhanh)</option>
+                          </select>
+                        </div>
+                        <div className="admin-field">
+                          <label>Chế độ OCR</label>
+                          <select
+                            className="admin-select"
+                            value={ocrMode}
+                            onChange={(e) => setOcrMode(e.target.value)}
+                          >
+                            <option value="balanced">Cân bằng</option>
+                            <option value="high">Chính xác cao</option>
+                            <option value="fast">Nhanh</option>
+                          </select>
+                        </div>
+                        <div className="admin-field" style={{ justifyContent: "flex-end" }}>
+                          <label className="admin-check-row" style={{ paddingBottom: 8 }}>
+                            <input
+                              type="checkbox"
+                              checked={ocrAutoAnalyze}
+                              onChange={(e) => setOcrAutoAnalyze(e.target.checked)}
+                            />
+                            <span>Tự động phân tích & tạo lô duyệt bằng Agentic DeepSeek</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      {ocrRunning && (
+                        <div className="ocr-progress-bar">
+                          <span>
+                            Đang chạy OCR PDF-To-Text → trích xuất Markdown
+                            {ocrAutoAnalyze ? " → phân tích Agentic DeepSeek" : ""}… (PDF scan nhiều trang có thể mất 15–90 giây)
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="admin-btn"
+                          disabled={ocrRunning}
+                          onClick={() => {
+                            setPdfFile(null);
+                            setSoHieu("");
+                            setLawName("");
+                            setEffectiveDate("");
+                          }}
+                        >
+                          Xóa nhập
+                        </button>
+                        <button type="submit" className="admin-btn primary" disabled={ocrRunning || !pdfFile}>
+                          {ocrRunning
+                            ? "Đang xử lý OCR…"
+                            : ocrAutoAnalyze
+                            ? "Chạy OCR & Phân tích tự động"
+                            : "Chỉ trích xuất Markdown"}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleAnalyze} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                      {ocrSummary && (
+                        <div className="ocr-progress-bar">
+                          <span>
+                            Đã trích xuất OCR {ocrSummary.pageCount} trang ({(ocrSummary.elapsedMs / 1000).toFixed(1)}s). Kiểm tra lại nội dung Markdown bên dưới rồi bấm Phân tích.
+                          </span>
+                        </div>
+                      )}
+                      <div className="admin-card-head">
+                        <label htmlFor="admMd" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                          Nội dung Markdown {filename ? `(${filename})` : ""}
+                        </label>
+                        <label className="admin-btn sm">
+                          Chọn tệp .md
+                          <input type="file" accept=".md,.txt" hidden onChange={handleUploadFile} />
+                        </label>
+                      </div>
+                      <textarea
+                        id="admMd"
+                        className="admin-textarea"
+                        placeholder="Dán nội dung điều luật hoặc chọn tệp .md ở góc phải..."
+                        value={markdownText}
+                        onChange={(e) => setMarkdownText(e.target.value)}
+                      />
+                      <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="admin-btn"
+                          onClick={() => {
+                            setMarkdownText("");
+                            setFilename("");
+                            setOcrSummary(null);
+                            setSoHieu("");
+                            setLawName("");
+                            setEffectiveDate("");
+                          }}
+                        >
+                          Xóa nhập
+                        </button>
+                        <button type="submit" className="admin-btn primary" disabled={analyzing}>
+                          {analyzing ? "Đang phân tích…" : "Phân tích & Chờ duyệt"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
               </>
             )}
 
@@ -743,7 +1261,50 @@ export function AdminApp({ onOpenChat }) {
                               {" · "}Phân tích: {reviewDetail.elapsed_ms} ms
                             </div>
                           </div>
+                          <button
+                            type="button"
+                            className="admin-btn"
+                            onClick={() => setPendingAddOpen((v) => !v)}
+                          >
+                            {pendingAddOpen ? "Đóng thêm chunk" : "+ Thêm chunk mới"}
+                          </button>
                         </div>
+
+                        {pendingAddOpen && (
+                          <div className="chunk-inline-editor">
+                            <strong>Thêm Parent Chunk thủ công vào lô chờ duyệt</strong>
+                            <input
+                              className="admin-input"
+                              placeholder="Tiêu đề Điều / Khoản (VD: Điều 15. Quy định bổ sung)"
+                              value={pendingAddTitle}
+                              onChange={(e) => setPendingAddTitle(e.target.value)}
+                            />
+                            <textarea
+                              className="admin-textarea"
+                              style={{ minHeight: 130 }}
+                              placeholder="Nhập toàn văn nội dung điều luật..."
+                              value={pendingAddText}
+                              onChange={(e) => setPendingAddText(e.target.value)}
+                            />
+                            <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                              <button
+                                type="button"
+                                className="admin-btn sm"
+                                onClick={() => setPendingAddOpen(false)}
+                              >
+                                Hủy
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-btn sm primary"
+                                disabled={pendingSaving}
+                                onClick={handleAddPendingChunk}
+                              >
+                                {pendingSaving ? "Đang thêm…" : "Thêm vào lô"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {/* Khu vực 1: Cần lưu ý / Bắt buộc rà soát */}
                         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -803,9 +1364,43 @@ export function AdminApp({ onOpenChat }) {
                                           <span className="admin-mono">{item.new_chunk_id}</span>
                                           <span>{item.law_clause_title}</span>
                                         </label>
-                                        <span className={`status-pill ${item.severity === "high" ? "danger" : "warn"}`}>
-                                          {item.severity === "high" ? "Lỗi nặng" : "Cần xem"}
-                                        </span>
+                                        <div className="chunk-item-actions">
+                                          <span
+                                            className={`status-pill ${
+                                              item.severity === "fixed"
+                                                ? "fixed"
+                                                : item.severity === "high"
+                                                ? "danger"
+                                                : "warn"
+                                            }`}
+                                          >
+                                            {item.severity === "fixed"
+                                              ? "Đã sửa tay"
+                                              : item.severity === "high"
+                                              ? "Lỗi nặng"
+                                              : "Cần xem"}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="admin-btn sm"
+                                            onClick={() =>
+                                              openPendingChunkEditor(
+                                                item.new_chunk_id,
+                                                item.law_clause_title,
+                                                item.full_text || item.text || item.text_preview
+                                              )
+                                            }
+                                          >
+                                            Sửa
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="admin-btn sm danger"
+                                            onClick={() => handleDeletePendingChunk(item.new_chunk_id)}
+                                          >
+                                            Xóa
+                                          </button>
+                                        </div>
                                       </div>
                                       <div className="admin-stat-sub">{item.original_law_name}</div>
                                       <div style={{ fontSize: 12.6, color: "var(--ink)" }}>{item.reason}</div>
@@ -814,7 +1409,41 @@ export function AdminApp({ onOpenChat }) {
                                           Mẫu lỗi: {item.snippets.join(" | ")}
                                         </div>
                                       )}
-                                      <div className="admin-stat-sub">{item.text_preview}</div>
+                                      {pendingEditId === item.new_chunk_id ? (
+                                        <div className="chunk-inline-editor">
+                                          <input
+                                            className="admin-input"
+                                            value={pendingEditTitle}
+                                            onChange={(e) => setPendingEditTitle(e.target.value)}
+                                            placeholder="Tiêu đề Điều / Khoản"
+                                          />
+                                          <textarea
+                                            className="admin-textarea"
+                                            style={{ minHeight: 160 }}
+                                            value={pendingEditText}
+                                            onChange={(e) => setPendingEditText(e.target.value)}
+                                          />
+                                          <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                                            <button
+                                              type="button"
+                                              className="admin-btn sm"
+                                              onClick={() => setPendingEditId("")}
+                                            >
+                                              Hủy
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="admin-btn sm primary"
+                                              disabled={pendingSaving}
+                                              onClick={handleSavePendingChunk}
+                                            >
+                                              {pendingSaving ? "Đang lưu…" : "Lưu sửa"}
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <div className="admin-stat-sub">{item.text_preview}</div>
+                                      )}
                                     </div>
                                   );
                                 })}
@@ -882,9 +1511,66 @@ export function AdminApp({ onOpenChat }) {
                                     ))}
                                   </div>
                                   <div className="diff-pane">
-                                    <strong>Bản mới nạp vào</strong>
+                                    <div className="admin-card-head" style={{ marginBottom: 6 }}>
+                                      <strong style={{ marginBottom: 0 }}>Bản mới nạp vào</strong>
+                                      <div className="chunk-item-actions">
+                                        <button
+                                          type="button"
+                                          className="admin-btn sm"
+                                          onClick={() =>
+                                            openPendingChunkEditor(
+                                              item.new_chunk.chunk_id,
+                                              item.new_chunk.law_clause_title,
+                                              item.full_text || item.new_chunk.text || item.new_chunk.text_preview
+                                            )
+                                          }
+                                        >
+                                          Sửa
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="admin-btn sm danger"
+                                          onClick={() => handleDeletePendingChunk(item.new_chunk.chunk_id)}
+                                        >
+                                          Xóa
+                                        </button>
+                                      </div>
+                                    </div>
                                     <span className="admin-mono">{item.new_chunk.chunk_id}</span>
-                                    <div>{item.new_chunk.text_preview}</div>
+                                    {pendingEditId === item.new_chunk.chunk_id ? (
+                                      <div className="chunk-inline-editor">
+                                        <input
+                                          className="admin-input"
+                                          value={pendingEditTitle}
+                                          onChange={(e) => setPendingEditTitle(e.target.value)}
+                                        />
+                                        <textarea
+                                          className="admin-textarea"
+                                          style={{ minHeight: 150 }}
+                                          value={pendingEditText}
+                                          onChange={(e) => setPendingEditText(e.target.value)}
+                                        />
+                                        <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                                          <button
+                                            type="button"
+                                            className="admin-btn sm"
+                                            onClick={() => setPendingEditId("")}
+                                          >
+                                            Hủy
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="admin-btn sm primary"
+                                            disabled={pendingSaving}
+                                            onClick={handleSavePendingChunk}
+                                          >
+                                            {pendingSaving ? "Đang lưu…" : "Lưu sửa"}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <div>{item.new_chunk.text_preview}</div>
+                                    )}
                                   </div>
                                 </div>
                               </div>
@@ -1032,29 +1718,93 @@ export function AdminApp({ onOpenChat }) {
                                 </button>
                               </div>
                               {autoPassItems.map((item) => (
-                                <label
+                                <div
                                   key={item.review_id}
                                   style={{
                                     display: "flex",
-                                    gap: 8,
-                                    alignItems: "flex-start",
-                                    fontSize: 12.6,
-                                    cursor: "pointer",
-                                    padding: "6px 8px",
+                                    flexDirection: "column",
+                                    gap: 6,
+                                    padding: "7px 10px",
                                     borderRadius: 6,
                                     background: "#ffffff",
                                     border: "1px solid var(--line)",
                                   }}
                                 >
-                                  <input
-                                    type="checkbox"
-                                    checked={newSelectedIds.includes(item.review_id)}
-                                    onChange={() => toggleNewId(item.review_id)}
-                                  />
-                                  <span>
-                                    <span className="admin-mono">{item.new_chunk_id}</span> · {item.law_clause_title} ({item.semantic_children_count} semantic)
-                                  </span>
-                                </label>
+                                  <div className="admin-card-head">
+                                    <label
+                                      style={{
+                                        display: "flex",
+                                        gap: 8,
+                                        alignItems: "flex-start",
+                                        fontSize: 12.6,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={newSelectedIds.includes(item.review_id)}
+                                        onChange={() => toggleNewId(item.review_id)}
+                                      />
+                                      <span>
+                                        <span className="admin-mono">{item.new_chunk_id}</span> · {item.law_clause_title} ({item.semantic_children_count} semantic)
+                                      </span>
+                                    </label>
+                                    <div className="chunk-item-actions">
+                                      <button
+                                        type="button"
+                                        className="admin-btn sm"
+                                        onClick={() =>
+                                          openPendingChunkEditor(
+                                            item.new_chunk_id,
+                                            item.law_clause_title,
+                                            item.full_text || item.text || item.text_preview
+                                          )
+                                        }
+                                      >
+                                        Sửa
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="admin-btn sm danger"
+                                        onClick={() => handleDeletePendingChunk(item.new_chunk_id)}
+                                      >
+                                        Xóa
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {pendingEditId === item.new_chunk_id && (
+                                    <div className="chunk-inline-editor">
+                                      <input
+                                        className="admin-input"
+                                        value={pendingEditTitle}
+                                        onChange={(e) => setPendingEditTitle(e.target.value)}
+                                      />
+                                      <textarea
+                                        className="admin-textarea"
+                                        style={{ minHeight: 140 }}
+                                        value={pendingEditText}
+                                        onChange={(e) => setPendingEditText(e.target.value)}
+                                      />
+                                      <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                                        <button
+                                          type="button"
+                                          className="admin-btn sm"
+                                          onClick={() => setPendingEditId("")}
+                                        >
+                                          Hủy
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="admin-btn sm primary"
+                                          disabled={pendingSaving}
+                                          onClick={handleSavePendingChunk}
+                                        >
+                                          {pendingSaving ? "Đang lưu…" : "Lưu sửa"}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
                               ))}
                             </div>
                           )}
@@ -1186,7 +1936,92 @@ export function AdminApp({ onOpenChat }) {
                     >
                       Làm mới
                     </button>
+                    <button
+                      type="button"
+                      className="admin-btn primary"
+                      onClick={() => setQAddOpen((v) => !v)}
+                    >
+                      {qAddOpen ? "Đóng thêm" : "+ Thêm chunk mới"}
+                    </button>
                   </div>
+
+                  {qAddOpen && (
+                    <div className="chunk-inline-editor">
+                      <strong>Thêm Parent Chunk mới trực tiếp vào Qdrant</strong>
+                      <div className="admin-form-grid">
+                        <div className="admin-field">
+                          <label>Tên văn bản luật</label>
+                          <input
+                            className="admin-input"
+                            placeholder="VD: Luật Giáo dục (72/VBHN-VPQH)"
+                            value={qAddLawName}
+                            onChange={(e) => setQAddLawName(e.target.value)}
+                          />
+                        </div>
+                        <div className="admin-field">
+                          <label>Số hiệu</label>
+                          <input
+                            className="admin-input"
+                            placeholder="VD: 72/VBHN-VPQH"
+                            value={qAddSoHieu}
+                            onChange={(e) => setQAddSoHieu(e.target.value)}
+                          />
+                        </div>
+                        <div className="admin-field">
+                          <label>Trạng thái</label>
+                          <select
+                            className="admin-select"
+                            value={qAddStatus}
+                            onChange={(e) => setQAddStatus(e.target.value)}
+                          >
+                            <option value="active">Còn hiệu lực</option>
+                            <option value="amended">Đã sửa đổi</option>
+                            <option value="expired">Hết hiệu lực</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="admin-form-grid" style={{ gridTemplateColumns: "2fr 1fr" }}>
+                        <div className="admin-field">
+                          <label>Tiêu đề Điều / Khoản</label>
+                          <input
+                            className="admin-input"
+                            placeholder="VD: Điều 85. Học bổng, trợ cấp xã hội"
+                            value={qAddTitle}
+                            onChange={(e) => setQAddTitle(e.target.value)}
+                          />
+                        </div>
+                        <div className="admin-field">
+                          <label>Ngày ban hành</label>
+                          <input
+                            type="date"
+                            className="admin-input"
+                            value={qAddIssueDate}
+                            onChange={(e) => setQAddIssueDate(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <textarea
+                        className="admin-textarea"
+                        style={{ minHeight: 150 }}
+                        placeholder="Nhập nội dung đầy đủ của Parent Chunk (hệ thống tự nhúng vector BGE-M3 + BM25)..."
+                        value={qAddText}
+                        onChange={(e) => setQAddText(e.target.value)}
+                      />
+                      <div className="admin-row" style={{ justifyContent: "flex-end" }}>
+                        <button type="button" className="admin-btn sm" onClick={() => setQAddOpen(false)}>
+                          Hủy
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-btn sm primary"
+                          disabled={qSaving}
+                          onClick={handleAddQdrantChunk}
+                        >
+                          {qSaving ? "Đang nạp vào Qdrant…" : "Thêm vào Qdrant"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="admin-table-wrap">
                     <table className="admin-table">
@@ -1270,31 +2105,444 @@ export function AdminApp({ onOpenChat }) {
                   <div className="admin-card">
                     <div className="admin-card-head">
                       <h2 className="admin-card-title">{activeChunk.chunk_id}</h2>
-                      <button type="button" className="admin-btn" onClick={() => setActiveChunk(null)}>
+                      <div className="chunk-item-actions">
+                        <button
+                          type="button"
+                          className="admin-btn"
+                          onClick={() =>
+                            qEditOpen ? setQEditOpen(false) : openQdrantChunkEditor(activeChunk)
+                          }
+                        >
+                          {qEditOpen ? "Hủy sửa" : "Sửa chunk"}
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-btn danger"
+                          onClick={() => handleDeleteQdrantChunk(activeChunk)}
+                        >
+                          Xóa chunk
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-btn"
+                          onClick={() => {
+                            setActiveChunk(null);
+                            setQEditOpen(false);
+                          }}
+                        >
+                          Đóng
+                        </button>
+                      </div>
+                    </div>
+
+                    {qEditOpen ? (
+                      <div className="chunk-inline-editor">
+                        <div className="admin-form-grid" style={{ gridTemplateColumns: "2fr 1fr" }}>
+                          {!activeChunk.parent_chunk_id && (
+                            <div className="admin-field">
+                              <label>Tiêu đề Điều / Khoản</label>
+                              <input
+                                className="admin-input"
+                                value={qEditTitle}
+                                onChange={(e) => setQEditTitle(e.target.value)}
+                              />
+                            </div>
+                          )}
+                          <div className="admin-field">
+                            <label>Trạng thái hiệu lực</label>
+                            <select
+                              className="admin-select"
+                              value={qEditStatus}
+                              onChange={(e) => setQEditStatus(e.target.value)}
+                            >
+                              <option value="active">Còn hiệu lực</option>
+                              <option value="amended">Đã sửa đổi</option>
+                              <option value="expired">Hết hiệu lực</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="admin-field">
+                          <label>Nội dung chunk</label>
+                          <textarea
+                            className="admin-textarea"
+                            style={{ minHeight: 220 }}
+                            value={qEditText}
+                            onChange={(e) => setQEditText(e.target.value)}
+                          />
+                        </div>
+                        <div className="admin-review-footer">
+                          <span className="admin-stat-sub">
+                            {qEditText.trim() !== String(activeChunk.text || "").trim()
+                              ? "Nội dung thay đổi → hệ thống tự nhúng lại vector BGE-M3 + BM25 khi lưu."
+                              : "Chỉ sửa tiêu đề/trạng thái → cập nhật metadata ngay lập tức ($0 re-embed)."}
+                          </span>
+                          <div className="admin-row">
+                            <button
+                              type="button"
+                              className="admin-btn sm"
+                              onClick={() => setQEditOpen(false)}
+                            >
+                              Hủy
+                            </button>
+                            <button
+                              type="button"
+                              className="admin-btn sm primary"
+                              disabled={qSaving}
+                              onClick={handleSaveQdrantChunk}
+                            >
+                              {qSaving ? "Đang lưu…" : "Lưu thay đổi"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="admin-meta-grid">
+                          {Object.entries(activeChunk)
+                            .filter(([k]) => k !== "text" && !k.startsWith("_"))
+                            .map(([k, v]) => (
+                              <div key={k}>
+                                <div className="admin-meta-key">{k}</div>
+                                <div>{Array.isArray(v) ? (v.length ? v.join(", ") : "[]") : String(v ?? "null")}</div>
+                              </div>
+                            ))}
+                        </div>
+
+                        <div className="admin-detail-legal">
+                          <LegalMarkdownView text={activeChunk.text} />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* ============== TAB 4: ĐÁNH GIÁ & GÓP Ý NGƯỜI DÙNG ============== */}
+            {tab === "feedback" && (
+              <>
+                <div className="admin-stats">
+                  <div className="admin-stat">
+                    <div className="admin-stat-label">Tổng ghi nhận</div>
+                    <div className="admin-stat-value">{fbData.stats?.total ?? 0}</div>
+                    <div className="admin-stat-sub">
+                      {fbData.stats?.local_count ?? 0} kho luật · {fbData.stats?.web_count ?? 0} web search
+                    </div>
+                  </div>
+                  <div className="admin-stat">
+                    <div className="admin-stat-label">Hữu ích</div>
+                    <div className="admin-stat-value">{fbData.stats?.helpful_count ?? 0}</div>
+                    <div className="admin-stat-sub">Lượt đánh giá tích cực</div>
+                  </div>
+                  <div className="admin-stat">
+                    <div className="admin-stat-label">Góp ý kiểm tra</div>
+                    <div className="admin-stat-value">{fbData.stats?.report_count ?? 0}</div>
+                    <div className="admin-stat-sub">Thông tin cần kiểm chứng lại</div>
+                  </div>
+                  <div className="admin-stat">
+                    <div className="admin-stat-label">Chờ rà soát</div>
+                    <div className="admin-stat-value">{fbData.stats?.pending_reports_count ?? 0}</div>
+                    <div className="admin-stat-sub">Góp ý chưa được duyệt</div>
+                  </div>
+                </div>
+
+                <div className="admin-card">
+                  <div className="admin-form-grid">
+                    <div className="admin-field">
+                      <label>Loại phản hồi</label>
+                      <select
+                        className="admin-select"
+                        value={fbType}
+                        onChange={(e) => {
+                          setFbType(e.target.value);
+                          loadFeedback({ type: e.target.value });
+                        }}
+                      >
+                        <option value="">Tất cả</option>
+                        <option value="inaccurate_report">Góp ý cần kiểm tra</option>
+                        <option value="helpful">Hữu ích</option>
+                      </select>
+                    </div>
+                    <div className="admin-field">
+                      <label>Nguồn trả lời</label>
+                      <select
+                        className="admin-select"
+                        value={fbSource}
+                        onChange={(e) => {
+                          setFbSource(e.target.value);
+                          loadFeedback({ sourceMode: e.target.value });
+                        }}
+                      >
+                        <option value="">Tất cả nguồn</option>
+                        <option value="local">Kho luật (Local)</option>
+                        <option value="web">Web Search</option>
+                      </select>
+                    </div>
+                    <div className="admin-field">
+                      <label>Trạng thái rà soát</label>
+                      <select
+                        className="admin-select"
+                        value={fbStatus}
+                        onChange={(e) => {
+                          setFbStatus(e.target.value);
+                          loadFeedback({ reviewStatus: e.target.value });
+                        }}
+                      >
+                        <option value="">Tất cả trạng thái</option>
+                        <option value="pending">Chờ rà soát</option>
+                        <option value="reviewed">Đã rà soát</option>
+                        <option value="resolved">Đã xử lý</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="admin-row">
+                    <input
+                      className="admin-input"
+                      style={{ flex: 1, minWidth: 220 }}
+                      placeholder="Tìm theo câu hỏi, câu trả lời, góp ý hoặc người gửi..."
+                      value={fbQuery}
+                      onChange={(e) => setFbQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") loadFeedback({ q: fbQuery });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="admin-btn primary"
+                      onClick={() => loadFeedback({ q: fbQuery })}
+                    >
+                      Tìm kiếm
+                    </button>
+                    <button
+                      type="button"
+                      className="admin-btn"
+                      onClick={() => {
+                        loadFeedback();
+                        refreshOverview();
+                      }}
+                    >
+                      Làm mới
+                    </button>
+                  </div>
+
+                  <div className="admin-table-wrap">
+                    <table className="admin-table">
+                      <thead>
+                        <tr>
+                          <th>Thời gian</th>
+                          <th>Loại</th>
+                          <th>Nguồn</th>
+                          <th>Câu hỏi</th>
+                          <th>Chunk / Nguồn</th>
+                          <th>Người gửi</th>
+                          <th>Trạng thái</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {loadingFb ? (
+                          <tr>
+                            <td colSpan={7} className="admin-empty">Đang tải dữ liệu đánh giá…</td>
+                          </tr>
+                        ) : (fbData.items || []).length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="admin-empty">Chưa có đánh giá hoặc góp ý nào phù hợp.</td>
+                          </tr>
+                        ) : (
+                          (fbData.items || []).map((item) => (
+                            <tr
+                              key={item.feedback_id}
+                              className={activeFb?.feedback_id === item.feedback_id ? "admin-row-active" : ""}
+                              style={{ cursor: "pointer" }}
+                              onClick={() => handleOpenFeedback(item)}
+                            >
+                              <td style={{ whiteSpace: "nowrap" }}>
+                                {String(item.created_at || "").replace("T", " ").slice(0, 16)}
+                              </td>
+                              <td>
+                                <span
+                                  className={`status-pill ${
+                                    item.feedback_type === "helpful" ? "ok" : "warn"
+                                  }`}
+                                >
+                                  {item.feedback_type === "helpful" ? "Hữu ích" : "Góp ý"}
+                                </span>
+                              </td>
+                              <td>
+                                <span className={`status-pill ${item.source_mode === "web" ? "info" : "active"}`}>
+                                  {item.source_mode === "web" ? "Web search" : "Kho luật"}
+                                </span>
+                              </td>
+                              <td>
+                                <div className="fb-cell-q">{item.question || "—"}</div>
+                                {item.user_comment && (
+                                  <div className="admin-stat-sub">Góp ý: {item.user_comment}</div>
+                                )}
+                              </td>
+                              <td>{(item.extracted_chunks || []).length} mục</td>
+                              <td>{item.user_label || "Khách"}</td>
+                              <td>
+                                <span
+                                  className={`status-pill ${
+                                    item.review_status === "resolved"
+                                      ? "ok"
+                                      : item.review_status === "pending"
+                                      ? "danger"
+                                      : "info"
+                                  }`}
+                                >
+                                  {FEEDBACK_STATUS_LABEL[item.review_status] || item.review_status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {activeFb && (
+                  <div className="admin-card">
+                    <div className="admin-card-head">
+                      <div>
+                        <h2 className="admin-card-title">
+                          {activeFb.feedback_type === "helpful"
+                            ? "Chi tiết đánh giá Hữu ích"
+                            : "Chi tiết góp ý cần kiểm tra tính chính xác"}
+                        </h2>
+                        <div className="admin-stat-sub">
+                          <span className="admin-mono">{activeFb.feedback_id}</span>
+                          {" · "}Nguồn: {activeFb.source_mode === "web" ? "Web Search" : "Kho luật (Local)"}
+                          {" · "}Người gửi: {activeFb.user_label || "Khách"}
+                        </div>
+                      </div>
+                      <button type="button" className="admin-btn" onClick={() => setActiveFb(null)}>
                         Đóng
                       </button>
                     </div>
 
-                    <div className="admin-meta-grid">
-                      {Object.entries(activeChunk)
-                        .filter(([k]) => k !== "text" && !k.startsWith("_"))
-                        .map(([k, v]) => (
-                          <div key={k}>
-                            <div className="admin-meta-key">{k}</div>
-                            <div>{Array.isArray(v) ? (v.length ? v.join(", ") : "[]") : String(v ?? "null")}</div>
-                          </div>
-                        ))}
+                    <div className="fb-detail-block">
+                      <div className="fb-detail-label">Câu hỏi của người dùng</div>
+                      <div className="fb-detail-text">{activeFb.question || "—"}</div>
                     </div>
 
-                    <div className="admin-detail-legal">
-                      <LegalMarkdownView text={activeChunk.text} />
+                    {activeFb.user_comment && (
+                      <div className="fb-detail-block is-report-box">
+                        <div className="fb-detail-label">Nội dung góp ý cần kiểm tra</div>
+                        <div className="fb-detail-text">{activeFb.user_comment}</div>
+                      </div>
+                    )}
+
+                    <div className="fb-detail-block">
+                      <div className="fb-detail-label">Câu trả lời hệ thống đã hiển thị</div>
+                      <div className="admin-detail-legal">
+                        <LegalMarkdownView text={activeFb.answer_text || "—"} />
+                      </div>
+                    </div>
+
+                    <div className="fb-detail-block">
+                      <div className="fb-detail-label">
+                        {activeFb.source_mode === "web"
+                          ? `Nguồn web đã trích xuất (${(activeFb.extracted_chunks || []).length})`
+                          : `Các Parent Chunk đã trích xuất (${(activeFb.extracted_chunks || []).length})`}
+                      </div>
+                      {(activeFb.extracted_chunks || []).length === 0 ? (
+                        <div className="admin-stat-sub">Không có nguồn/chunk đính kèm.</div>
+                      ) : activeFb.source_mode === "web" ? (
+                        <div className="fb-chunk-list">
+                          {(activeFb.extracted_chunks || []).map((src, idx) => (
+                            <div key={`${src.url}-${idx}`} className="fb-chunk-card">
+                              <div className="admin-card-head">
+                                <strong>{src.title || src.domain || `Nguồn ${idx + 1}`}</strong>
+                                {src.tier_label && <span className="status-pill info">{src.tier_label}</span>}
+                              </div>
+                              {src.url && (
+                                <a
+                                  href={src.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="fb-web-link"
+                                >
+                                  {src.url}
+                                </a>
+                              )}
+                              {src.snippet && <div className="admin-stat-sub">{src.snippet}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="fb-chunk-list">
+                          {(activeFb.extracted_chunks || []).map((ch, idx) => (
+                            <details key={`${ch.chunk_id}-${idx}`} className="fb-chunk-card" open={idx === 0}>
+                              <summary className="fb-chunk-summary">
+                                <span className="admin-mono">{ch.chunk_id || `chunk-${idx + 1}`}</span>
+                                <span className="fb-chunk-title">
+                                  {ch.short_label || ch.article || ch.law_name}
+                                </span>
+                                {ch.law_name && <span className="admin-stat-sub">{ch.law_name}</span>}
+                              </summary>
+                              <div className="fb-chunk-body">
+                                {ch.quote_snippet && (
+                                  <div className="fb-quote-box">
+                                    <strong>Đoạn trích dẫn:</strong> {ch.quote_snippet}
+                                  </div>
+                                )}
+                                <div className="admin-detail-legal">
+                                  <LegalMarkdownView text={ch.parent_text || "Không có nội dung Parent Chunk."} />
+                                </div>
+                              </div>
+                            </details>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="admin-review-footer">
+                      <div className="fb-admin-controls">
+                        <select
+                          className="admin-select"
+                          style={{ width: 180 }}
+                          value={fbEditStatus}
+                          onChange={(e) => setFbEditStatus(e.target.value)}
+                        >
+                          <option value="pending">Chờ rà soát</option>
+                          <option value="reviewed">Đã rà soát</option>
+                          <option value="resolved">Đã xử lý</option>
+                        </select>
+                        <input
+                          className="admin-input"
+                          style={{ flex: 1, minWidth: 240 }}
+                          placeholder="Ghi chú rà soát của Admin (tùy chọn)..."
+                          value={fbEditNote}
+                          onChange={(e) => setFbEditNote(e.target.value)}
+                        />
+                      </div>
+                      <div className="admin-row">
+                        <button
+                          type="button"
+                          className="admin-btn danger"
+                          disabled={savingFb}
+                          onClick={() => handleDeleteFeedback(activeFb.feedback_id)}
+                        >
+                          Xóa
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-btn primary"
+                          disabled={savingFb}
+                          onClick={handleSaveFeedbackReview}
+                        >
+                          {savingFb ? "Đang lưu…" : "Lưu rà soát"}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
               </>
             )}
 
-            {/* ============== TAB 4: NHẬT KÝ ADMIN ============== */}
+            {/* ============== TAB 5: NHẬT KÝ ADMIN ============== */}
             {tab === "logs" && (
               <>
                 {scheduledItems.length > 0 && (

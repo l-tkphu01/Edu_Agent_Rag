@@ -973,8 +973,8 @@ export function LawChatApp() {
                   />
                   <h1 className="hero-title">Tra cứu Pháp luật Giáo dục Việt Nam</h1>
                   <p className="hero-subtitle">
-                    Giải đáp nhanh mọi thắc mắc về học phí, lương giáo viên, chính sách sinh viên và
-                    quy định trường học — kèm điều luật đối chiếu rõ ràng.
+                    Hỏi đáp pháp luật giáo dục Việt Nam từ mầm non đến đại học — câu trả lời ngắn
+                    gọn, rõ ràng và dẫn thẳng tới văn bản gốc.
                   </p>
                 </div>
 
@@ -1033,6 +1033,7 @@ export function LawChatApp() {
                     key={msg.id}
                     message={msg}
                     sessionId={activeSession?.id || ""}
+                    accessToken={accessToken}
                     docMap={realDocs}
                     elapsedSec={elapsedSec}
                     activeCiteId={activeCiteId}

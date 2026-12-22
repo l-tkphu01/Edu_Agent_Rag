@@ -185,7 +185,14 @@ export function PdfCanvasViewer({ pdfUrl, docName, docCode, zoom = 1, onZoomChan
     pageRefsMap.current.clear();
 
     try {
-      loadingTask = pdfjsLib.getDocument({ url: pdfUrl });
+      loadingTask = pdfjsLib.getDocument({
+        url: pdfUrl,
+        wasmUrl: "/pdfjs/wasm/",
+        cMapUrl: "/pdfjs/cmaps/",
+        cMapPacked: true,
+        standardFontDataUrl: "/pdfjs/standard_fonts/",
+        iccUrl: "/pdfjs/iccs/",
+      });
       loadingTask.promise
         .then(async (doc) => {
           loadedDoc = doc;
