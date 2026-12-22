@@ -127,6 +127,44 @@ export async function runChatWebSearch({
   return data;
 }
 
+export async function submitChatFeedback({
+  feedbackType,
+  sourceMode = "local",
+  question = "",
+  answerText = "",
+  extractedChunks = [],
+  sessionId = "",
+  turnId = "",
+  taskId = "",
+  userComment = "",
+  accessToken = "",
+}) {
+  const headers = { "Content-Type": "application/json" };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  const response = await fetch(`${API_BASE}/chat/feedback`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      feedback_type: feedbackType,
+      source_mode: sourceMode,
+      question,
+      answer_text: answerText,
+      extracted_chunks: extractedChunks,
+      session_id: sessionId,
+      turn_id: turnId,
+      task_id: taskId,
+      user_comment: userComment,
+    }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `Không thể gửi góp ý (HTTP ${response.status}).`);
+  }
+  return data;
+}
+
 export async function cancelChatRequest(requestId) {
   if (!requestId) return;
   try {

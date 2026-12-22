@@ -18,6 +18,7 @@ Cung cấp đầy đủ 3 nhóm route trên 1 cổng duy nhất (không cần c�
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import mimetypes
@@ -62,6 +63,16 @@ for duong_dan in (
 import edu_rag_pipeline as rag_pipeline
 from admin_auth_service import AdminAuthService
 from auth_service import AuthService
+from chunk_editor import (
+    add_chunk_to_pending_review,
+    build_parent_chunk_13,
+    delete_chunk_from_pending_review,
+    fetch_raw_chunk_payload,
+    update_chunk_in_pending_review,
+    validate_chunk_for_upsert,
+)
+from feedback_service import FeedbackService
+from pdf_ocr_service import check_ocr_health, run_pdf_ocr_to_markdown
 from backend_utils import validate_safe_url
 from session_store import SessionStore, make_user_thread_id, sanitize_thread_id, strip_user_thread_prefix
 
@@ -106,6 +117,8 @@ _SESSION_STORE = SessionStore(sqlite_path=OUTPUT_DIR / "chat_sessions.sqlite3")
 _AUTH_SERVICE = AuthService(session_store=_SESSION_STORE)
 # Dịch vụ xác thực Admin tách biệt hoàn toàn (scrypt password + scrypt secret key + SHA-256 token 12h)
 _ADMIN_AUTH = AdminAuthService(session_store=_SESSION_STORE)
+# Dịch vụ lưu Đánh giá Hữu ích & Góp ý rà soát thông tin (Supabase Postgres, fallback SQLite)
+_FEEDBACK_SERVICE = FeedbackService(session_store=_SESSION_STORE)
 # Graph downstream compile ĐÚNG 1 LẦN dùng chung mọi phiên — mỗi phiên chỉ khác thread_id / context
 _SHARED_DOWNSTREAM_GRAPH = rag_pipeline.build_downstream_graph(checkpointer=_SESSION_STORE.checkpointer)
 # Graph stateless riêng cho chế độ Khách (không ghi checkpoint xuống Supabase Postgres)
@@ -766,13 +779,13 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         self._gui_header_bao_mat(is_json=False)
         self.end_headers()
 
-    def _doc_json_body(self) -> dict[str, Any] | None:
-        """Đọc và giải mã JSON body an toàn; tự trả HTTP 400 nếu sai định dạng hoặc vượt 25 MB."""
+    def _doc_json_body(self, max_bytes: int = 25 * 1024 * 1024) -> dict[str, Any] | None:
+        """Đọc và giải mã JSON body an toàn; tự trả HTTP 400 nếu sai định dạng hoặc vượt max_bytes."""
         # Bắt lỗi Content-Length, UTF-8 hoặc JSON hỏng để không làm đứt socket TCP
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > 25 * 1024 * 1024:
-                self._send_json(400, {"status": "FAIL", "error": "Kích thước dữ liệu gửi lên không hợp lệ."})
+            if length < 0 or length > max_bytes:
+                self._send_json(400, {"status": "FAIL", "error": "Kích thước dữ liệu gửi lên vượt giới hạn cho phép."})
                 return None
             # Toán tử if/else chỉ đọc luồng socket khi Content-Length > 0
             raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
@@ -854,6 +867,14 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 thread_id = make_user_thread_id(uid, raw_sid)
                 deleted = _SESSION_STORE.delete_session(session_id=thread_id, user_id=uid)
                 self._send_json(200, {"status": "OK", "deleted": deleted, "session_id": raw_sid, "thread_id": thread_id})
+                return
+            if path.startswith("/admin/feedback/"):
+                if not _xac_dinh_admin(self.headers):
+                    self._send_json(401, {"status": "FAIL", "error": "Cần đăng nhập tài khoản Admin để xóa góp ý."})
+                    return
+                fb_id = path[len("/admin/feedback/") :].strip()
+                deleted = _FEEDBACK_SERVICE.delete_feedback(fb_id)
+                self._send_json(200, {"status": "OK", "deleted": deleted, "feedback_id": fb_id})
                 return
             self._send_json(404, {"error": "Không tìm thấy endpoint"})
         except PermissionError as perm_err:
@@ -939,7 +960,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if (
-                path in ("/admin/overview", "/admin/chunks", "/admin/pending-reviews", "/admin/logs", "/admin/scheduled-expiries")
+                path in ("/admin/overview", "/admin/chunks", "/admin/pending-reviews", "/admin/logs", "/admin/scheduled-expiries", "/admin/feedback", "/admin/ocr/status")
                 or path.startswith("/admin/pending-reviews/")
             ):
                 if not _xac_dinh_admin(self.headers):
@@ -965,13 +986,13 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 if du_lieu is None:
                     self._send_json(404, {"error": f"Không tìm thấy lô chờ duyệt: {session_id}"})
                     return
-                # Ẩn danh sách chunk thô lớn để response trả về giao diện gọn nhẹ
-                tra_ve = {
-                    k: v
-                    for k, v in du_lieu.items()
-                    if k not in ("new_parent_chunks", "new_semantic_chunks", "new_form_chunks")
-                }
+                # Gắn full_text thật cho từng mục OCR / UPDATE_REPLACE / auto_pass để Admin sửa đúng toàn văn
+                tra_ve = self._dong_goi_chi_tiet_pending_review(du_lieu)
                 self._send_json(200, tra_ve)
+                return
+
+            if path == "/admin/ocr/status":
+                self._send_json(200, check_ocr_health())
                 return
 
             if path == "/admin/logs":
@@ -988,6 +1009,24 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/admin/scheduled-expiries":
                 self._send_json(200, {"items": _doc_pending_effective()})
+                return
+
+            if path == "/admin/feedback":
+                try:
+                    raw_limit = int((query.get("limit") or ["40"])[0])
+                    raw_offset = int((query.get("offset") or ["0"])[0])
+                except ValueError:
+                    self._send_json(400, {"status": "FAIL", "error": "Tham số limit/offset phải là số nguyên hợp lệ."})
+                    return
+                kq = _FEEDBACK_SERVICE.list_feedback(
+                    feedback_type=(query.get("type") or [""])[0],
+                    source_mode=(query.get("source_mode") or [""])[0],
+                    review_status=(query.get("review_status") or [""])[0],
+                    q=(query.get("q") or [""])[0],
+                    limit=raw_limit,
+                    offset=raw_offset,
+                )
+                self._send_json(200, kq)
                 return
 
             # Phục vụ trực tiếp file PDF/tài liệu luật gốc trong public/laws/ (chặn path traversal & null byte)
@@ -1105,6 +1144,12 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         logs_data = lay_danh_sach_log_co_rollback(ADMIN_EVENTS_PATH, AUDIT_LOG_PATH, limit=5)
         pending_reviews = liet_ke_phien_cho_duyet(PENDING_REVIEWS_DIR)
         pending_exp = [m for m in _doc_pending_effective() if m.get("status") == "pending"]
+        pending_fb_count = 0
+        try:
+            fb_stats = _FEEDBACK_SERVICE.list_feedback(limit=1, offset=0).get("stats") or {}
+            pending_fb_count = int(fb_stats.get("pending_reports_count") or 0)
+        except Exception:
+            pending_fb_count = 0
 
         self._send_json(
             200,
@@ -1122,6 +1167,7 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 "status_counts": status_counts,
                 "pending_review_count": len(pending_reviews),
                 "pending_expiry_count": len(pending_exp),
+                "pending_feedback_count": pending_fb_count,
                 "recent_events": logs_data["events"],
             },
         )
@@ -1209,7 +1255,9 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         # Hỗ trợ đồng thời đường dẫn trực tiếp và tiền tố /api
         if path.startswith("/api/"):
             path = path[4:]
-        body = self._doc_json_body()
+        # Riêng endpoint tải file PDF gốc OCR cho phép body JSON tối đa 60 MB (chứa base64 PDF <= ~42 MB)
+        max_body = 60 * 1024 * 1024 if path == "/admin/ingest/ocr-pdf" else 25 * 1024 * 1024
+        body = self._doc_json_body(max_bytes=max_body)
         if body is None:
             return
 
@@ -1262,12 +1310,54 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                 self._handle_admin_analyze(body)
                 return
 
+            if path == "/admin/ingest/ocr-pdf":
+                self._handle_admin_ocr_pdf(body)
+                return
+
+            if path == "/admin/pending-reviews/chunk/update":
+                self._handle_pending_chunk_update(body)
+                return
+
+            if path == "/admin/pending-reviews/chunk/add":
+                self._handle_pending_chunk_add(body)
+                return
+
+            if path == "/admin/pending-reviews/chunk/delete":
+                self._handle_pending_chunk_delete(body)
+                return
+
+            if path == "/admin/chunks/update":
+                self._handle_qdrant_chunk_update(body)
+                return
+
+            if path == "/admin/chunks/add":
+                self._handle_qdrant_chunk_add(body)
+                return
+
+            if path == "/admin/chunks/delete":
+                self._handle_qdrant_chunk_delete(body)
+                return
+
             if path == "/admin/ingest/decision":
                 self._handle_admin_decision(body)
                 return
 
             if path == "/admin/rollback":
                 self._handle_admin_rollback(body)
+                return
+
+            if path == "/admin/feedback/review":
+                admin_info = _xac_dinh_admin(self.headers) or {}
+                try:
+                    updated = _FEEDBACK_SERVICE.update_review(
+                        feedback_id=str(body.get("feedback_id") or ""),
+                        review_status=str(body.get("review_status") or "reviewed"),
+                        admin_note=str(body.get("admin_note") or ""),
+                        reviewed_by=str(admin_info.get("username") or "admin"),
+                    )
+                    self._send_json(200, {"status": "OK", "item": updated})
+                except KeyError as nf_err:
+                    self._send_json(404, {"status": "FAIL", "error": str(nf_err)})
                 return
 
             if path == "/admin/scheduled-expiries/run":
@@ -1406,6 +1496,38 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu tìm kiếm web trong 1 phút, vui lòng thử lại sau."})
                     return
                 self._handle_chat_web_search(body)
+                return
+
+            if path == "/chat/feedback":
+                if not _kiem_tra_rate_limit(self.client_address[0]):
+                    self._send_json(429, {"status": "FAIL", "error": "Quá nhiều yêu cầu gửi đánh giá trong 1 phút, vui lòng thử lại sau."})
+                    return
+                caller_user = _xac_dinh_nguoi_dung(self.headers)
+                if caller_user:
+                    uid = str(caller_user.get("id") or "")
+                    user_label = str(
+                        caller_user.get("username")
+                        or caller_user.get("full_name")
+                        or caller_user.get("email")
+                        or "Người dùng"
+                    )
+                else:
+                    uid = None
+                    user_label = "Khách"
+                saved = _FEEDBACK_SERVICE.create_feedback(
+                    feedback_type=str(body.get("feedback_type") or ""),
+                    source_mode=str(body.get("source_mode") or "local"),
+                    question=str(body.get("question") or ""),
+                    answer_text=str(body.get("answer_text") or ""),
+                    extracted_chunks=body.get("extracted_chunks") or [],
+                    session_id=str(body.get("session_id") or ""),
+                    turn_id=str(body.get("turn_id") or ""),
+                    task_id=str(body.get("task_id") or ""),
+                    user_id=uid,
+                    user_label=user_label,
+                    user_comment=str(body.get("user_comment") or ""),
+                )
+                self._send_json(200, {"status": "OK", "feedback": saved})
                 return
 
             # --- 3. Giữ nguyên các endpoint Node 1 tương thích ngược ---
@@ -1665,6 +1787,286 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
         kq["is_mock"] = use_mock
         self._send_json(200, kq)
 
+    def _dong_goi_chi_tiet_pending_review(self, du_lieu: dict[str, Any]) -> dict[str, Any]:
+        """Ẩn mảng raw lớn nhưng gắn full_text vào từng chunk để Admin sửa đầy đủ nội dung."""
+        import copy
+
+        parent_text_map = {
+            str(p.get("chunk_id") or ""): str(p.get("text") or "")
+            for p in (du_lieu.get("new_parent_chunks") or [])
+        }
+        tra_ve = {
+            k: copy.deepcopy(v)
+            for k, v in du_lieu.items()
+            if k not in ("new_parent_chunks", "new_semantic_chunks", "new_form_chunks")
+        }
+        attn = tra_ve.get("attention_required") or {}
+        for item in attn.get("OCR_REVIEW") or []:
+            cid = str(item.get("new_chunk_id") or "")
+            if cid in parent_text_map:
+                item["full_text"] = parent_text_map[cid]
+        for item in attn.get("UPDATE_REPLACE") or []:
+            cid = str((item.get("new_chunk") or {}).get("chunk_id") or "")
+            if cid in parent_text_map:
+                item["full_text"] = parent_text_map[cid]
+        for item in tra_ve.get("auto_pass") or []:
+            cid = str(item.get("new_chunk_id") or "")
+            if cid in parent_text_map:
+                item["full_text"] = parent_text_map[cid]
+        return tra_ve
+
+    def _handle_admin_ocr_pdf(self, body: dict[str, Any]) -> None:
+        """Nhận PDF gốc (base64) -> gọi DocExtract OCR -> trích Markdown -> tự động chạy Agentic DeepSeek nếu bật."""
+        raw_b64 = str(body.get("pdf_base64") or "").strip()
+        if not raw_b64:
+            raise ValueError("Thiếu nội dung tệp PDF (pdf_base64).")
+        # Cắt prefix data URL nếu client gửi dạng data:application/pdf;base64,...
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            pdf_bytes = base64.b64decode(raw_b64)
+        except Exception as err:
+            raise ValueError(f"Dữ liệu PDF base64 không hợp lệ: {err}") from err
+
+        filename = str(body.get("filename") or "van-ban.pdf").strip()
+        engine = str(body.get("engine") or "auto").strip().lower()
+        mode = str(body.get("mode") or "balanced").strip().lower()
+        lang = str(body.get("lang") or "vie+eng").strip().lower()
+        auto_analyze = bool(body.get("auto_analyze", True))
+        ack_sig = bool(body.get("acknowledge_signature", True))
+        so_hieu = str(body.get("so_hieu") or "").strip()
+        original_law_name = str(body.get("original_law_name") or "").strip()
+        effective_date = str(body.get("effective_date") or "").strip()
+        today_iso = str(body.get("today_iso") or datetime.now(_VN_TZ).strftime("%Y-%m-%d")).strip()
+
+        # Lưu bản PDF gốc vào uploaded_docs/
+        UPLOADED_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(_VN_TZ).strftime("%Y%m%d_%H%M%S")
+        safe_pdf_name = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename).name).strip("-") or "van-ban.pdf"
+        if not safe_pdf_name.lower().endswith(".pdf"):
+            safe_pdf_name += ".pdf"
+        (UPLOADED_DOCS_DIR / f"{stamp}_{safe_pdf_name}").write_bytes(pdf_bytes)
+
+        ocr_res = run_pdf_ocr_to_markdown(
+            pdf_bytes=pdf_bytes,
+            filename=safe_pdf_name,
+            engine=engine,
+            mode=mode,
+            lang=lang,
+            acknowledge_signature=ack_sig,
+        )
+
+        # Lưu luôn bản PDF có lớp chữ sau OCR để đối chiếu
+        searchable_bytes = ocr_res.pop("searchable_pdf_bytes", None)
+        if searchable_bytes:
+            (UPLOADED_DOCS_DIR / f"{stamp}_ocr_{safe_pdf_name}").write_bytes(searchable_bytes)
+
+        md_filename = safe_pdf_name[:-4] + ".md"
+        if not auto_analyze:
+            self._send_json(
+                200,
+                {
+                    "status": "OCR_DONE",
+                    "filename": md_filename,
+                    "ocr": ocr_res,
+                },
+            )
+            return
+
+        # Tự động nạp file Markdown vừa trích xuất vào pipeline Agentic DeepSeek (agent_update_chunk)
+        analyze_payload = {
+            "filename": md_filename,
+            "so_hieu": so_hieu,
+            "original_law_name": original_law_name,
+            "effective_date": effective_date,
+            "today_iso": today_iso,
+            "markdown_text": ocr_res["markdown_text"],
+            "_ocr_meta": {
+                "page_count": ocr_res["page_count"],
+                "ocr_status": ocr_res["ocr_status"],
+                "engine_used": ocr_res["engine_used"],
+                "mode_used": ocr_res["mode_used"],
+                "warnings": ocr_res["warnings"],
+                "elapsed_ms": ocr_res["elapsed_ms"],
+            },
+        }
+        self._handle_admin_analyze(analyze_payload)
+
+    def _handle_pending_chunk_update(self, body: dict[str, Any]) -> None:
+        """Sửa nội dung / tiêu đề 1 chunk ngay trong lô chờ duyệt."""
+        session_id = str(body.get("session_id") or "").strip()
+        ban_luu = doc_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+        if ban_luu is None:
+            raise ValueError(f"Không tìm thấy lô chờ duyệt '{session_id}'.")
+        res = update_chunk_in_pending_review(
+            ban_luu,
+            chunk_id=str(body.get("chunk_id") or ""),
+            text=str(body.get("text") or ""),
+            law_clause_title=body.get("law_clause_title"),
+            mark_ocr_fixed=bool(body.get("mark_ocr_fixed", True)),
+        )
+        luu_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id, ban_luu)
+        self._send_json(200, {"status": "OK", "updated": res, "review": self._dong_goi_chi_tiet_pending_review(ban_luu)})
+
+    def _handle_pending_chunk_add(self, body: dict[str, Any]) -> None:
+        """Thêm 1 Parent Chunk mới trực tiếp vào lô chờ duyệt."""
+        session_id = str(body.get("session_id") or "").strip()
+        ban_luu = doc_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+        if ban_luu is None:
+            raise ValueError(f"Không tìm thấy lô chờ duyệt '{session_id}'.")
+        res = add_chunk_to_pending_review(
+            ban_luu,
+            law_clause_title=str(body.get("law_clause_title") or ""),
+            text=str(body.get("text") or ""),
+            chunk_id=str(body.get("chunk_id") or ""),
+            status=str(body.get("status") or "active"),
+            so_hieu=str(body.get("so_hieu") or ""),
+            original_law_name=str(body.get("original_law_name") or ""),
+            issue_date=str(body.get("issue_date") or ""),
+            source_url=str(body.get("source_url") or ""),
+        )
+        luu_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id, ban_luu)
+        self._send_json(
+            200,
+            {
+                "status": "OK",
+                "added": res["review_item"],
+                "review": self._dong_goi_chi_tiet_pending_review(ban_luu),
+            },
+        )
+
+    def _handle_pending_chunk_delete(self, body: dict[str, Any]) -> None:
+        """Xóa 1 chunk (và semantic con của nó) khỏi lô chờ duyệt."""
+        session_id = str(body.get("session_id") or "").strip()
+        ban_luu = doc_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id)
+        if ban_luu is None:
+            raise ValueError(f"Không tìm thấy lô chờ duyệt '{session_id}'.")
+        res = delete_chunk_from_pending_review(ban_luu, chunk_id=str(body.get("chunk_id") or ""))
+        luu_phien_cho_duyet(PENDING_REVIEWS_DIR, session_id, ban_luu)
+        self._send_json(200, {"status": "OK", "deleted": res, "review": self._dong_goi_chi_tiet_pending_review(ban_luu)})
+
+    def _handle_qdrant_chunk_update(self, body: dict[str, Any]) -> None:
+        """Sửa nội dung / tiêu đề / trạng thái của 1 chunk đang nằm trực tiếp trong Qdrant."""
+        chunk_id = str(body.get("chunk_id") or "").strip()
+        if not chunk_id:
+            raise ValueError("Thiếu chunk_id cần sửa.")
+        is_semantic = bool(body.get("is_semantic", False))
+        new_text = str(body.get("text") or "").strip()
+        if not new_text:
+            raise ValueError("Nội dung chunk không được để trống.")
+        new_status = str(body.get("status") or "").strip().lower()
+        new_title = body.get("law_clause_title")
+
+        store = _tao_qdrant_store_that()
+        current = fetch_raw_chunk_payload(store, chunk_id)
+        if current is None:
+            raise ValueError(f"Không tìm thấy chunk '{chunk_id}' trên Qdrant.")
+        is_semantic = bool(current.get("parent_chunk_id")) or is_semantic
+
+        import hashlib
+        import unicodedata
+
+        norm_text = unicodedata.normalize("NFC", new_text).strip()
+        text_changed = norm_text != str(current.get("text") or "")
+        updated_payload = dict(current)
+        updated_payload["text"] = norm_text
+        if new_status:
+            if new_status not in ("active", "amended", "expired"):
+                raise ValueError("Trạng thái chỉ nhận active, amended hoặc expired.")
+            updated_payload["status"] = new_status
+        if not is_semantic:
+            if new_title is not None and str(new_title).strip():
+                updated_payload["law_clause_title"] = unicodedata.normalize("NFC", str(new_title)).strip()
+            updated_payload["updated_at"] = lay_thoi_gian_hien_tai_vn()
+        updated_payload["content_sha256"] = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+
+        clean = validate_chunk_for_upsert(updated_payload, is_semantic=is_semantic)
+        if text_changed:
+            if is_semantic:
+                store.upsert_chunks([], [clean])
+            else:
+                store.upsert_chunks([clean], [])
+        else:
+            patch = {k: v for k, v in clean.items() if k != "chunk_id"}
+            store.update_payload(chunk_id, patch, is_semantic=is_semantic)
+
+        _xoa_cache_chunks()
+        admin_info = _xac_dinh_admin(self.headers) or {}
+        ghi_su_kien_admin(
+            admin_events_path=ADMIN_EVENTS_PATH,
+            event_type="CHUNK_UPDATED",
+            title=f"Sửa chunk: {chunk_id}",
+            summary=f"{'Có nhúng lại vector' if text_changed else 'Chỉ cập nhật metadata ($0 re-embed)'} · Trạng thái: {clean.get('status')}",
+            actor=str(admin_info.get("username") or "admin"),
+            details={"chunk_id": chunk_id, "is_semantic": is_semantic, "re_embedded": text_changed},
+        )
+        self._send_json(200, {"status": "OK", "chunk": clean, "re_embedded": text_changed})
+
+    def _handle_qdrant_chunk_add(self, body: dict[str, Any]) -> None:
+        """Thêm mới 1 Parent Chunk (13 field chuẩn) trực tiếp vào Qdrant."""
+        parent = build_parent_chunk_13(
+            chunk_id=str(body.get("chunk_id") or ""),
+            text=str(body.get("text") or ""),
+            law_clause_title=str(body.get("law_clause_title") or ""),
+            original_law_name=str(body.get("original_law_name") or ""),
+            so_hieu=str(body.get("so_hieu") or ""),
+            status=str(body.get("status") or "active"),
+            issue_date=str(body.get("issue_date") or ""),
+            source_url=str(body.get("source_url") or ""),
+            public_source_path=str(body.get("public_source_path") or ""),
+        )
+        store = _tao_qdrant_store_that()
+        if store.point_exists(parent["chunk_id"]):
+            raise ValueError(f"chunk_id '{parent['chunk_id']}' đã tồn tại trên Qdrant.")
+        store.upsert_chunks([parent], [])
+        _xoa_cache_chunks()
+
+        admin_info = _xac_dinh_admin(self.headers) or {}
+        ghi_su_kien_admin(
+            admin_events_path=ADMIN_EVENTS_PATH,
+            event_type="CHUNK_ADDED",
+            title=f"Thêm chunk thủ công: {parent['chunk_id']}",
+            summary=f"{parent['original_law_name']} · {parent['law_clause_title']}",
+            actor=str(admin_info.get("username") or "admin"),
+            details={"chunk_id": parent["chunk_id"]},
+        )
+        self._send_json(200, {"status": "OK", "chunk": parent})
+
+    def _handle_qdrant_chunk_delete(self, body: dict[str, Any]) -> None:
+        """Xóa 1 chunk (và toàn bộ semantic con nếu xóa Parent) trực tiếp khỏi Qdrant."""
+        chunk_id = str(body.get("chunk_id") or "").strip()
+        if not chunk_id:
+            raise ValueError("Thiếu chunk_id cần xóa.")
+        delete_children = bool(body.get("delete_children", True))
+
+        store = _tao_qdrant_store_that()
+        current = fetch_raw_chunk_payload(store, chunk_id)
+        if current is None:
+            raise ValueError(f"Không tìm thấy chunk '{chunk_id}' trên Qdrant.")
+        is_semantic = bool(current.get("parent_chunk_id"))
+
+        ids_to_delete = [chunk_id]
+        child_count = 0
+        if not is_semantic and delete_children:
+            children = store.list_children_semantics(chunk_id)
+            child_ids = [str(c.get("chunk_id") or "") for c in children if c.get("chunk_id")]
+            child_count = len(child_ids)
+            ids_to_delete.extend(child_ids)
+
+        deleted_count = store.delete_chunks(ids_to_delete)
+        _xoa_cache_chunks()
+
+        admin_info = _xac_dinh_admin(self.headers) or {}
+        ghi_su_kien_admin(
+            admin_events_path=ADMIN_EVENTS_PATH,
+            event_type="CHUNK_DELETED",
+            title=f"Xóa chunk: {chunk_id}",
+            summary=f"Đã xóa {deleted_count} điểm ({'gồm ' + str(child_count) + ' semantic con' if child_count else '1 điểm'}).",
+            actor=str(admin_info.get("username") or "admin"),
+            details={"chunk_id": chunk_id, "deleted_ids": ids_to_delete},
+        )
+        self._send_json(200, {"status": "OK", "deleted_count": deleted_count, "deleted_children": child_count})
+
     def _handle_admin_analyze(self, body: dict[str, Any]) -> None:
         """Nhận văn bản .md mới -> tách chunk + chạy DeepSeek tool-calling trên Qdrant thật -> DỪNG chờ duyệt."""
         markdown_text = str(body.get("markdown_text") or "").strip()
@@ -1755,12 +2157,10 @@ class EduRagRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
-        # Trả về response không kèm mảng new_parent_chunks / new_form_chunks thô cho nhẹ băng thông
-        tra_ve = {
-            k: v
-            for k, v in ban_luu.items()
-            if k not in ("new_parent_chunks", "new_semantic_chunks", "new_form_chunks")
-        }
+        # Trả về response không kèm mảng raw lớn nhưng có full_text cho từng mục để Admin sửa đầy đủ
+        tra_ve = self._dong_goi_chi_tiet_pending_review(ban_luu)
+        if isinstance(body.get("_ocr_meta"), dict):
+            tra_ve["ocr_meta"] = body["_ocr_meta"]
         tra_ve["status"] = "PAUSED_FOR_REVIEW"
         self._send_json(200, tra_ve)
 

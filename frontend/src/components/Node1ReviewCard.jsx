@@ -93,8 +93,6 @@ export function Node1ReviewCard({
 
   const canAdd = items.length < maxItems && !submitting;
 
-  const validTotal = items.filter((it) => it.text.trim().length > 0).length;
-
   const selectedItems = items
     .filter((it) => it.selected && it.text.trim().length > 0)
     .map((it) => ({ id: it.id, text: it.text.trim() }));
@@ -141,7 +139,6 @@ export function Node1ReviewCard({
       <div className="ai-card review-card">
         <div className="review-head">
           <div className="review-title">Chọn các yêu cầu muốn tra cứu</div>
-          {contextAnchor && <div className="review-anchor">{contextAnchor}</div>}
           {truncatedItemCount > 0 && (
             <div className="review-error" style={{ background: "#fffbeb", borderColor: "#fde68a", color: "#92400e" }}>
               Đã giữ {maxItems}/{rawItemCount || maxItems + truncatedItemCount} yêu cầu đầu tiên theo giới hạn mỗi lượt (đã lược {truncatedItemCount} ý cuối).
@@ -238,10 +235,7 @@ export function Node1ReviewCard({
         )}
         {error && <div className="review-error">{error}</div>}
 
-        <div className="review-actions">
-          <span className="review-hint">
-            Đã chọn {selectedItems.length} / {validTotal} yêu cầu
-          </span>
+        <div className="review-actions web-review-actions">
           <div className="review-btns">
             <button
               type="button"
