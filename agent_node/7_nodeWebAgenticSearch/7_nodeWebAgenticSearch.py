@@ -85,7 +85,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "1. Ưu tiên nguồn chính thống (vbpl.vn, congbao.chinhphu.vn, moj.gov.vn). Nếu chỉ có nguồn thương mại "
     "(thuvienphapluat.vn, luatvietnam.vn), ghi rõ cần đối chiếu lại với vbpl.vn.\n"
     "2. Liệt kê đầy đủ mọi căn cứ pháp lý liên quan và trích dẫn nguyên văn quy định từ <source_doc>, "
-    "trình bày theo 3 phần: **PHẦN 1. CĂN CỨ PHÁP LÝ** -> **PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT** -> **PHẦN 3. TÓM LẠI**.\n"
+    "trình bày gọn đúng 2 phần: **PHẦN 1. CĂN CỨ PHÁP LÝ** -> **PHẦN 2. TÓM LẠI** (không nhắc lại dài dòng điều luật).\n"
     "3. Gắn mốc trích dẫn inline kiểu Perplexity `[index]` ngay sau từng căn cứ và từng câu phân tích/kết luận; "
     "không gắn số ngoài danh sách <source_doc>; không nhắc tên thẻ kỹ thuật nội bộ trong answer_text.\n"
     "4. Nếu không đủ căn cứ, đặt answer_status='insufficient', cited_urls=[] và nói rõ phần còn thiếu.\n"

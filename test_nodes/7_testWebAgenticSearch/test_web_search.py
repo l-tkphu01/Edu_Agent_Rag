@@ -207,28 +207,26 @@ def test_tc07_http_web_search_endpoint() -> None:
 
 
 def test_tc08_legal_research_prompt_and_multiline_markers() -> None:
-    """TC-08: Prompt Node 7 đọc từ 7_nodeWebAgenticSearch.prompt.md đủ 3 phần chuyên viên pháp lý và giữ nguyên dòng + mốc [1][2]."""
+    """TC-08: Prompt Node 7 đọc từ 7_nodeWebAgenticSearch.prompt.md gọn 2 phần chuyên viên pháp lý và giữ nguyên dòng + mốc [1][2]."""
     mod = _load_node7()
     cfg = mod.load_config()
     assert float(cfg["model"]["temperature"]) == 0.0
     assert int(cfg["model"]["max_tokens"]) >= 6144
     prompt = mod.load_system_prompt()
     assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in prompt
-    assert "PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT" in prompt
-    assert "PHẦN 3. TÓM LẠI" in prompt
+    assert "PHẦN 2. TÓM LẠI" in prompt
+    assert "PHẦN 3. TÓM LẠI" not in prompt
     assert "Trích dẫn nguyên văn" in prompt
 
     multiline_raw = (
         "**PHẦN 1. CĂN CỨ PHÁP LÝ**\n\n"
         "1. Theo Điều 4 Nghị định 116/2020/NĐ-CP: [1]\n"
         '"Sinh viên sư phạm được hỗ trợ 3,63 triệu đồng/tháng." [1][99]\n\n'
-        "**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n"
-        "- Áp dụng trực tiếp cho sinh viên sư phạm. [1][2]\n\n"
-        "**PHẦN 3. TÓM LẠI**\n"
+        "**PHẦN 2. TÓM LẠI**\n"
         "Mức hỗ trợ là 3,63 triệu đồng/tháng. [1][2]"
     )
     cleaned = mod._loc_moc_trich_dan_hop_le(multiline_raw, total_sources=2)
-    assert "\n\n**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n" in cleaned
+    assert "\n\n**PHẦN 2. TÓM LẠI**\n" in cleaned
     assert "[1]" in cleaned and "[2]" in cleaned and "[99]" not in cleaned
 
 
@@ -311,7 +309,7 @@ def main() -> int:
         ("TC-05", "Chống LLM bịa URL & nhắc đối chiếu vbpl.vn", test_tc05_anti_hallucinated_citations_and_reference_warning),
         ("TC-06", "LangGraph StateGraph partial update", test_tc06_langgraph_node_partial_update),
         ("TC-07", "HTTP /api/chat/web-search (400/503/200)", test_tc07_http_web_search_endpoint),
-        ("TC-08", "Prompt chuyên viên pháp lý 3 phần & giữ xuống dòng + mốc [1][2]", test_tc08_legal_research_prompt_and_multiline_markers),
+        ("TC-08", "Prompt chuyên viên pháp lý 2 phần & giữ xuống dòng + mốc [1][2]", test_tc08_legal_research_prompt_and_multiline_markers),
         ("TC-09", "Lọc link SharePoint cũ 404/redirect trang chủ/chết kết nối & giữ 403 Cloudflare", test_tc09_dead_legacy_and_404_url_filter),
     ]
     failed = 0
