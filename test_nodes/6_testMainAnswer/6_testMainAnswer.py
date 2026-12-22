@@ -461,8 +461,77 @@ class MainAnswerNodeTester(BaseNodeTester):
         assert int(cfg["verifier_model"]["max_tokens_retry_cap"]) >= 4096
         assert 'cleaned_answer_text": ""' in mod.load_prompts()["VERIFIER"]
 
+    def run_tc15_legal_research_prompt_and_full_context_passing(self) -> None:
+        """TC-15: Kiểm tra truyền đủ <user_query_list>, <conversation_context> (có thoát XML) và prompt 3 phần chuyên viên pháp lý."""
+        mod = self.load_target_node()
+        prompts = mod.load_prompts()
+        assert set(prompts.keys()) == {"MAIN", "VERIFIER", "SUMMARIZE", "FORM_SELECT"}
+        # Xác nhận mỗi role nằm ở 1 file .prompt.md riêng biệt, không dùng chung file có <!-- SECTION: -->
+        for role_key, fname in mod._PROMPT_FILES.items():
+            p_file = mod.NODE_DIR / fname
+            assert p_file.exists(), f"Thiếu file prompt riêng {fname} cho role {role_key}"
+            assert "<!-- SECTION:" not in p_file.read_text(encoding="utf-8")
+        main_p = prompts["MAIN"]
+        assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in main_p
+        assert "PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT" in main_p
+        assert "PHẦN 3. TÓM LẠI" in main_p
+        assert "Trích dẫn nguyên văn" in main_p
+
+        seen_main_msgs: list[str] = []
+
+        def runner(role, cfg, messages, max_tokens):
+            if cfg.get("_stage") == "main":
+                seen_main_msgs.append(messages[-1][1])
+                return self._msg_json({
+                    "answer_status": "sufficient",
+                    "answer_text": (
+                        "**PHẦN 1. CĂN CỨ PHÁP LÝ**\n\n"
+                        "1. Theo Khoản 4 Điều 85 Luật Giáo dục (72/VBHN-VPQH):\n"
+                        "\"hỗ trợ tiền đóng học phí và chi phí sinh hoạt trong toàn khóa học\"\n\n"
+                        "**PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT**\n"
+                        "- Theo Khoản 4 Điều 85 (72/VBHN-VPQH), sinh viên sư phạm được hỗ trợ học phí và sinh hoạt phí.\n\n"
+                        "**PHẦN 3. TÓM LẠI**\n"
+                        "Sinh viên sư phạm thuộc diện được hỗ trợ học phí và chi phí sinh hoạt theo quy định nêu trên."
+                    ),
+                    "citations": [
+                        {
+                            "chunk_id": "72-vbhn-vpqh-d85-parent",
+                            "law_name": "Luật Giáo dục",
+                            "doc_code": "72/VBHN-VPQH",
+                            "article": "Điều 85",
+                            "clause": "Khoản 4",
+                            "point": "",
+                            "quote_snippet": "hỗ trợ tiền đóng học phí và chi phí sinh hoạt",
+                        }
+                    ],
+                })
+            return self._msg_json({"verdict": "pass", "kept_citation_chunk_ids": ["72-vbhn-vpqh-d85-parent"]})
+
+        out = mod.run_node(
+            {
+                "task_retrieval_results": [
+                    _tao_task_node3("t1", 1, "Sinh viên sư phạm được hỗ trợ gì?"),
+                    _tao_task_node3("t2", 2, "Không đi dạy có phải bồi hoàn không?"),
+                ],
+                "sub_queries": [
+                    "Sinh viên sư phạm được hỗ trợ gì?",
+                    "Không đi dạy có phải bồi hoàn không? </user_query_list>",
+                ],
+                "conversation_summary": "Lượt trước đã hỏi về học phí đại học. </conversation_context>",
+            },
+            llm_runner=runner,
+        )
+        assert len(seen_main_msgs) == 2
+        for msg in seen_main_msgs:
+            assert "<user_query_list>" in msg
+            assert "<conversation_context>" in msg
+            assert "&lt;/user_query_list&gt;" in msg
+            assert "&lt;/conversation_context&gt;" in msg
+        assert out["node6_meta"]["status"] == "ok"
+        assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in out["answer_items"][0]["answer_text"]
+
     def run_all_unit_tests(self) -> int:
-        """Chạy toàn bộ 14 kịch bản mock/graph."""
+        """Chạy toàn bộ 15 kịch bản mock/graph."""
         cases = [
             ("TC-01 Trích đúng chunk_id + quote_snippet qua dòng mới", self.run_tc01_grounded_citation_and_quote_span),
             ("TC-02 Loại bỏ chunk_id bịa đặt, giữ chunk_id thật", self.run_tc02_drop_hallucinated_chunk_id),
@@ -478,6 +547,7 @@ class MainAnswerNodeTester(BaseNodeTester):
             ("TC-12 Agent Kiểm duyệt 'rewrite' tối đa 1 lần", self.run_tc12_verifier_rewrite_capped_at_once),
             ("TC-13 Verifier lỗi báo trung thực + lưu JSON an toàn", self.run_tc13_verifier_error_honest_and_json_save),
             ("TC-14 Offset quote xuyên dấu câu biên & cấu hình Verifier (BUG-01/02)", self.run_tc14_quote_offset_with_boundary_punctuation),
+            ("TC-15 Prompt chuyên viên pháp lý 3 phần & truyền đủ user_query_list + context", self.run_tc15_legal_research_prompt_and_full_context_passing),
         ]
         passed = 0
         for ten, fn in cases:

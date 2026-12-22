@@ -38,7 +38,11 @@ _CONTROL_AND_ZW_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200d\u
 DEFAULT_XML_TAGS: tuple[str, ...] = (
     "user_query",
     "user_query_item",
+    "user_query_list",
     "user_question",
+    "user_form_request",
+    "form_candidates",
+    "form_candidate",
     "conversation_context",
     "previous_conversation_summary",
     "previous_summary",
