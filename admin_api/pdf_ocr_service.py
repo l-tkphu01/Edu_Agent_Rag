@@ -155,7 +155,7 @@ def run_pdf_ocr_to_markdown(
     mode: str = "balanced",
     lang: str = "vie+eng",
     acknowledge_signature: bool = True,
-    timeout_sec: int = 300,
+    timeout_sec: int = 600,
 ) -> dict[str, Any]:
     """Tải PDF gốc lên DocExtract, chạy OCR, tải Searchable PDF về và xuất Markdown."""
     if not pdf_bytes or len(pdf_bytes) < 32:
@@ -190,6 +190,14 @@ def run_pdf_ocr_to_markdown(
         file_meta = results[0]["file"]
         doc_id = str(file_meta["id"])
         warnings = list(file_meta.get("warnings") or [])
+        est_pages = int(file_meta.get("pages") or 0)
+        # Tự co giãn thời gian chờ theo số trang PDF (tránh cắt cụt khi OCR PDF scan 20–50 trang bằng VietOCR trên CPU)
+        if est_pages > 0:
+            per_page_sec = 8 if (safe_engine == "tesseract" or safe_mode == "fast") else 25
+            effective_timeout_sec = min(1800, max(int(timeout_sec), 180 + est_pages * per_page_sec))
+        else:
+            effective_timeout_sec = max(600, int(timeout_sec))
+        job_finished = False
 
         # Bước 2: Tạo tác vụ OCR trên DocExtract
         job_resp = requests.post(
@@ -222,7 +230,7 @@ def run_pdf_ocr_to_markdown(
         item_id = str(items[0]["id"])
 
         # Bước 3: Chờ tác vụ OCR hoàn thành
-        deadline = time.monotonic() + max(30, int(timeout_sec))
+        deadline = time.monotonic() + effective_timeout_sec
         final_item: dict[str, Any] = items[0]
         while True:
             poll_resp = requests.get(f"{base_url}/api/jobs/{job_id}", timeout=15)
@@ -233,10 +241,14 @@ def run_pdf_ocr_to_markdown(
             if poll_items:
                 final_item = poll_items[0]
             if poll_data.get("done"):
+                job_finished = True
                 break
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"Quá thời gian chờ OCR ({timeout_sec}s). Hãy thử chế độ 'Nhanh' hoặc tệp ít trang hơn.")
-            time.sleep(1.5)
+                raise TimeoutError(
+                    f"Quá thời gian chờ OCR ({effective_timeout_sec}s cho {est_pages or '?'} trang). "
+                    f"Tác vụ vẫn đang chạy nền trên DocExtract — hãy thử chọn 'Tesseract' + chế độ 'Nhanh' nếu cần nhanh hơn."
+                )
+            time.sleep(2.0)
 
         item_status = str(final_item.get("status") or "")
         if item_status == "failed" or not final_item.get("result"):
@@ -281,8 +293,8 @@ def run_pdf_ocr_to_markdown(
             "searchable_pdf_bytes": searchable_pdf_bytes,
         }
     finally:
-        # Dọn tệp tạm trên DocExtract (best-effort)
-        if doc_id:
+        # Chỉ dọn tệp tạm trên DocExtract khi job ĐÃ kết thúc (tuyệt đối không xóa giữa chừng khi timeout làm DocExtract báo FileNotFoundError)
+        if doc_id and locals().get("job_finished", False):
             try:
                 requests.delete(f"{base_url}/api/files/{doc_id}", timeout=5)
             except Exception:
