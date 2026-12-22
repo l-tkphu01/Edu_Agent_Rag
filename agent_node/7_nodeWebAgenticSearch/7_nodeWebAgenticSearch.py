@@ -12,6 +12,7 @@ Thiết kế chuẩn bám yêu cầu:
   và tuyên bố miễn trừ trách nhiệm tham khảo pháp lý.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse, urlunparse
@@ -55,6 +56,12 @@ _HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?/?>")
 _DNS_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
+# Nhận diện các mẫu URL SharePoint cũ đã chết trên cổng vbpl.vn mới (404 hoặc redirect văng về trang chủ)
+_VBPL_LEGACY_DEAD_PATH_RE = re.compile(r"(?i)(?:/lists/vbpq/attachments/|/pages/vbpq-[^/]*\.aspx)")
+# Subdomain SharePoint cũ đã ngừng hoạt động (trả ConnectionError nhưng trước đây lọt qua allowlist moj.gov.vn)
+_DEAD_LEGACY_HOSTS: frozenset[str] = frozenset({"vbpl.moj.gov.vn"})
+# Mã HTTP lỗi chắc chắn không mở được (giữ lại 401/403/429 vì Cloudflare chặn bot nhưng trình duyệt người dùng vẫn mở được)
+_DEAD_HTTP_STATUSES: frozenset[int] = frozenset({404, 410, 451})
 # Bảng giải mã chuỗi escape JSON trong 1 lượt quét duy nhất (tránh lỗi thứ tự giữa \\ và \n/\t)
 _JSON_ESC_MAP: dict[str, str] = {
     '"': '"',
@@ -267,6 +274,84 @@ def _lam_sach_van_ban_web(raw_val: Any) -> str:
     return re.sub(r"\s+", " ", safe_xml).strip()
 
 
+def _la_url_legacy_da_chet(raw_url: str) -> bool:
+    """Chặn tức thì (0ms) các URL SharePoint/subdomain cũ đã ngừng hoạt động hoặc luôn trả 404/về trang chủ."""
+    try:
+        parsed = urlparse(str(raw_url or "").strip())
+    except ValueError:
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    # Chặn subdomain vbpl.moj.gov.vn đã chết kết nối
+    if host in _DEAD_LEGACY_HOSTS:
+        return True
+    # Chặn đường dẫn file đính kèm / trang .aspx SharePoint cũ trên vbpl.vn (Next.js mới trả 404 hoặc văng về trang chủ)
+    if (host == "vbpl.vn" or host.endswith(".vbpl.vn")) and _VBPL_LEGACY_DEAD_PATH_RE.search(path):
+        return True
+    return False
+
+
+def _kiem_tra_mot_url_con_song(url: str, timeout_sec: float = 4.0) -> bool:
+    """Kiểm tra nhanh 1 URL có mở được không: loại 404/410/5xx/ConnectionError/redirect về trang chủ, giữ 2xx/403."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    orig_path = (urlparse(url).path or "").rstrip("/")
+    had_deep_path = len(orig_path) > 1
+    try:
+        resp = requests.head(url, timeout=timeout_sec, allow_redirects=True, headers=headers)
+        status = resp.status_code
+        final_url = resp.url
+        # Một số cổng chính phủ không hỗ trợ HEAD (trả 405/400) -> thử lại nhanh bằng GET stream=True
+        if status in (400, 405):
+            with requests.get(url, timeout=timeout_sec, allow_redirects=True, stream=True, headers=headers) as r_get:
+                status = r_get.status_code
+                final_url = r_get.url
+        # Loại chắc chắn khi gặp 404/410/451 hoặc lỗi máy chủ 5xx
+        if status in _DEAD_HTTP_STATUSES or status >= 500:
+            return False
+        # Giữ lại 401/403/429 (Cloudflare anti-bot trên thuvienphapluat.vn / luatvietnam.vn vẫn mở bình thường trên trình duyệt)
+        if status in (401, 403, 429):
+            return True
+        # Phát hiện soft-404: URL văn bản sâu bị redirect văng thẳng về trang chủ '/' (không còn truy cập được văn bản)
+        if had_deep_path and final_url:
+            f_parsed = urlparse(final_url)
+            f_path = (f_parsed.path or "").rstrip("/")
+            if not f_path and not f_parsed.query:
+                return False
+        return status < 400
+    except requests.exceptions.Timeout:
+        # Cổng nhà nước đôi lúc phản hồi chậm > 4s -> giữ lại theo nguyên tắc fail-open tránh loại oan nguồn thật
+        return True
+    except requests.RequestException:
+        # Mất kết nối / lỗi DNS / lỗi SSL -> chắc chắn người dùng không mở được -> loại bỏ
+        return False
+
+
+def loc_nguon_url_con_song(
+    sources: list[dict[str, Any]],
+    *,
+    timeout_sec: float = 4.0,
+    max_keep: int = 8,
+    verify_url_fn: Callable[[str, float], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Kiểm tra song song danh sách nguồn đã lọc và chỉ giữ tối đa max_keep nguồn còn sống (bảo toàn thứ tự ưu tiên)."""
+    if not sources:
+        return []
+    checker = verify_url_fn if verify_url_fn is not None else _kiem_tra_mot_url_con_song
+    so_luong = min(8, len(sources))
+    with ThreadPoolExecutor(max_workers=so_luong) as pool:
+        # lambda gọi checker với từng URL trong danh sách nguồn
+        ket_qua_song = list(pool.map(lambda s: checker(str(s.get("url") or ""), timeout_sec), sources))
+    # List comprehension giữ đúng các nguồn vượt qua kiểm tra sống theo đúng thứ tự ưu tiên official -> reference
+    nguon_song = [src for src, con_song in zip(sources, ket_qua_song) if con_song]
+    # Cú pháp [:max_keep] giữ tối đa max_keep nguồn sống đưa sang LLM tổng hợp
+    return nguon_song[: max(1, int(max_keep))]
+
+
 def clean_search_results(
     raw_results: list[dict[str, Any]],
     official: list[str],
@@ -292,6 +377,9 @@ def clean_search_results(
             continue
         canon_url = _chuan_hoa_url(url_goc)
         if not canon_url:
+            continue
+        # Loại bỏ ngay các mẫu URL SharePoint/subdomain cũ đã chết (404 hoặc văng về trang chủ) trước khi đưa vào LLM
+        if _la_url_legacy_da_chet(canon_url):
             continue
         # Khóa khử trùng bỏ qua khác biệt http/https (cùng host/path/query chỉ giữ bản đầu tiên)
         dedup_key = canon_url.split("://", 1)[-1]
@@ -647,8 +735,9 @@ def run_web_search(
     query: str,
     search_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     llm_runner: Callable[..., Any] | None = None,
+    verify_url_fn: Callable[[str, float], bool] | None = None,
 ) -> dict[str, Any]:
-    """Thực thi trọn luồng Search API -> Làm sạch 5 domain -> LLM tổng hợp trích dẫn + disclaimer."""
+    """Thực thi trọn luồng Search API -> Làm sạch 5 domain -> Lọc link 404/chết -> LLM tổng hợp trích dẫn + disclaimer."""
     cfg = load_config()
     # Toán tử 'or {}' tránh None khi thiếu nhánh search trong config
     search_cfg = cfg.get("search") or {}
@@ -677,8 +766,23 @@ def run_web_search(
         raw_results,
         official=official,
         reference=reference,
-        max_snippet_chars=parse_int_safe(search_cfg.get("max_snippet_chars"), 1400),
+        max_snippet_chars=parse_int_safe(search_cfg.get("max_snippet_chars"), 2200),
     )
+    max_clean = parse_int_safe(search_cfg.get("max_clean_sources"), 8)
+    # Kiểm tra song song HTTP sống/chết khi chạy thật (search_fn is None) hoặc khi caller truyền verify_url_fn kiểm thử
+    should_verify = (verify_url_fn is not None) or (
+        search_fn is None and bool(search_cfg.get("verify_url_live", True))
+    )
+    if sources and should_verify:
+        sources = loc_nguon_url_con_song(
+            sources,
+            timeout_sec=float(search_cfg.get("url_check_timeout_sec", 4.0)),
+            max_keep=max_clean,
+            verify_url_fn=verify_url_fn,
+        )
+    else:
+        # Cú pháp [:max_clean] giới hạn số nguồn đưa vào LLM tổng hợp
+        sources = sources[:max_clean]
     # Định dạng :.1f làm tròn mili-giây còn đúng 1 chữ số thập phân
     elapsed_ms = float(f"{(time.perf_counter() - t0) * 1000:.1f}")
 

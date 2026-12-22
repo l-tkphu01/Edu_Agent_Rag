@@ -297,7 +297,7 @@ def _demo_mock_web_search_runner(tagged_query: str, cfg: dict[str, Any]) -> dict
         "results": [
             {
                 "title": "Nghị định quy định học phí và hỗ trợ sinh viên sư phạm",
-                "url": "https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1",
+                "url": "https://vbpl.vn/van-ban/chi-tiet/nghi-dinh-ho-tro-sinh-vien-su-pham--1",
                 "snippet": "<b>Học sinh, sinh viên sư phạm</b> được hỗ trợ tiền đóng học phí và chi phí sinh hoạt theo quy định mới nhất.",
                 "date": "2026-04-23",
             },
@@ -323,8 +323,8 @@ def _demo_mock_web_llm_runner(role: str, cfg: dict[str, Any], messages: Any, max
         "content": json.dumps(
             {
                 "answer_status": "partial",
-                "answer_text": "Kết quả mô phỏng từ vbpl.vn cho thấy học sinh, sinh viên sư phạm được hỗ trợ học phí và chi phí sinh hoạt theo quy định mới nhất.",
-                "cited_urls": ["https://vbpl.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=1"],
+                "answer_text": "Kết quả mô phỏng từ vbpl.vn cho thấy học sinh, sinh viên sư phạm được hỗ trợ học phí và chi phí sinh hoạt theo quy định mới nhất. [1]",
+                "cited_urls": ["https://vbpl.vn/van-ban/chi-tiet/nghi-dinh-ho-tro-sinh-vien-su-pham--1"],
                 "missing_info_note": "Dữ liệu giả lập (_use_mock=true) dùng kiểm thử giao diện.",
             },
             ensure_ascii=False,

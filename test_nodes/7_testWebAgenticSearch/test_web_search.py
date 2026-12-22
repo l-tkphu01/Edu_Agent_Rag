@@ -232,8 +232,77 @@ def test_tc08_legal_research_prompt_and_multiline_markers() -> None:
     assert "[1]" in cleaned and "[2]" in cleaned and "[99]" not in cleaned
 
 
+def test_tc09_dead_legacy_and_404_url_filter() -> None:
+    """TC-09: Lọc sạch link SharePoint cũ (404 / redirect trang chủ / vbpl.moj.gov.vn) và giữ link 200 & 403 Cloudflare."""
+    mod = _load_node7()
+    official, reference, _ = mod.get_allowed_domains(mod.load_config())
+    raw = [
+        {
+            "title": "Link đính kèm SharePoint cũ 404",
+            "url": "https://vbpl.vn/TW/Lists/vbpq/Attachments/185973/123_2025_QH15_656970.doc",
+            "snippet": "Nội dung cũ bị 404.",
+        },
+        {
+            "title": "Link aspx cũ bị văng về trang chủ",
+            "url": "https://vbpl.vn/tayninh/Pages/vbpq-toanvan.aspx?ItemID=176377",
+            "snippet": "Nội dung cũ bị redirect trang chủ.",
+        },
+        {
+            "title": "Subdomain vbpl.moj.gov.vn đã chết",
+            "url": "https://vbpl.moj.gov.vn/bogiaoducdaotao/Pages/vbpq-toanvan.aspx?ItemID=183688",
+            "snippet": "Subdomain chết kết nối.",
+        },
+        {
+            "title": "Link Next.js mới sống trên vbpl.vn",
+            "url": "https://vbpl.vn/van-ban/chi-tiet/luat-123-2025-qh15--185973",
+            "snippet": "Toàn văn Luật 123/2025/QH15.",
+            "date": "2025-12-10",
+        },
+        {
+            "title": "Link Công báo sống",
+            "url": "https://congbao.chinhphu.vn/van-ban/luat-so-123-2025-qh15-468684.htm",
+            "snippet": "Công báo Luật 123/2025/QH15.",
+        },
+        {
+            "title": "Link thương mại Cloudflare 403 nhưng mở được trên trình duyệt",
+            "url": "https://thuvienphapluat.vn/van-ban/Giao-duc/Luat-123-2025-QH15.aspx",
+            "snippet": "Văn bản tham khảo.",
+        },
+    ]
+    cleaned = mod.clean_search_results(raw, official=official, reference=reference)
+    urls = [c["url"] for c in cleaned]
+    assert len(urls) == 3, f"Phải lọc sạch 3 link legacy chết và giữ đúng 3 link hợp lệ, thực tế={urls}"
+    assert all("Attachments" not in u and "vbpl.moj.gov.vn" not in u and "vbpq-toanvan.aspx" not in u for u in urls)
+
+    # Kiểm tra lớp 2 (_kiem_tra_mot_url_con_song): loại 404, loại ConnectionError, loại redirect trang chủ; giữ 200 & 403
+    def _fake_head(url: str, **kwargs: Any):
+        resp = mock.MagicMock()
+        if "dead-404" in url:
+            resp.status_code = 404
+            resp.url = url
+        elif "conn-err" in url:
+            raise mod.requests.exceptions.ConnectionError("DNS dead")
+        elif "soft-home" in url:
+            resp.status_code = 200
+            resp.url = "https://vbpl.vn/"
+        elif "cf-403" in url:
+            resp.status_code = 403
+            resp.url = url
+        else:
+            resp.status_code = 200
+            resp.url = url
+        return resp
+
+    with mock.patch.object(mod.requests, "head", side_effect=_fake_head):
+        assert mod._kiem_tra_mot_url_con_song("https://vbpl.vn/van-ban/dead-404") is False
+        assert mod._kiem_tra_mot_url_con_song("https://moj.gov.vn/conn-err") is False
+        assert mod._kiem_tra_mot_url_con_song("https://vbpl.vn/van-ban/soft-home") is False
+        assert mod._kiem_tra_mot_url_con_song("https://thuvienphapluat.vn/cf-403") is True
+        assert mod._kiem_tra_mot_url_con_song("https://congbao.chinhphu.vn/van-ban/ok-200.htm") is True
+
+
 def main() -> int:
-    """Chạy toàn bộ 8 ca kiểm thử cho Node 7 Perplexity Search API."""
+    """Chạy toàn bộ 9 ca kiểm thử cho Node 7 Perplexity Search API."""
     cases = [
         ("TC-01", "Cấu hình khóa đúng 5 domain & URL https an toàn", test_tc01_config_exact_five_domains),
         ("TC-02", "Luôn nối hậu tố [MỚI NHẤT] đúng 1 lần", test_tc02_append_latest_tag),
@@ -243,6 +312,7 @@ def main() -> int:
         ("TC-06", "LangGraph StateGraph partial update", test_tc06_langgraph_node_partial_update),
         ("TC-07", "HTTP /api/chat/web-search (400/503/200)", test_tc07_http_web_search_endpoint),
         ("TC-08", "Prompt chuyên viên pháp lý 3 phần & giữ xuống dòng + mốc [1][2]", test_tc08_legal_research_prompt_and_multiline_markers),
+        ("TC-09", "Lọc link SharePoint cũ 404/redirect trang chủ/chết kết nối & giữ 403 Cloudflare", test_tc09_dead_legacy_and_404_url_filter),
     ]
     failed = 0
     # Duyệt lần lượt từng ca kiểm thử và in kết quả PASS/FAIL
