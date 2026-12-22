@@ -124,24 +124,26 @@ def load_config() -> dict[str, Any]:
     return yaml.safe_load(raw_text)
 
 
+# Bảng ánh xạ mỗi vai trò LLM sang 1 tệp prompt độc lập (mỗi file chỉ chứa duy nhất 1 role, dễ phân biệt & bảo trì)
+_PROMPT_FILES: dict[str, str] = {
+    "MAIN": f"{NODE_STEM}.prompt.md",
+    "VERIFIER": "6b2_verifier.prompt.md",
+    "SUMMARIZE": "6c_summarize.prompt.md",
+    "FORM_SELECT": "6f_formSelect.prompt.md",
+}
+
+
 def load_prompts() -> dict[str, str]:
-    """Đọc và tách các system prompt (MAIN, VERIFIER, SUMMARIZE, FORM_SELECT) từ 6_nodeMainAnswer.prompt.md."""
-    prompt_path = NODE_DIR / f"{NODE_STEM}.prompt.md"
-    if not prompt_path.exists():
-        raise FileNotFoundError(f"Thiếu file {prompt_path.name} trong thư mục node.")
-
-    raw_text = prompt_path.read_text(encoding="utf-8")
+    """Đọc 4 system prompt độc lập từ 4 tệp riêng (MAIN, VERIFIER, SUMMARIZE, FORM_SELECT)."""
     sections: dict[str, str] = {}
-    # Tách theo thẻ đánh dấu <!-- SECTION:TEN --> (hỗ trợ cả chữ in hoa có gạch dưới như FORM_SELECT)
-    parts = re.split(r"<!--\s*SECTION:([A-Z_]+)\s*-->", raw_text)
-    for idx in range(1, len(parts) - 1, 2):
-        ten = parts[idx].strip().upper()
-        noi_dung = parts[idx + 1].strip()
-        sections[ten] = noi_dung
-
-    for bat_buoc in ("MAIN", "VERIFIER", "SUMMARIZE"):
-        if not sections.get(bat_buoc):
-            raise ValueError(f"File prompt thiếu mục <!-- SECTION:{bat_buoc} -->.")
+    for role_key, filename in _PROMPT_FILES.items():
+        prompt_path = NODE_DIR / filename
+        if not prompt_path.exists():
+            raise FileNotFoundError(f"Thiếu tệp prompt riêng cho vai trò '{role_key}': {prompt_path.name}.")
+        noi_dung = prompt_path.read_text(encoding="utf-8").strip()
+        if not noi_dung:
+            raise ValueError(f"Tệp prompt {prompt_path.name} cho vai trò '{role_key}' đang rỗng.")
+        sections[role_key] = noi_dung
     return sections
 
 

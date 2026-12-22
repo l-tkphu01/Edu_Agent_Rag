@@ -465,6 +465,12 @@ class MainAnswerNodeTester(BaseNodeTester):
         """TC-15: Kiểm tra truyền đủ <user_query_list>, <conversation_context> (có thoát XML) và prompt 3 phần chuyên viên pháp lý."""
         mod = self.load_target_node()
         prompts = mod.load_prompts()
+        assert set(prompts.keys()) == {"MAIN", "VERIFIER", "SUMMARIZE", "FORM_SELECT"}
+        # Xác nhận mỗi role nằm ở 1 file .prompt.md riêng biệt, không dùng chung file có <!-- SECTION: -->
+        for role_key, fname in mod._PROMPT_FILES.items():
+            p_file = mod.NODE_DIR / fname
+            assert p_file.exists(), f"Thiếu file prompt riêng {fname} cho role {role_key}"
+            assert "<!-- SECTION:" not in p_file.read_text(encoding="utf-8")
         main_p = prompts["MAIN"]
         assert "PHẦN 1. CĂN CỨ PHÁP LÝ" in main_p
         assert "PHẦN 2. PHÂN TÍCH VÀ ÁP DỤNG PHÁP LUẬT" in main_p
