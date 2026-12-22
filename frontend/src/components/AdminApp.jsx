@@ -60,6 +60,25 @@ const FEEDBACK_STATUS_LABEL = {
   resolved: "Đã xử lý",
 };
 
+const OCR_ENGINE_LABEL = {
+  auto: "Tự động (VietOCR)",
+  vietocr: "VietOCR",
+  tesseract: "Tesseract",
+};
+
+const OCR_MODE_LABEL = {
+  balanced: "Cân bằng",
+  high: "Chính xác cao",
+  fast: "Nhanh",
+};
+
+function formatElapsedMMSS(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
 function todayIsoVN() {
   const now = new Date();
   const y = now.getFullYear();
@@ -92,6 +111,7 @@ export function AdminApp({ onOpenChat }) {
   const [ocrMode, setOcrMode] = useState("balanced");
   const [ocrAutoAnalyze, setOcrAutoAnalyze] = useState(true);
   const [ocrRunning, setOcrRunning] = useState(false);
+  const [ocrElapsedSec, setOcrElapsedSec] = useState(0);
   const [ocrSummary, setOcrSummary] = useState(null);
 
   const [filename, setFilename] = useState("");
@@ -308,6 +328,18 @@ export function AdminApp({ onOpenChat }) {
       loadReviewDetail(pendingList[0].session_id);
     }
   }, [adminUser, tab, loadChunks, loadLogs, loadFeedback, reviewDetail, pendingList, loadReviewDetail]);
+
+  useEffect(() => {
+    if (!ocrRunning) {
+      setOcrElapsedSec(0);
+      return;
+    }
+    setOcrElapsedSec(0);
+    const tid = setInterval(() => {
+      setOcrElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(tid);
+  }, [ocrRunning]);
 
   const handleAdminLoginSubmit = async (e) => {
     e.preventDefault();
@@ -1082,11 +1114,11 @@ export function AdminApp({ onOpenChat }) {
                           <span className="pdf-drop-name">
                             {pdfFile ? pdfFile.name : "Chưa chọn tệp PDF gốc"}
                           </span>
-                          <span className="admin-stat-sub">
-                            {pdfFile
-                              ? `Dung lượng: ${(pdfFile.size / (1024 * 1024)).toFixed(2)} MB`
-                              : "Phần mềm sẽ gửi PDF sang công cụ OCR PDF-To-Text → trích xuất Markdown → nạp tự động bằng Agentic DeepSeek"}
-                          </span>
+                          {pdfFile && (
+                            <span className="admin-stat-sub">
+                              Dung lượng: {(pdfFile.size / (1024 * 1024)).toFixed(2)} MB
+                            </span>
+                          )}
                         </div>
                         <label className="admin-btn">
                           Chọn tệp .pdf
@@ -1132,11 +1164,56 @@ export function AdminApp({ onOpenChat }) {
                       </div>
 
                       {ocrRunning && (
-                        <div className="ocr-progress-bar">
-                          <span>
-                            Đang chạy OCR PDF-To-Text → trích xuất Markdown
-                            {ocrAutoAnalyze ? " → phân tích Agentic DeepSeek" : ""}… (PDF scan dài 30+ trang chạy VietOCR trên CPU thường mất ~5–8 phút; chọn Tesseract + Nhanh nếu muốn nhanh hơn)
-                          </span>
+                        <div className="ocr-progress-card" role="status" aria-live="polite">
+                          <div className="ocr-progress-head">
+                            <div className="ocr-progress-title-wrap">
+                              <span className="gpt-dots" aria-hidden="true">
+                                <span />
+                                <span />
+                                <span />
+                              </span>
+                              <div>
+                                <div className="ocr-progress-title">Đang xử lý văn bản PDF</div>
+                                {pdfFile && (
+                                  <div className="ocr-progress-file">{pdfFile.name}</div>
+                                )}
+                              </div>
+                            </div>
+                            <span className="ocr-progress-timer">
+                              {formatElapsedMMSS(ocrElapsedSec)}
+                            </span>
+                          </div>
+
+                          <div className="ocr-bar-track" aria-hidden="true">
+                            <div className="ocr-bar-fill" />
+                          </div>
+
+                          <ol className="ocr-step-list">
+                            <li className="ocr-step-item is-active">
+                              <span className="ocr-step-dot" aria-hidden="true" />
+                              <span>
+                                <strong>Nhận diện chữ từ PDF (OCR)</strong> —{" "}
+                                {OCR_ENGINE_LABEL[ocrEngine] || ocrEngine} ·{" "}
+                                {OCR_MODE_LABEL[ocrMode] || ocrMode}
+                              </span>
+                            </li>
+                            <li className="ocr-step-item">
+                              <span className="ocr-step-dot" aria-hidden="true" />
+                              <span>Trích xuất nội dung văn bản sang định dạng chuẩn</span>
+                            </li>
+                            {ocrAutoAnalyze && (
+                              <li className="ocr-step-item">
+                                <span className="ocr-step-dot" aria-hidden="true" />
+                                <span>Phân tích điều luật & tạo hàng chờ duyệt tự động</span>
+                              </li>
+                            )}
+                          </ol>
+
+                          <div className="ocr-progress-note">
+                            {ocrEngine === "tesseract" || ocrMode === "fast"
+                              ? "Chế độ xử lý nhanh thường hoàn tất trong khoảng 30–90 giây tùy số trang. Vui lòng không đóng trang này."
+                              : "Tài liệu scan nhiều trang (từ 30 trang) có thể mất khoảng 5–8 phút để nhận diện chuẩn dấu tiếng Việt. Nếu cần nhanh hơn, hãy chọn Tesseract và chế độ Nhanh."}
+                          </div>
                         </div>
                       )}
 
