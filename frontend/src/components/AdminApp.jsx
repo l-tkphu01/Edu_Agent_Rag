@@ -796,6 +796,16 @@ export function AdminApp({ onOpenChat }) {
       })
     : ocrListAll;
   const autoPassItems = reviewDetail?.auto_pass || [];
+  const selectedNewCount = autoPassItems.filter((it) => newSelectedIds.includes(it.review_id)).length;
+  const selectedOcrCount = ocrListAll.filter((it) => ocrApprovedIds.includes(it.review_id)).length;
+  const selectedUpdateCount = (attn.UPDATE_REPLACE || []).filter((it) =>
+    updChoices[it.review_id] ? updChoices[it.review_id].selected : true
+  ).length;
+  const selectedExpiryCount = (attn.EXPIRE || []).filter((it) =>
+    expChoices[it.review_id] ? expChoices[it.review_id].selected : true
+  ).length;
+  const totalSelectedApplyCount =
+    selectedNewCount + selectedOcrCount + selectedUpdateCount + selectedExpiryCount;
 
   const tabTitles = {
     ingest: "Nạp văn bản luật mới",
@@ -1908,10 +1918,12 @@ export function AdminApp({ onOpenChat }) {
                             <button
                               type="button"
                               className="admin-btn primary"
-                              disabled={deciding}
+                              disabled={deciding || totalSelectedApplyCount === 0}
                               onClick={() => handleDecision("apply_batch")}
                             >
-                              {deciding ? "Đang nạp vào Qdrant…" : "Duyệt hàng loạt"}
+                              {deciding
+                                ? "Đang nạp vào Qdrant…"
+                                : `Nạp các mục đã chọn (${totalSelectedApplyCount})`}
                             </button>
                           </div>
                         </div>
